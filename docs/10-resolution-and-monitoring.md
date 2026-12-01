@@ -84,7 +84,7 @@ Everything you send out conforms to the resolution you set, not to the shape it 
 
 **Recordings, NDI, Syphon and streams** are resized to match. Anything already running through ffmpeg such as a recording or a stream, is **stopped**, and a toast names which ones. The encoder's frame size is fixed when it starts, so it can't follow you mid-take; stopping is safer than writing frames it will misread, and safer than restarting, which would reopen the file and wipe the take you already have. Start it again and it comes back at the new size. NDI and Syphon keep publishing across the change without interruption.
 
-**Output windows** letterbox. The window is whatever size you or the OS made it, so a 9:16 project on a 16:9 projector is centred with black bars rather than stretched. The projector calibration card still covers the full output — it has to, for alignment to mean anything — and surfaces you place on the stage carry their own shape, so neither is letterboxed. A brand-new output window opens at the master's aspect ratio, so a vertical or square project doesn't start life in a 16:9 window you have to drag into shape. Once you have resized it, that size is saved with the stage and used from then on.
+**Output windows** letterbox. The window is whatever size you or the OS made it, so a 9:16 project on a 16:9 projector is centred with black bars rather than stretched. The projector calibration card still covers the full output — it has to, for alignment to mean anything — and surfaces you place on the stage carry their own shape, so neither is letterboxed. A bus sent to a screen from its card's **Screen:** picker is: it keeps the bus's shape (see [Outputs](07-outputs.md)). A brand-new output window opens at the master's aspect ratio, so a vertical or square project doesn't start life in a 16:9 window you have to drag into shape. Once you have resized it, that size is saved with the stage and used from then on.
 
 **Production buses** keep showing the same part of the picture: each bus's
 region scales with the master, so a full-frame bus stays full frame at 4K and
@@ -185,6 +185,8 @@ FPS and GPU Load still have clickable drill-down popovers.
 ### FPS
 
 Real-time frame-rate counter, color-coded: green (>55), yellow (30–55), red (<30). Click the **⏱ Render Pipeline** popover for per-channel stats (FPS, active deck count, render time in ms). A channel's FPS is its slowest moving layer: a still image is drawn again only when it changes, so it is left out rather than pulling the number down. Per-deck FPS is tracked with an exponential moving average over a 60-frame rolling window.
+
+An input that is not on air is still drawn for its tile in the control window while the tile is seen: ten times a second, whole, at the show's size. One that is heavy to draw costs all of that in a single frame, and the frame after it can start late. Such a tile gives way: once its draws have made frames late, it is drawn again only after a second, then two, four, eight — for as long as they keep doing so — and a **⏸** beside the input's name in this popover says its tile is resting (`pacing.tiles_resting` in the API). The tile shows its last picture meanwhile. On Preview or on air the input is drawn every frame, as ever.
 
 ### GPU Load
 

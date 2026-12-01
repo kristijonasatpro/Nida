@@ -28,8 +28,29 @@ pub struct ScreenFacts {
     /// The platform's number for it (a `CGDirectDisplayID` on a Mac).
     pub display_id: Option<u32>,
     /// Its panel's own pixels, when known: a 4K panel set to look like
-    /// 2560×1440 is drawn at 5120×2880 and scaled down to them.
+    /// 2560×1440 is drawn at 5120×2880 and scaled down to them. As the
+    /// screen marks them — not always so (see [`believed`]).
     pub panel: Option<(u32, u32)>,
+    /// How many pixels the mode it is in draws to a point: 2 on a Retina
+    /// mode. Not known, 0 — taken as 1.
+    pub scale: f64,
+}
+
+/// Whether macOS scales a mode down to a panel `panel` pixels wide: one
+/// drawn `drawn` pixels wide, at `scale` pixels to a point, that is drawn
+/// wider than the panel and looks no wider than the panel is. A 4K panel
+/// set to look like 2560×1440 is drawn at 5120.
+pub fn scaled_down(panel: u32, drawn: u32, scale: f64) -> bool {
+    let looks = f64::from(drawn) / scale.max(1.0);
+    drawn > panel && f64::from(panel) + 0.5 >= looks
+}
+
+/// The panel a screen marks as its own, when it can be: not one narrower
+/// than the mode in use looks. A screen can mark a small mode — an MSI
+/// MP161 E2, 1920×1080, marks 720×480 — and read "720×480, draws
+/// 1920×1080" among the screens (seen on an operator's, 18 November 2026).
+pub fn believed(panel: Option<(u32, u32)>, drawn: u32, scale: f64) -> Option<(u32, u32)> {
+    panel.filter(|(wide, _)| drawn <= *wide || scaled_down(*wide, drawn, scale))
 }
 
 /// The facts of `handles`, in order — asked of the platform on the main
@@ -57,6 +78,7 @@ pub(crate) fn facts(handles: &[MonitorHandle], keys: &[String]) -> Vec<ScreenFac
                 position: (position.x, position.y),
                 display_id,
                 panel: display_id.and_then(panel_cached),
+                scale: handle.scale_factor(),
             }
         })
         .collect();
@@ -119,7 +141,7 @@ pub fn label(
             (None, _, _) => key.to_string(),
         },
     };
-    match facts.and_then(|f| f.panel) {
+    match facts.and_then(|f| believed(f.panel, width, f.scale)) {
         Some((pw, ph)) if (pw, ph) != (width, height) => {
             details.push(format!("{pw}×{ph}, draws {width}×{height}"));
         }
@@ -525,6 +547,7 @@ mod tests {
             position: at,
             display_id: None,
             panel: None,
+            scale: 0.0,
         }
     }
 
@@ -534,6 +557,7 @@ mod tests {
     fn a_scaled_panel_reads_by_its_own_pixels() {
         let mut display = fact(Some("Display"), "u9", Some(60.0), (0, 0));
         display.panel = Some((3840, 2160));
+        display.scale = 2.0;
         assert_eq!(
             label("Monitor #1", Some(&display), None, (5120, 2880), false),
             "Display (3840×2160, draws 5120×2880 · 60 Hz)"
@@ -542,6 +566,57 @@ mod tests {
             label("Monitor #1", Some(&display), None, (3840, 2160), false),
             "Display (3840×2160 · 60 Hz)"
         );
+    }
+
+    /// A screen that marks a mode smaller than the one in use as its
+    /// panel's reads by the size it is in, with no word of that mode: an
+    /// MSI MP161 E2 read "720×480, draws 1920×1080". A panel a mode is
+    /// scaled down to, or up to, reads by its own pixels as before.
+    #[test]
+    fn a_small_mode_marked_as_the_panels_is_not_read_as_the_panel() {
+        let mut msi = fact(Some("MP161 E2"), "u7", Some(60.0), (0, 0));
+        msi.panel = Some((720, 480));
+        for scale in [0.0, 1.0, 2.0] {
+            msi.scale = scale;
+            assert_eq!(
+                label("Monitor #5", Some(&msi), None, (1920, 1080), false),
+                "MP161 E2 (1920×1080 · 60 Hz)",
+                "at {scale} pixels to a point"
+            );
+        }
+        // In a mode no larger than the one it marks, that is its panel.
+        assert_eq!(
+            label("Monitor #5", Some(&msi), None, (640, 480), false),
+            "MP161 E2 (720×480, draws 640×480 · 60 Hz)"
+        );
+
+        let mut display = fact(Some("Display"), "u9", Some(60.0), (0, 0));
+        display.panel = Some((3840, 2160));
+        // Set to look like 2560×1440, at two pixels to a point.
+        display.scale = 2.0;
+        assert_eq!(
+            label("Monitor #1", Some(&display), None, (5120, 2880), false),
+            "Display (3840×2160, draws 5120×2880 · 60 Hz)"
+        );
+        // A mode of fewer pixels than the panel has: scaled up to it.
+        display.scale = 1.0;
+        assert_eq!(
+            label("Monitor #1", Some(&display), None, (1920, 1080), false),
+            "Display (3840×2160, draws 1920×1080 · 60 Hz)"
+        );
+
+        assert_eq!(believed(Some((720, 480)), 1920, 1.0), None);
+        assert_eq!(believed(Some((3840, 2160)), 5120, 2.0), Some((3840, 2160)));
+        assert_eq!(believed(None, 1920, 1.0), None);
+        // Drawn wider than the panel, looking as wide as it, or narrower.
+        assert!(scaled_down(3840, 5120, 2.0));
+        assert!(scaled_down(3456, 4112, 2.0));
+        assert!(!scaled_down(3840, 3840, 2.0), "at the panel's own pixels");
+        assert!(!scaled_down(3840, 1920, 1.0), "fewer than the panel has");
+        assert!(!scaled_down(720, 1920, 1.0) && !scaled_down(720, 1920, 2.0));
+        // Looking exactly as wide as the panel; a scale that is no number.
+        assert!(scaled_down(3840, 7680, 2.0));
+        assert!(!scaled_down(3840, 5120, f64::NAN));
     }
 
     /// A screen reads by the name given to it, what macOS calls it, its size

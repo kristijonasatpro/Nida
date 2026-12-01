@@ -227,7 +227,9 @@ impl VardaApp {
                         if same_folder(&from, &to) {
                             return Ok(());
                         }
-                        copy_dir(&from, &to, &[])
+                        // Not the copies of the show as it was opened:
+                        // they stay with the folder they were made in.
+                        copy_dir(&from, &to, &[crate::persistence::backups::DIR])
                             .with_context(|| format!("Cannot write {}", folder.display()))
                     })
                     .map_err(|e| format!("{e:#}"))
@@ -263,6 +265,10 @@ impl VardaApp {
                     self.camera_lut_moves(&self.session.workspace.luts_dir(), &to.luts_dir());
                 // Its shaders the copy's, as an opened show's.
                 self.enter_show(to);
+                // The sound mixer's settings, running on, are the copy's
+                // now: loaded there again, it is the same show over itself
+                // — and the folder it was saved from another.
+                self.session.sound_of = Some(self.session.workspace.root().to_path_buf());
                 self.camera_manager.relocate_luts(&moves);
             }
             // The engine names the new folder itself from now.
@@ -313,9 +319,12 @@ impl VardaApp {
         if let Some(why) = self.show_switch_refused() {
             anyhow::bail!(why);
         }
-        self.save_workspace(layout)
-            .context("the open show could not be saved first")?;
+        // Before the save, which ends a pass of automation: a folder that
+        // cannot hold the show leaves the one open as it is, armed too
+        // (Codex).
         can_hold_a_show(folder)?;
+        self.save_before_leaving(layout)
+            .context("the open show could not be saved first")?;
         let mut empty = self.empty_scene();
         empty.free_control_screen = !self.control_screen_rate();
         empty.free_night_shift = !self.night_shift_off();
@@ -326,7 +335,7 @@ impl VardaApp {
         copy_dir(
             &self.session.workspace.varda_dir(),
             &target.varda_dir(),
-            &["scene.json", "stage.json"],
+            &["scene.json", "stage.json", crate::persistence::backups::DIR],
         )
         .map_err(anyhow::Error::from)
         .and_then(|()| crate::persistence::StagePrefs::default().save(target.stage_path()))
@@ -393,7 +402,7 @@ impl VardaApp {
             crate::persistence::StagePrefs::load(workspace.stage_path())
                 .context("its stage cannot be read")?;
         }
-        self.save_workspace(layout)
+        self.save_before_leaving(layout)
             .context("the open show could not be saved first")?;
         // A show made at another size: everything is resized to it first,
         // as a size picked by hand would be.
@@ -429,13 +438,185 @@ impl VardaApp {
             }
         }
         self.session.workspace = workspace;
+        // By name alone, no copy's file read: a Save As lands here while
+        // the show is on air. A show loaded looks them up in full.
+        self.session.show_copies = std::sync::Arc::new(crate::persistence::backups::names(
+            &self.session.workspace.varda_dir(),
+        ));
+    }
+
+    /// The copies kept of the open show as it was opened, the newest first
+    /// (see `persistence::backups`).
+    pub fn show_copies(&self) -> std::sync::Arc<Vec<crate::persistence::backups::ShowCopy>> {
+        std::sync::Arc::clone(&self.session.show_copies)
+    }
+
+    /// Look up the copies kept of the open show: its folder is another, or
+    /// a copy was made.
+    pub(crate) fn look_up_show_copies(&mut self) {
+        self.session.show_copies = std::sync::Arc::new(crate::persistence::backups::list(
+            &self.session.workspace.varda_dir(),
+        ));
+    }
+
+    /// Bring the open show back as it was opened when the copy named `copy`
+    /// was made (see `persistence::backups`): the show as it is now is
+    /// saved and kept as a copy first, so it can be brought back the same
+    /// way; then the copy's files are put over the show's and the show is
+    /// opened from them, as any show is. Gives what the load says, as
+    /// [`VardaApp::open_show`] does.
+    ///
+    /// # Errors
+    ///
+    /// The stream or a recording is running; no such copy is kept, or its
+    /// scene or stage cannot be read; the show as it is could not be saved
+    /// or kept first — the show stays as it is then; or the copy's files
+    /// could not all be put in place. The operator is told.
+    pub fn bring_back_show(
+        &mut self,
+        copy: &str,
+        layout: &UILayoutState,
+    ) -> anyhow::Result<WorkspaceLoad> {
+        let show = self.show_folder().to_path_buf();
+        self.bring_back_show_of(&show, copy, layout)
+    }
+
+    /// As [`VardaApp::bring_back_show`], for the show in `show` alone: the
+    /// one the copy was picked in. Asked of one show and done to another —
+    /// a Save As landed in between, the API opened another — a copy of the
+    /// same name there would be brought back in its place (Codex).
+    ///
+    /// # Errors
+    ///
+    /// As [`VardaApp::bring_back_show`]; and the show open is not `show`.
+    pub fn bring_back_show_of(
+        &mut self,
+        show: &Path,
+        copy: &str,
+        layout: &UILayoutState,
+    ) -> anyhow::Result<WorkspaceLoad> {
+        // A save that has landed is taken in first: it may have moved the
+        // show.
+        self.report_saves();
+        let result = if self.show_folder() == show {
+            self.try_bring_back_show(copy, layout)
+        } else {
+            Err(anyhow::anyhow!(
+                "it was asked of the show in {}, and “{}” is open now",
+                show.display(),
+                self.show_name()
+            ))
+        };
+        if let Err(e) = &result {
+            self.session
+                .notifications
+                .error(format!("The show is not brought back: {e:#}"));
+        }
+        result
+    }
+
+    /// The output that is recording or sending a stream by a program of its
+    /// own, if one is: made again, as a show brought back makes every
+    /// output, it would stop.
+    fn output_at_work(&self) -> Option<&str> {
+        self.output.outputs.iter().find_map(|output| match output {
+            crate::renderer::context::UnifiedOutput::Headless(headless)
+                if headless.subprocess.is_some() =>
+            {
+                Some(output.name())
+            }
+            _ => None,
+        })
+    }
+
+    fn try_bring_back_show(
+        &mut self,
+        copy: &str,
+        layout: &UILayoutState,
+    ) -> anyhow::Result<WorkspaceLoad> {
+        use crate::persistence::backups;
+        if let Some(why) = self.show_switch_refused() {
+            anyhow::bail!(why.replace("opening another show", "bringing the show back"));
+        }
+        // A Save As on its way moves the show to another folder as the save
+        // below waits for it: the copy would be put over the show left
+        // behind, and the one moved to opened as if brought back (Codex).
+        if self.saving_as.is_some() {
+            anyhow::bail!("Save As is still copying the show: bring it back once that is done");
+        }
+        // An output recording or streaming by itself — not the top bar's
+        // REC and STREAM, which the check above knows (Codex).
+        if let Some(name) = self.output_at_work() {
+            anyhow::bail!("stop the output “{name}” first: it would stop as the show is brought back");
+        }
+        let varda_dir = self.session.workspace.varda_dir();
+        let folder = backups::folder_of(&varda_dir, copy)?;
+        // As for a show opened: one whose scene or stage cannot be read is
+        // not put over the show. The copy's own files, as they are put back:
+        // not a link to one.
+        let scene = match backups::file_in(&folder, "scene.json") {
+            Some(scene) => {
+                Some(crate::scene::SceneConfig::load(scene).context("its scene cannot be read")?)
+            }
+            None => None,
+        };
+        if let Some(stage) = backups::file_in(&folder, "stage.json") {
+            crate::persistence::StagePrefs::load(stage).context("its stage cannot be read")?;
+        }
+        let brings_midi = backups::file_in(&folder, "midi.json").is_some();
+        self.save_before_leaving(layout)
+            .context("the show as it is could not be saved first")?;
+        // The copy asked for is not let go to make room for this one.
+        backups::keep_sparing(&varda_dir, &backups::stamp_now(), Some(copy))
+            .context("the show as it is could not be kept first")?;
+        backups::bring_back(&varda_dir, copy).context("its files could not be put in place")?;
+        if let Some(scene) = &scene {
+            if let (Some(w), Some(h)) = (scene.render_width, scene.render_height) {
+                if w > 0 && h > 0 && (w, h) != (self.render_width, self.render_height) {
+                    self.set_render_resolution(w, h);
+                }
+            }
+        }
+        // Every output is made again from the show's file. One left open
+        // is given its LED screens alone as a show opens — what it shows,
+        // on which screen, its map stay as they are now, and the next save
+        // writes them over the show brought back (Codex).
+        self.close_outputs_not_in(&[]);
+        // What a show opening adds to — its MIDI mappings — is the copy's
+        // alone: left, what was made since stayed, and the next save wrote
+        // it over the show brought back (Codex). Where OSC feedback goes is
+        // the show's alone as any show opens (see `osc_as_the_show_says`).
+        if brings_midi {
+            self.input.midi_mappings.clear_all();
+        }
+        let workspace = Workspace::new(self.session.workspace.root().to_path_buf());
+        self.another_show(workspace);
+        let loaded = self.load_workspace();
+        log::info!("The show brought back as it was opened {copy}");
+        Ok(loaded)
+    }
+
+    /// Save the show before another is put in its place. A pass of
+    /// automation still being written is closed into it first: left open,
+    /// what it held was written into the show that came next as the pass
+    /// ended, and was in no save of this one (Codex).
+    fn save_before_leaving(&mut self, layout: &UILayoutState) -> anyhow::Result<()> {
+        self.set_record_armed(false);
+        self.save_workspace(layout)
     }
 
     /// Another show from now on, its mixer replaced or not: what was asked
     /// of the one before is not put in this one (see `media_adds`). Not for
     /// a Save As, which moves this show.
+    ///
+    /// The transport starts over: where the show before was stopped is not
+    /// this one's place, and that it ran does not give this one's
+    /// arrangement the say — left, a show opened after the one before had
+    /// played to a minute was drawn as its arrangement has it at a minute,
+    /// black where that is a gap (Codex).
     fn another_show(&mut self, workspace: Workspace) {
         self.show_generation += 1;
+        self.transport.start_over();
         self.enter_show(workspace);
     }
 

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::isf::{compile_glsl_compute_to_spirv, compile_glsl_to_spirv, ISFMetadata, ISFShader};
 use crate::params::ShaderParams;
+use crate::renderer::pictures::{Picture, PictureFile};
 use crate::renderer::{
     BlitPipeline, ComputePipeline, DispatchMode, GpuContext, HapConvertPipeline, UnifiedPipeline,
 };
@@ -77,18 +78,59 @@ pub(super) fn upload_image_texture(
     (texture, view)
 }
 
+/// How many IMPORTED pictures [`load_imported_textures`] will come back
+/// with for a shader, told without reading one: all it names.
+///
+/// # Errors
+///
+/// A picture that names no file, or whose file is not there: the shader
+/// cannot be made (see [`load_imported_textures`]), so no pipeline is
+/// compiled ahead for it.
+pub(crate) fn imported_ahead(metadata: &ISFMetadata, shader_file_path: Option<&str>) -> Result<usize> {
+    let Some(imported) = &metadata.imported else {
+        return Ok(0);
+    };
+    let shader_dir = shader_file_path.map_or(std::path::Path::new("."), |p| {
+        std::path::Path::new(p)
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+    });
+    for (name, import_def) in imported {
+        let Some(rel_path) = import_def.path.as_ref() else {
+            anyhow::bail!("The shader's picture '{name}' names no file");
+        };
+        let path = shader_dir.join(rel_path);
+        if !path.is_file() {
+            anyhow::bail!("The shader's picture '{}' is not there", path.display());
+        }
+    }
+    Ok(imported.len())
+}
+
 /// Load ISF IMPORTED images from metadata and create GPU textures.
 /// Returns (name, texture, view) sorted alphabetically by name for deterministic binding order.
 ///
-/// PNG decoding runs in parallel across threads; GPU uploads are sequential.
+/// A picture read for this device before, its file standing as it did, is
+/// taken as it is on the GPU (`context.pictures`): it is not read again.
+/// For the rest PNG decoding runs in parallel across threads; GPU uploads
+/// are sequential.
+///
+/// # Errors
+///
+/// A picture that names no file, that cannot be read — its file not there,
+/// or not a picture — or that the GPU will not take. None is left out: the
+/// pictures after it would each be bound in the place of the one before,
+/// and a shader that reads only those would draw the wrong picture and say
+/// nothing. (One that could not be read used to be left out, with a line
+/// in the log.)
 pub(crate) fn load_imported_textures(
     metadata: &ISFMetadata,
     shader_file_path: Option<&str>,
     context: &GpuContext,
-) -> Vec<(String, wgpu::Texture, wgpu::TextureView)> {
+) -> Result<Vec<(String, wgpu::Texture, wgpu::TextureView)>> {
     let imported = match &metadata.imported {
         Some(map) if !map.is_empty() => map,
-        _ => return Vec::new(),
+        _ => return Ok(Vec::new()),
     };
 
     let shader_dir = shader_file_path.map_or(std::path::Path::new("."), |p| {
@@ -100,89 +142,75 @@ pub(crate) fn load_imported_textures(
     let mut entries: Vec<_> = imported.iter().collect();
     entries.sort_by_key(|(name, _)| (*name).clone());
 
-    // Collect paths for parallel decode
-    let load_list: Vec<_> = entries
-        .iter()
-        .filter_map(|(name, import_def)| {
-            let rel_path = import_def.path.as_ref()?;
-            Some(((*name).clone(), shader_dir.join(rel_path)))
-        })
-        .collect();
+    // Those on the GPU already are taken from there; the rest are to read.
+    // A file is asked about BEFORE it is read: changed meanwhile, the new
+    // picture is kept as the file that was, which it is not asked for as
+    // again. (Asked about after, the old picture would be kept as the new
+    // file, and handed out for it.)
+    let mut result = Vec::new();
+    let mut load_list = Vec::new();
+    for (name, import_def) in &entries {
+        let Some(rel_path) = import_def.path.as_ref() else {
+            anyhow::bail!("The shader's picture '{name}' names no file");
+        };
+        let path = shader_dir.join(rel_path);
+        let file = PictureFile::at(&path);
+        match file.as_ref().and_then(|file| context.pictures.kept(file)) {
+            Some(picture) => result.push(((*name).clone(), picture.texture, picture.view)),
+            None => load_list.push(((*name).clone(), path, file)),
+        }
+    }
 
     if load_list.is_empty() {
-        return Vec::new();
+        return Ok(result);
     }
+    let there = result.len();
+    let asked = load_list.len();
 
     let t0 = Instant::now();
 
     // Parallel PNG decode on threads, sequential GPU upload
     let decoded: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = load_list
-            .iter()
-            .map(|(name, path)| {
-                let name = name.clone();
-                let path = path.clone();
-                s.spawn(move || match image::open(&path) {
-                    Ok(img) => Some((name, img.to_rgba8())),
-                    Err(e) => {
-                        log::warn!(
-                            "IMPORTED '{}': failed to load '{}': {}",
-                            name,
-                            path.display(),
-                            e
-                        );
-                        None
-                    }
+            .into_iter()
+            .map(|(name, path, file)| {
+                s.spawn(move || {
+                    let read = image::open(&path).map(|img| img.to_rgba8());
+                    (name, path, file, read)
                 })
             })
             .collect();
         handles
             .into_iter()
-            .filter_map(|h| h.join().ok().flatten())
+            .filter_map(|h| h.join().ok())
             .collect()
     });
+    // (A decoding thread that died has taken its picture with it.)
+    if decoded.len() != asked {
+        anyhow::bail!("A picture of the shader could not be read: its decoding failed");
+    }
+    // (In the order of their names, as they were asked for: of several
+    // that cannot be read, the first by name is the one said.)
 
     // GPU upload (fast, sequential)
-    let mut result = Vec::with_capacity(decoded.len());
-    for (name, img) in &decoded {
-        let (w, h) = img.dimensions();
-        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(&format!("Imported: {name}")),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        context.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            img,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * w),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        result.push((name.clone(), texture, view));
+    for (name, path, file, read) in decoded {
+        let img = read.map_err(|error| {
+            anyhow::anyhow!(
+                "The shader's picture '{}' could not be read: {error}",
+                path.display()
+            )
+        })?;
+        context.pictures.count_read();
+        let picture = imported_picture(context, &name, &img).map_err(|error| {
+            anyhow::anyhow!(
+                "The GPU would not take the shader's picture '{}': {error}",
+                path.display()
+            )
+        })?;
+        if let Some(file) = file {
+            context.pictures.keep(file, picture.clone());
+        }
+        result.push((name, picture.texture, picture.view));
     }
 
     // Sort by name for deterministic binding order (threads may complete out of order)
@@ -190,12 +218,74 @@ pub(crate) fn load_imported_textures(
 
     let elapsed = t0.elapsed();
     log::info!(
-        "IMPORTED: loaded {} textures in {:.0?} (parallel decode)",
+        "IMPORTED: loaded {} textures in {:.0?} (parallel decode), {} of them there already",
         result.len(),
-        elapsed
+        elapsed,
+        there
     );
 
-    result
+    Ok(result)
+}
+
+/// `img` on the GPU, or what the GPU said against it. Its errors on this
+/// thread while the picture is made and filled are taken here — wgpu's
+/// error scopes are each thread's own — rather than left to the device's
+/// handler, which would put them on whatever the show is drawing: a
+/// picture that is none is not drawn with, nor kept to be handed out again.
+fn imported_picture(
+    context: &GpuContext,
+    name: &str,
+    img: &image::RgbaImage,
+) -> std::result::Result<Picture, wgpu::Error> {
+    let (w, h) = img.dimensions();
+    let size = wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+    };
+    let scopes = [
+        wgpu::ErrorFilter::Validation,
+        wgpu::ErrorFilter::OutOfMemory,
+        wgpu::ErrorFilter::Internal,
+    ]
+    .map(|errors| context.device.push_error_scope(errors));
+    let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(&format!("Imported: {name}")),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    context.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        img,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * w),
+            rows_per_image: Some(h),
+        },
+        size,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut refused = None;
+    // Popped in the reverse of the order they were pushed in.
+    for scope in scopes.into_iter().rev() {
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            refused.get_or_insert(error);
+        }
+    }
+    match refused {
+        Some(error) => Err(error),
+        None => Ok(Picture { texture, view }),
+    }
 }
 
 impl Deck {
@@ -289,6 +379,36 @@ impl Deck {
 }
 
 impl Deck {
+    /// Compile ahead the pipeline [`Self::new`] will ask for `shader` as an
+    /// input's — the pipeline alone: no textures, no buffers, no picture
+    /// read (see `UnifiedPipeline::compile_ahead`, which says what comes
+    /// back). Not for a compute shader, which is made another way.
+    ///
+    /// # Errors
+    ///
+    /// When the shader cannot be compiled, or the GPU will not have it.
+    pub fn compile_ahead(context: &GpuContext, shader: &ISFShader) -> Result<bool> {
+        let spirv = compile_glsl_to_spirv(&shader.fragment_source, &shader.name())
+            .context("Failed to compile shader to SPIR-V")?;
+        // As `make_pass_buffers` makes them: one for each target's name.
+        let pass_buffers: std::collections::HashSet<&str> = shader
+            .metadata
+            .passes
+            .iter()
+            .flatten()
+            .filter_map(|pass| pass.target.as_deref())
+            .collect();
+        UnifiedPipeline::compile_ahead(
+            context,
+            &spirv,
+            context.compositing_format,
+            false,
+            pass_buffers.len(),
+            imported_ahead(&shader.metadata, shader.file_path.as_deref())?,
+            shader.metadata.preprocessors.len(),
+        )
+    }
+
     /// Create a new deck from an ISF shader
     ///
     /// # Errors
@@ -344,7 +464,7 @@ impl Deck {
 
         // Load ISF IMPORTED images
         let imported_textures =
-            load_imported_textures(&shader.metadata, shader.file_path.as_deref(), context);
+            load_imported_textures(&shader.metadata, shader.file_path.as_deref(), context)?;
 
         // Create preprocessor texture slots from ISF PREPROCESSORS declarations
         let preprocessor_textures: Vec<super::PreprocessorSlot> = shader
@@ -379,8 +499,8 @@ impl Deck {
             })
             .collect();
 
-        let pipeline = UnifiedPipeline::new(
-            &context.device,
+        let pipeline = UnifiedPipeline::kept(
+            context,
             &spirv,
             context.compositing_format,
             false,
@@ -417,6 +537,7 @@ impl Deck {
         Ok(Self {
             uuid,
             param_prefix,
+            made_as: source_name.clone(),
             source_name,
             source_path,
             source,
@@ -428,6 +549,7 @@ impl Deck {
             effects: Vec::new(),
             opacity: 1.0,
             transparent: false,
+            listens: false,
             auto_playback: crate::engine::value::video::AutoPlayback::default(),
             camera_mode: None,
             camera_device: None,
@@ -442,6 +564,7 @@ impl Deck {
             external_source_coded_view: None,
             external_source_picture: None,
             tapped_picture: None,
+            holds_a_buss_picture: false,
             depth_rgb_view: None,
             depth_intrinsics: None,
             depth_source_size: None,
@@ -465,6 +588,8 @@ impl Deck {
             drawn_visible: None,
             drawn_share: 1.0,
             placed: None,
+            placed_later: Vec::new(),
+            transform_filtered: crate::deck::transform_filtered_said(),
             frames_uploaded: 0,
             render_scale: super::DeckRenderScale::Full,
             master_size: (width, height),
@@ -1290,6 +1415,7 @@ impl Deck {
         Self {
             uuid,
             param_prefix,
+            made_as: source_name.clone(),
             source_name,
             source_path,
             source,
@@ -1301,6 +1427,7 @@ impl Deck {
             effects: Vec::new(),
             opacity: 1.0,
             transparent: false,
+            listens: false,
             auto_playback: crate::engine::value::video::AutoPlayback::default(),
             camera_mode: None,
             camera_device: None,
@@ -1315,6 +1442,7 @@ impl Deck {
             external_source_coded_view: None,
             external_source_picture: None,
             tapped_picture: None,
+            holds_a_buss_picture: false,
             depth_rgb_view: None,
             depth_intrinsics: None,
             depth_source_size: None,
@@ -1338,6 +1466,8 @@ impl Deck {
             drawn_visible: None,
             drawn_share: 1.0,
             placed: None,
+            placed_later: Vec::new(),
+            transform_filtered: crate::deck::transform_filtered_said(),
             frames_uploaded: 0,
             render_scale: super::DeckRenderScale::Full,
             master_size: (width, height),
@@ -1655,6 +1785,7 @@ impl Deck {
         Ok(Self {
             uuid,
             param_prefix,
+            made_as: source_name.clone(),
             source_name,
             source_path,
             source,
@@ -1666,6 +1797,7 @@ impl Deck {
             effects: Vec::new(),
             opacity: 1.0,
             transparent: false,
+            listens: false,
             auto_playback: crate::engine::value::video::AutoPlayback::default(),
             camera_mode: None,
             camera_device: None,
@@ -1680,6 +1812,7 @@ impl Deck {
             external_source_coded_view: None,
             external_source_picture: None,
             tapped_picture: None,
+            holds_a_buss_picture: false,
             depth_rgb_view: None,
             depth_intrinsics: None,
             depth_source_size: None,
@@ -1703,6 +1836,8 @@ impl Deck {
             drawn_visible: None,
             drawn_share: 1.0,
             placed: None,
+            placed_later: Vec::new(),
+            transform_filtered: crate::deck::transform_filtered_said(),
             frames_uploaded: 0,
             render_scale: super::DeckRenderScale::Full,
             master_size: (width, height),

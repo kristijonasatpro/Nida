@@ -108,8 +108,14 @@ watch the GPU — next to the operator. What keeps that safe:
   each input's `on_air`. Change nothing on air that the operator has not asked for, and
   check the stream and the recording are stopped before quitting or
   updating Nida.
-- **Measure read-only.** The frame rate is `fps` in the state, late frames
-  `pacing.late_frames`; where the Mac tells, `pacing.gpu_busy_pct` is the
+- **Measure read-only.** The frame rate is `fps` in the state — the last
+  sixty frames over the time they took, however unevenly they came — and late frames
+  `pacing.late_frames`: of the last five seconds, the refreshes that showed
+  no new frame — missed by frames started more than half a frame late, or
+  the frames the show fell short of its rate by (a figure for those five seconds, not a
+  count that only rises: read it a few times). `pacing.tiles_resting` lists the inputs,
+  off air and heavy to draw, whose tiles are left undrawn for a while because
+  drawing them made frames start late. Where the Mac tells, `pacing.gpu_busy_pct` is the
   whole GPU's use and `pacing.gpu_time` Nida's over the last second, by
   part of the app and command buffer, in milliseconds a second. Sampling
   them changes nothing.
@@ -249,7 +255,7 @@ curl -X POST http://localhost:8080/api/channels/<ch_uuid>/decks/tap \
   -d '{"source": {"kind": "master_program"}}'
 ```
 
-A channel tap shows the channel's picture of this frame, a master tap — or a tap round a loop — the frame before. See [Program Tap](09-streaming-and-io.md#program-tap).
+A channel tap shows the channel's picture of this frame, a master tap — or a tap round a loop — the frame before. `{"kind": "bus", "uuid": "<bus_uuid>"}` shows a bus as it is on air, at its region's size, a frame late. See [Program Tap](09-streaming-and-io.md#program-tap).
 
 ### Add an effect, then tweak it
 

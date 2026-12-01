@@ -107,12 +107,7 @@ impl ApplicationHandler for UIRunner {
                     winit::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
                 })
             };
-            let mut window_attrs = crate::app::app_id::tagged(
-                Window::default_attributes()
-                    .with_title("Nida")
-                    .with_inner_size(winit::dpi::LogicalSize::new(1920, 1080)),
-                crate::app::app_id::MAIN,
-            );
+            let mut window_attrs = control_window();
             if let Some(icon) = window_icon {
                 window_attrs = window_attrs.with_window_icon(Some(icon));
             }
@@ -372,14 +367,40 @@ impl ApplicationHandler for UIRunner {
         if let Some(kept) = self.night_shift.give_back_now() {
             log::info!("Quit: {kept:?}");
         }
+        // The shader compiler's own tables go as the process ends, under a
+        // thread still compiling (see `isf::compiler`): the compiles under
+        // way are waited for, and the pipelines compiled ahead stop here.
+        if !crate::isf::compiler::end_compiling(COMPILES_END) {
+            log::warn!(
+                "Quit: a shader is still being compiled after {} s",
+                COMPILES_END.as_secs()
+            );
+        }
         // The process ends as this returns: the last lines into the log.
         crate::app::log_file::drain(std::time::Duration::from_secs(1));
     }
 }
 
+/// How long a quit waits for the shaders being compiled.
+const COMPILES_END: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How long the control window goes without the engine thread drawing a
 /// frame before it draws one anyway.
 const UI_FALLBACK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The control window as it is asked for: filling the screen it opens on,
+/// every time — as a double click on its title bar has it (macOS's zoom,
+/// not a full-screen Space of its own). The size is the one it goes back
+/// to when taken off the whole screen.
+fn control_window() -> winit::window::WindowAttributes {
+    crate::app::app_id::tagged(
+        Window::default_attributes()
+            .with_title("Nida")
+            .with_inner_size(winit::dpi::LogicalSize::new(1920, 1080))
+            .with_maximized(true),
+        crate::app::app_id::MAIN,
+    )
+}
 
 /// An event on an output window (main thread, engine borrowed).
 fn output_window_event(varda: &mut VardaApp, window_id: WindowId, event: WindowEvent) {
@@ -389,9 +410,11 @@ fn output_window_event(varda: &mut VardaApp, window_id: WindowId, event: WindowE
         return;
     }
     match event {
+        // An output's window does not take the output away (see
+        // `keep_output_window_by_id`): it stays as it is.
         WindowEvent::CloseRequested => {
-            if let Some(name) = varda.close_output_window_by_id(window_id) {
-                log::info!("Output window '{name}' closed");
+            if let Some(name) = varda.keep_output_window_by_id(window_id) {
+                log::info!("Output window '{name}' asked to close: the output is kept");
             }
         }
         WindowEvent::Resized(new_size) => {
@@ -442,6 +465,9 @@ impl UIRunner {
                 self.varda = Some(app);
             }
         }
+        // A zoom changed and not yet handed over to be written — still
+        // changing, or its frame's keeping not come round — goes now.
+        self.keep_zoom(true);
         if let Some(varda) = self.varda.as_mut() {
             if let Err(e) = varda.save_workspace(&self.layout) {
                 log::error!("{e}");
@@ -466,5 +492,18 @@ impl UIRunner {
         if let Some(kept) = self.night_shift.give_back_now() {
             log::info!("Quit: {kept:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The control window is asked for filling its screen — not as a
+    /// full-screen Space, which hides the menu bar and the other windows.
+    #[test]
+    fn the_control_window_opens_filling_its_screen() {
+        let asked = super::control_window();
+        assert!(asked.maximized);
+        assert!(asked.fullscreen.is_none());
+        assert_eq!(asked.title, "Nida");
     }
 }

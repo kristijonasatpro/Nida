@@ -25,6 +25,12 @@ The call runs in the ordinary Zoom or Teams app, on the Mac that runs Nida.
 - **Their slides** — have the call app show a shared screen in a window of
   its own (Zoom: *Use dual monitors* in its settings; Teams: pop the shared
   content out), and capture that window as another input.
+- **Each person over NDI** — when the call app sends its people as NDI
+  sources (Teams can), an NDI input for each brings that person's sound as
+  well, beside the call's own from **App sound**: heard twice, a moment
+  apart. In the Audio Mixer, untick **+ Input → Audio Auto for new NDI,
+  stream and capture sound** before they join: their NDI strips then start off
+  ([Audio Mixer → Inputs](16-audio-mixer.md#inputs)).
 
 ## Nida back to the call
 

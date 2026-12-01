@@ -125,7 +125,27 @@ impl InputFeed {
         }
     }
 
-    fn pull(&mut self, out: &mut [Frame]) {
+    /// Take the same sound from another connection from here on — in the
+    /// same format: what is held of it plays on, and what comes next
+    /// comes from `rx`. `false`, nothing changed, where the format is
+    /// another: that is picked up afresh.
+    pub(super) fn carry_on_from(
+        &mut self,
+        rx: crossbeam_channel::Receiver<PcmChunk>,
+        rate: u32,
+        channels: u16,
+    ) -> bool {
+        if rate.max(1) != self.rate || channels.max(1) != self.channels {
+            return false;
+        }
+        // (What the connection before had still to give is taken first.)
+        self.take_in();
+        self.rx = rx;
+        true
+    }
+
+    /// What has come since the last look, into what is held.
+    fn take_in(&mut self) {
         let ch = usize::from(self.channels);
         let (l, r) = (usize::from(self.left), usize::from(self.right));
         while let Ok(chunk) = self.rx.try_recv() {
@@ -136,6 +156,10 @@ impl InputFeed {
                 ]);
             }
         }
+    }
+
+    fn pull(&mut self, out: &mut [Frame]) {
+        self.take_in();
         let nominal = f64::from(self.rate) / f64::from(SAMPLE_RATE);
         let Some(step) = self.drift.step_for(&mut self.fifo, nominal, out.len()) else {
             return;
@@ -2163,6 +2187,59 @@ mod tests {
             (last_frame(&phones)[0] - 0.5).abs() < 1e-6,
             "no delay in the headphones"
         );
+    }
+
+    /// A feed that carries on from another connection — the same sound,
+    /// the same format — plays through the change: not one silent frame,
+    /// where a feed made new waits to fill first. Another format is not
+    /// carried on.
+    #[test]
+    fn a_feed_carries_on_from_another_connection_without_a_gap() {
+        let chunk = |frames: usize| PcmChunk {
+            samples: vec![0.3; frames * 2],
+            lost_before: 0,
+        };
+        let plays = |out: &[Frame]| out.iter().all(|f| (f[0] - 0.3).abs() < 1e-4 && (f[1] - 0.3).abs() < 1e-4);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut feed = InputFeed::network(rx, SAMPLE_RATE, 2, (0, 1));
+        let mut out = [[0.0; 2]; BLOCK_FRAMES];
+        // Its sound arriving block by block, till it plays.
+        let mut playing = false;
+        for _ in 0..400 {
+            tx.send(chunk(BLOCK_FRAMES)).unwrap();
+            out.fill([0.0; 2]);
+            feed.pull(&mut out);
+            if plays(&out) {
+                playing = true;
+                break;
+            }
+        }
+        assert!(playing, "it plays");
+        for block in 0..20 {
+            tx.send(chunk(BLOCK_FRAMES)).unwrap();
+            out.fill([0.0; 2]);
+            feed.pull(&mut out);
+            assert!(plays(&out), "steadily (block {block})");
+        }
+        // The other connection: what comes next comes from it.
+        let (other, rx) = crossbeam_channel::unbounded();
+        assert!(feed.carry_on_from(rx, SAMPLE_RATE, 2));
+        assert!(tx.send(chunk(1)).is_err(), "the one before is let go");
+        for block in 0..50 {
+            other.send(chunk(BLOCK_FRAMES)).unwrap();
+            out.fill([0.0; 2]);
+            feed.pull(&mut out);
+            assert!(plays(&out), "through the change (block {block} after it)");
+        }
+        let (_another, rx) = crossbeam_channel::unbounded();
+        assert!(!feed.carry_on_from(rx, 44_100, 2), "another format: picked up afresh");
+        // (A feed made new, for the difference: silent while it fills.)
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut new = InputFeed::network(rx, SAMPLE_RATE, 2, (0, 1));
+        tx.send(chunk(BLOCK_FRAMES)).unwrap();
+        out.fill([0.0; 2]);
+        new.pull(&mut out);
+        assert!(!plays(&out), "a new one waits to fill");
     }
 
     #[test]

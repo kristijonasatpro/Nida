@@ -459,6 +459,148 @@ fn a_recording_keeps_its_colours_through_the_gpu_conversion() {
     }
 }
 
+/// A recording at half the show's size — 1080 lines of a show of 2160 —
+/// holds, in each of its pixels, the average of what is SEEN of the four it
+/// covers: a page of black and white columns by turns comes out the mid-grey
+/// between them (128), as a resize of the page would have it. Averaged as
+/// light, as it was, the file held 188: fine dark text on a light ground was
+/// pale in every recording smaller than its show. And from the file's first
+/// frame: the recording asks for its picture's copy before the copies are
+/// made, not a frame late.
+///
+/// With the Mac's own encoder, as the operator records — its frames made
+/// NV12 on the GPU — and with x264, which is handed every frame from the
+/// first drawn (the Mac's may let its first go when it starts behind, so
+/// only this one tells the first frame was right).
+#[test]
+fn a_recording_at_half_the_shows_size_holds_the_mid_grey_of_fine_lines_from_its_first_frame() {
+    use varda::streaming::StreamEncoder;
+    if !ffmpeg_available() {
+        return;
+    }
+    let mut encoders = vec![StreamEncoder::Software];
+    if StreamEncoder::preferred() != StreamEncoder::Software {
+        encoders.push(StreamEncoder::preferred());
+    }
+    for encoder in encoders {
+        half_size_recording_holds_mid_grey(encoder);
+    }
+}
+
+fn half_size_recording_holds_mid_grey(encoder: varda::streaming::StreamEncoder) {
+    let Some(mut app) = app() else {
+        return;
+    };
+    ok(send_cmd(
+        &mut app,
+        EngineCommand::SetRenderResolution {
+            width: 640,
+            height: 360,
+        },
+    ));
+    ok(send_cmd(
+        &mut app,
+        EngineCommand::SetMixMode {
+            mode: varda::mixer::MixMode::Program,
+        },
+    ));
+    let state = app.build_engine_state();
+    let ch = state.mixer.channels[0].uuid.clone();
+    for deck in &state.mixer.channels[0].decks {
+        send_cmd(
+            &mut app,
+            EngineCommand::RemoveDeck {
+                deck_uuid: deck.uuid.clone(),
+            },
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("columns.png");
+    image::RgbaImage::from_fn(640, 360, |x, _| {
+        let v = if x.is_multiple_of(2) { 0 } else { 255 };
+        image::Rgba([v, v, v, 255])
+    })
+    .save(&page)
+    .unwrap();
+    assert!(matches!(
+        send_cmd(
+            &mut app,
+            EngineCommand::AddImageDeck {
+                channel_uuid: ch.clone(),
+                path: page,
+            },
+        ),
+        CommandResult::OkWithId { .. }
+    ));
+    ok(send_cmd(
+        &mut app,
+        EngineCommand::TakeToMain {
+            source: varda::mixer::MainSource::Channel(ch),
+            fade: false,
+        },
+    ));
+    run(&mut app, 0.2);
+    ok(send_cmd(
+        &mut app,
+        EngineCommand::SetRecordOptions {
+            options: RecordOptions {
+                folder: dir.path().to_path_buf(),
+                size: Some((320, 180)),
+                encoder,
+                ..RecordOptions::default()
+            },
+        },
+    ));
+    ok(send_cmd(&mut app, EngineCommand::StartRecording));
+    run(&mut app, 1.8);
+    let file = app.record_status().file.unwrap();
+    ok(send_cmd(&mut app, EngineCommand::StopRecording));
+    let _ = probe(Path::new(&file));
+
+    // The middle of a frame of the file: its first, and one a second in —
+    // asked for till the file, finished on another thread, gives it.
+    let middle = |seek: Option<&str>| -> Vec<i32> {
+        let wait_until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut command = std::process::Command::new("ffmpeg");
+            command.args(["-v", "error"]);
+            if let Some(at) = seek {
+                command.args(["-ss", at]);
+            }
+            let out = command
+                .args(["-i", &file, "-frames:v", "1"])
+                .args([
+                    "-vf",
+                    "crop=8:8:156:86",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            if out.status.success() && out.stdout.len() == 8 * 8 * 3 {
+                return out.stdout.iter().map(|&b| i32::from(b)).collect();
+            }
+            assert!(
+                Instant::now() < wait_until,
+                "{encoder:?}: no frame at {seek:?} in the file: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    for (which, seek) in [("the file's first frame", None), ("a second in", Some("1"))] {
+        let got = middle(seek);
+        assert!(
+            got.iter().all(|v| (v - 128).abs() <= 10),
+            "{encoder:?}, {which}: the mid-grey of black and white is 128 (as light it was 188), the file holds {:?}",
+            &got[..12]
+        );
+    }
+}
+
 /// The status gives the rate the file is written at — its own when one is
 /// set — beside the rate frames reach the encoder at.
 #[test]

@@ -592,21 +592,93 @@ pub enum SourceConfig {
         /// each in turn at the delay that keeps them even.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lowest_latency: bool,
+        /// How its picture is fitted to the frame; absent, Fill — as in a
+        /// show saved before it was kept.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::deck::ScalingMode::is_default"
+        )]
+        scaling_mode: crate::deck::ScalingMode,
     },
     /// NDI network video source (matched by name on restore)
-    Ndi { name: String },
+    Ndi {
+        name: String,
+        /// How its picture is fitted to the frame; absent, Fill — as in a
+        /// show saved before it was kept.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::deck::ScalingMode::is_default"
+        )]
+        scaling_mode: crate::deck::ScalingMode,
+    },
     /// Syphon inter-app video source (matched by server name on restore, macOS only)
-    Syphon { name: String },
+    Syphon {
+        name: String,
+        /// How its picture is fitted to the frame; absent, Fill — as in a
+        /// show saved before it was kept.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::deck::ScalingMode::is_default"
+        )]
+        scaling_mode: crate::deck::ScalingMode,
+    },
     /// SRT network video source (url + mode, reconnected on restore)
-    Srt { url: String, mode: String },
+    Srt {
+        url: String,
+        mode: String,
+        /// How its picture is fitted to the frame; absent, Fill — as in a
+        /// show saved before it was kept.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::deck::ScalingMode::is_default"
+        )]
+        scaling_mode: crate::deck::ScalingMode,
+    },
     /// HLS stream source (reconnected on restore)
-    Hls { url: String },
+    Hls {
+        url: String,
+        /// How its picture is fitted to the frame; absent, Fill — as in a
+        /// show saved before it was kept.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::deck::ScalingMode::is_default"
+        )]
+        scaling_mode: crate::deck::ScalingMode,
+    },
     /// DASH stream source (reconnected on restore)
-    Dash { url: String },
+    Dash {
+        url: String,
+        /// How its picture is fitted to the frame; absent, Fill — as in a
+        /// show saved before it was kept.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::deck::ScalingMode::is_default"
+        )]
+        scaling_mode: crate::deck::ScalingMode,
+    },
     /// RTMP stream source (reconnected on restore)
-    Rtmp { url: String, mode: String },
+    Rtmp {
+        url: String,
+        mode: String,
+        /// How its picture is fitted to the frame; absent, Fill — as in a
+        /// show saved before it was kept.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::deck::ScalingMode::is_default"
+        )]
+        scaling_mode: crate::deck::ScalingMode,
+    },
     /// HTML content source (URL or file path, rendered via Servo)
-    Html { url: String },
+    Html {
+        url: String,
+        /// How its picture is fitted to the frame; absent, Fill — as in a
+        /// show saved before it was kept.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::deck::ScalingMode::is_default"
+        )]
+        scaling_mode: crate::deck::ScalingMode,
+    },
     /// Depth sensor (Kinect/LIDAR point cloud, matched by name on restore)
     DepthSensor {
         name: String,
@@ -714,11 +786,94 @@ pub enum SourceConfig {
 
 /// The tap point a scene records. Channels are referenced by UUID so a tap
 /// survives reordering, which already carries semantic weight in the mixer.
+///
+/// In a show's file a bus is written as a channel whose UUID is `bus:` and
+/// the bus's ([`TapSourceOnDisk`]): a Nida from before a bus could be shown
+/// as a layer reads that layer as one of a channel that is not there — it
+/// shows nothing, the rest of the show opens — and writes it back as it
+/// read it, so the layer is the bus's still when the show is opened here
+/// again, whichever Nida saved it last and whether the bus is there or not.
+/// (No channel has such a UUID.) Written as a kind that Nida does not
+/// know, the whole scene would be refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(from = "TapSourceOnDisk", into = "TapSourceOnDisk")]
 pub enum TapSourceConfig {
     MasterProgram,
     Channel { uuid: String },
+    /// A bus's program as it is shown (see [`crate::deck::TapSource::Bus`]).
+    Bus { uuid: String },
+}
+
+/// What a bus's UUID is written after, as a channel's, in a show's file.
+/// (No channel Nida makes has such a UUID. One in a show's file put together
+/// by hand is that channel: see `Mixer::prepare_taps`.)
+pub(crate) const BUS_WRITTEN_AS_A_CHANNEL: &str = "bus:";
+
+impl SourceConfig {
+    /// How a live source's picture — a camera's, an NDI or Syphon source's,
+    /// a stream's, a page's — is fitted to the frame, as saved. None for
+    /// every other kind of layer (which keep theirs with what else they
+    /// keep, or have none).
+    #[must_use]
+    pub fn live_scaling_mode(&self) -> Option<crate::deck::ScalingMode> {
+        match self {
+            Self::Camera { scaling_mode, .. }
+            | Self::Ndi { scaling_mode, .. }
+            | Self::Syphon { scaling_mode, .. }
+            | Self::Srt { scaling_mode, .. }
+            | Self::Hls { scaling_mode, .. }
+            | Self::Dash { scaling_mode, .. }
+            | Self::Rtmp { scaling_mode, .. }
+            | Self::Html { scaling_mode, .. } => Some(*scaling_mode),
+            _ => None,
+        }
+    }
+}
+
+impl TapSourceConfig {
+    /// A channel's tap as a show's file or a request has it: a bus's, where
+    /// the UUID is written as a bus's is there.
+    #[must_use]
+    pub fn of_a_channel_as_written(uuid: String) -> Self {
+        match uuid.strip_prefix(BUS_WRITTEN_AS_A_CHANNEL) {
+            Some(bus) => Self::Bus {
+                uuid: bus.to_string(),
+            },
+            None => Self::Channel { uuid },
+        }
+    }
+}
+
+/// [`TapSourceConfig`] as a show's file has it.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TapSourceOnDisk {
+    MasterProgram,
+    Channel { uuid: String },
+    /// Read only — a command may name a bus so; never written.
+    Bus { uuid: String },
+}
+
+impl From<TapSourceOnDisk> for TapSourceConfig {
+    fn from(on_disk: TapSourceOnDisk) -> Self {
+        match on_disk {
+            TapSourceOnDisk::MasterProgram => Self::MasterProgram,
+            TapSourceOnDisk::Channel { uuid } => Self::of_a_channel_as_written(uuid),
+            TapSourceOnDisk::Bus { uuid } => Self::Bus { uuid },
+        }
+    }
+}
+
+impl From<TapSourceConfig> for TapSourceOnDisk {
+    fn from(source: TapSourceConfig) -> Self {
+        match source {
+            TapSourceConfig::MasterProgram => Self::MasterProgram,
+            TapSourceConfig::Channel { uuid } => Self::Channel { uuid },
+            TapSourceConfig::Bus { uuid } => Self::Channel {
+                uuid: format!("{BUS_WRITTEN_AS_A_CHANNEL}{uuid}"),
+            },
+        }
+    }
 }
 
 impl From<&crate::deck::TapSource> for TapSourceConfig {
@@ -726,6 +881,7 @@ impl From<&crate::deck::TapSource> for TapSourceConfig {
         match source {
             crate::deck::TapSource::MasterProgram => Self::MasterProgram,
             crate::deck::TapSource::Channel(uuid) => Self::Channel { uuid: uuid.clone() },
+            crate::deck::TapSource::Bus(uuid) => Self::Bus { uuid: uuid.clone() },
         }
     }
 }
@@ -735,6 +891,7 @@ impl From<&TapSourceConfig> for crate::deck::TapSource {
         match cfg {
             TapSourceConfig::MasterProgram => Self::MasterProgram,
             TapSourceConfig::Channel { uuid } => Self::Channel(uuid.clone()),
+            TapSourceConfig::Bus { uuid } => Self::Bus(uuid.clone()),
         }
     }
 }
@@ -917,6 +1074,10 @@ pub struct EffectConfig {
     /// Where the effect shows; everywhere when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<crate::engine::value::mask::EffectMask>,
+    /// A frame's settings that were brought to it from the frame before
+    /// (see `Effect::carried`): the operator's, though as the frame comes.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub carried: std::collections::BTreeSet<String>,
 }
 
 impl EffectConfig {
@@ -928,6 +1089,7 @@ impl EffectConfig {
             enabled: effect.enabled,
             params: effect.params.values.clone(),
             mask: effect.mask.clone(),
+            carried: effect.carried.clone(),
         }
     }
 }
@@ -1217,12 +1379,12 @@ impl SourceConfig {
                     errors.push(format!("{prefix}: camera name is empty"));
                 }
             }
-            SourceConfig::Ndi { name } => {
+            SourceConfig::Ndi { name, .. } => {
                 if name.trim().is_empty() {
                     errors.push(format!("{prefix}: NDI name is empty"));
                 }
             }
-            SourceConfig::Syphon { name } => {
+            SourceConfig::Syphon { name, .. } => {
                 if name.trim().is_empty() {
                     errors.push(format!("{prefix}: Syphon name is empty"));
                 }
@@ -1232,12 +1394,12 @@ impl SourceConfig {
                     errors.push(format!("{prefix}: SRT url is empty"));
                 }
             }
-            SourceConfig::Hls { url } => {
+            SourceConfig::Hls { url, .. } => {
                 if url.trim().is_empty() {
                     errors.push(format!("{prefix}: HLS url is empty"));
                 }
             }
-            SourceConfig::Dash { url } => {
+            SourceConfig::Dash { url, .. } => {
                 if url.trim().is_empty() {
                     errors.push(format!("{prefix}: DASH url is empty"));
                 }
@@ -1247,7 +1409,7 @@ impl SourceConfig {
                     errors.push(format!("{prefix}: RTMP url is empty"));
                 }
             }
-            SourceConfig::Html { url } => {
+            SourceConfig::Html { url, .. } => {
                 if url.trim().is_empty() {
                     errors.push(format!("{prefix}: HTML url is empty"));
                 }
@@ -1300,12 +1462,16 @@ impl SourceConfig {
                 }
             }
             SourceConfig::Tap { source, .. } => {
-                if let TapSourceConfig::Channel { uuid } = source {
-                    // A missing channel is a restore-time warning, not a
-                    // validation error; an empty UUID can never match anything.
-                    if uuid.trim().is_empty() {
+                // A missing channel or bus is a restore-time warning, not a
+                // validation error; an empty UUID can never match anything.
+                match source {
+                    TapSourceConfig::Channel { uuid } if uuid.trim().is_empty() => {
                         errors.push(format!("{prefix}: tap channel uuid is empty"));
                     }
+                    TapSourceConfig::Bus { uuid } if uuid.trim().is_empty() => {
+                        errors.push(format!("{prefix}: tap bus uuid is empty"));
+                    }
+                    _ => {}
                 }
             }
             // A missing file is skipped as the list plays, not refused here;
@@ -1574,6 +1740,9 @@ mod tests {
             TapSourceConfig::Channel {
                 uuid: "a1b2c3d4".into(),
             },
+            TapSourceConfig::Bus {
+                uuid: "576ef670".into(),
+            },
         ] {
             let cfg = SourceConfig::Tap {
                 source: source.clone(),
@@ -1592,6 +1761,124 @@ mod tests {
                 other => panic!("expected a tap, got {other:?}"),
             }
         }
+    }
+
+    /// A layer of a bus is written so that a Nida from before a bus could be
+    /// a layer's source still opens the show: as a channel's, its UUID
+    /// `bus:` and the bus's — to that Nida a layer of a channel that is not
+    /// there, which it writes back as it read it; read here, the bus's
+    /// again. A kind it does not know would have it refuse the whole scene.
+    /// A channel's is written as it always was, and a command may name a
+    /// bus as one.
+    #[test]
+    fn a_layer_of_a_bus_is_written_so_that_an_older_nida_opens_the_show() {
+        /// What a Nida from before has for a tap's source.
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum AsAnOlderNidaReadsIt {
+            MasterProgram,
+            Channel { uuid: String },
+        }
+        let of_a_bus = SourceConfig::Tap {
+            source: TapSourceConfig::Bus {
+                uuid: "576ef670".into(),
+            },
+            scaling_mode: crate::deck::ScalingMode::Fit,
+        };
+        let written = serde_json::to_value(&of_a_bus).expect("serialize");
+        assert_eq!(
+            written["source"],
+            serde_json::json!({"kind": "channel", "uuid": "bus:576ef670"})
+        );
+        let read_here: TapSourceConfig = serde_json::from_value(written["source"].clone()).expect("read back");
+        assert_eq!(
+            read_here,
+            TapSourceConfig::Bus {
+                uuid: "576ef670".into()
+            },
+            "the bus's layer, read back"
+        );
+        let named: TapSourceConfig =
+            serde_json::from_value(serde_json::json!({"kind": "bus", "uuid": "576ef670"})).expect("a command");
+        assert_eq!(
+            named,
+            TapSourceConfig::Bus {
+                uuid: "576ef670".into()
+            }
+        );
+        let of_a_channel = SourceConfig::Tap {
+            source: TapSourceConfig::Channel {
+                uuid: "a1b2c3d4".into(),
+            },
+            scaling_mode: crate::deck::ScalingMode::Fit,
+        };
+        let written = serde_json::to_value(&of_a_channel).expect("serialize");
+        assert_eq!(
+            written["source"],
+            serde_json::json!({"kind": "channel", "uuid": "a1b2c3d4"}),
+            "a channel's as ever"
+        );
+        let read_here: TapSourceConfig = serde_json::from_value(written["source"].clone()).expect("read back");
+        assert_eq!(
+            read_here,
+            TapSourceConfig::Channel {
+                uuid: "a1b2c3d4".into()
+            },
+            "and a channel's when read"
+        );
+        // That older Nida reads the bus's as a channel's.
+        let json = serde_json::to_string(&of_a_bus).expect("serialize");
+        let whole: serde_json::Value = serde_json::from_str(&json).expect("json");
+        let read: AsAnOlderNidaReadsIt = serde_json::from_value(whole["source"].clone()).expect("it opens");
+        assert_eq!(
+            read,
+            AsAnOlderNidaReadsIt::Channel {
+                uuid: "bus:576ef670".into()
+            }
+        );
+        assert_ne!(read, AsAnOlderNidaReadsIt::MasterProgram);
+    }
+
+    /// A live source — a camera, an NDI or Syphon source, a stream, a page —
+    /// is written with how its picture is fitted to the frame when that is
+    /// not Fill, and read back so; Fill writes nothing (the file of a show
+    /// that never set it is as it was), and a show saved before the mode
+    /// was kept reads as Fill. Other kinds of layer have none here.
+    #[test]
+    fn a_live_source_keeps_how_its_picture_is_fitted() {
+        use crate::deck::ScalingMode;
+        let kinds = [
+            r#"{"type":"Camera","name":"USB Capture HDMI"}"#,
+            r#"{"type":"Ndi","name":"STUDIO (Speaker)"}"#,
+            r#"{"type":"Syphon","name":"Simple Server"}"#,
+            r#"{"type":"Srt","url":"srt://venue:9000","mode":"caller"}"#,
+            r#"{"type":"Hls","url":"https://cdn.example.com/live/index.m3u8"}"#,
+            r#"{"type":"Dash","url":"https://cdn.example.com/live/manifest.mpd"}"#,
+            r#"{"type":"Rtmp","url":"rtmp://live.example.com/app/stream","mode":"pull"}"#,
+            r#"{"type":"Html","url":"https://example.com/page.html"}"#,
+        ];
+        for old in kinds {
+            // As saved before the mode was kept: Fill, and written as it was.
+            let source: SourceConfig = serde_json::from_str(old).unwrap();
+            assert_eq!(source.live_scaling_mode(), Some(ScalingMode::Fill), "{old}");
+            let written = serde_json::to_value(&source).unwrap();
+            assert_eq!(written, serde_json::from_str::<serde_json::Value>(old).unwrap());
+            // Set to something else: written, and read back.
+            for mode in [ScalingMode::Fit, ScalingMode::Stretch, ScalingMode::Center] {
+                let mut set = written.clone();
+                set["scaling_mode"] = serde_json::to_value(mode).unwrap();
+                let source: SourceConfig = serde_json::from_value(set.clone()).unwrap();
+                assert_eq!(source.live_scaling_mode(), Some(mode), "{old}");
+                assert_eq!(serde_json::to_value(&source).unwrap(), set, "{old}");
+            }
+        }
+        let colour = SourceConfig::SolidColor { color: [0.0; 4] };
+        assert_eq!(colour.live_scaling_mode(), None);
+        let picture = SourceConfig::Image {
+            path: "a.png".into(),
+            scaling_mode: ScalingMode::Fit,
+        };
+        assert_eq!(picture.live_scaling_mode(), None, "its own, with its path");
     }
 
     /// `scaling_mode` is `#[serde(default)]`, so a scene written before the
@@ -1630,6 +1917,14 @@ mod tests {
             absent.validate("d").is_empty(),
             "a tap naming a channel that is not in this scene must load unbound, not fail"
         );
+        // A bus's likewise: one that names none is refused, one that names a
+        // bus the show no longer has loads, and shows nothing.
+        let of = |uuid: &str| SourceConfig::Tap {
+            source: TapSourceConfig::Bus { uuid: uuid.into() },
+            scaling_mode: crate::deck::ScalingMode::default(),
+        };
+        assert!(!of(" ").validate("d").is_empty());
+        assert!(of("576ef670").validate("d").is_empty());
     }
 
     // ── Round-trip serialization ─────────────────────────────────────
@@ -1744,6 +2039,7 @@ mod tests {
                     p
                 },
                 mask: None,
+                carried: std::collections::BTreeSet::new(),
             }],
             modulation: ModulationEngine::default(),
             macros: MacroBank::default(),
@@ -1881,6 +2177,7 @@ mod tests {
             colour,
             profile: profile.clone(),
             lowest_latency: true,
+            scaling_mode: crate::deck::ScalingMode::default(),
         };
         let json = serde_json::to_string(&source).unwrap();
         let restored: SourceConfig = serde_json::from_str(&json).unwrap();
@@ -1892,6 +2189,7 @@ mod tests {
                 colour: colour_back,
                 profile: profile_back,
                 lowest_latency,
+                ..
             } => {
                 assert!(lowest_latency, "kept");
                 assert_eq!(name, "FaceTime HD");
@@ -1927,6 +2225,7 @@ mod tests {
             colour: crate::engine::value::camera::CameraColour::default(),
             profile: crate::engine::value::camera::CameraProfile::Normal,
             lowest_latency: false,
+            scaling_mode: crate::deck::ScalingMode::default(),
         };
         let json = serde_json::to_string(&plain).unwrap();
         assert!(
@@ -1941,6 +2240,7 @@ mod tests {
             colour: crate::engine::value::camera::CameraColour::default(),
             profile: crate::engine::value::camera::CameraProfile::SonySLog3Cine,
             lowest_latency: false,
+            scaling_mode: crate::deck::ScalingMode::default(),
         };
         assert!(
             serde_json::to_string(&s_log3)
@@ -2443,6 +2743,7 @@ mod tests {
             enabled: true,
             params: HashMap::new(),
             mask: None,
+            carried: std::collections::BTreeSet::new(),
         };
         let errors = fx.validate("fx[0]");
         assert!(!errors.is_empty());
@@ -2453,11 +2754,12 @@ mod tests {
         let source = SourceConfig::Rtmp {
             url: "rtmp://live.example.com/app/stream".to_string(),
             mode: "pull".to_string(),
+            scaling_mode: crate::deck::ScalingMode::default(),
         };
         let json = serde_json::to_string(&source).unwrap();
         let restored: SourceConfig = serde_json::from_str(&json).unwrap();
         match restored {
-            SourceConfig::Rtmp { url, mode } => {
+            SourceConfig::Rtmp { url, mode, .. } => {
                 assert_eq!(url, "rtmp://live.example.com/app/stream");
                 assert_eq!(mode, "pull");
             }
@@ -2469,11 +2771,12 @@ mod tests {
     fn scene_config_roundtrip_ndi_source() {
         let source = SourceConfig::Ndi {
             name: "STUDIO (Camera 1)".to_string(),
+            scaling_mode: crate::deck::ScalingMode::default(),
         };
         let json = serde_json::to_string(&source).unwrap();
         let restored: SourceConfig = serde_json::from_str(&json).unwrap();
         match restored {
-            SourceConfig::Ndi { name } => assert_eq!(name, "STUDIO (Camera 1)"),
+            SourceConfig::Ndi { name, .. } => assert_eq!(name, "STUDIO (Camera 1)"),
             _ => panic!("Expected Ndi source"),
         }
     }
@@ -2482,11 +2785,12 @@ mod tests {
     fn scene_config_roundtrip_syphon_source() {
         let source = SourceConfig::Syphon {
             name: "Simple Server".to_string(),
+            scaling_mode: crate::deck::ScalingMode::default(),
         };
         let json = serde_json::to_string(&source).unwrap();
         let restored: SourceConfig = serde_json::from_str(&json).unwrap();
         match restored {
-            SourceConfig::Syphon { name } => assert_eq!(name, "Simple Server"),
+            SourceConfig::Syphon { name, .. } => assert_eq!(name, "Simple Server"),
             _ => panic!("Expected Syphon source"),
         }
     }
@@ -2496,11 +2800,12 @@ mod tests {
         let source = SourceConfig::Srt {
             url: "srt://192.168.1.10:9000".to_string(),
             mode: "caller".to_string(),
+            scaling_mode: crate::deck::ScalingMode::default(),
         };
         let json = serde_json::to_string(&source).unwrap();
         let restored: SourceConfig = serde_json::from_str(&json).unwrap();
         match restored {
-            SourceConfig::Srt { url, mode } => {
+            SourceConfig::Srt { url, mode, .. } => {
                 assert_eq!(url, "srt://192.168.1.10:9000");
                 assert_eq!(mode, "caller");
             }
@@ -2512,11 +2817,12 @@ mod tests {
     fn scene_config_roundtrip_hls_source() {
         let source = SourceConfig::Hls {
             url: "https://cdn.example.com/live/index.m3u8".to_string(),
+            scaling_mode: crate::deck::ScalingMode::default(),
         };
         let json = serde_json::to_string(&source).unwrap();
         let restored: SourceConfig = serde_json::from_str(&json).unwrap();
         match restored {
-            SourceConfig::Hls { url } => {
+            SourceConfig::Hls { url, .. } => {
                 assert_eq!(url, "https://cdn.example.com/live/index.m3u8");
             }
             _ => panic!("Expected Hls source"),
@@ -2527,11 +2833,12 @@ mod tests {
     fn scene_config_roundtrip_dash_source() {
         let source = SourceConfig::Dash {
             url: "https://cdn.example.com/live/manifest.mpd".to_string(),
+            scaling_mode: crate::deck::ScalingMode::default(),
         };
         let json = serde_json::to_string(&source).unwrap();
         let restored: SourceConfig = serde_json::from_str(&json).unwrap();
         match restored {
-            SourceConfig::Dash { url } => {
+            SourceConfig::Dash { url, .. } => {
                 assert_eq!(url, "https://cdn.example.com/live/manifest.mpd");
             }
             _ => panic!("Expected Dash source"),
@@ -2545,10 +2852,12 @@ mod tests {
     fn scene_config_url_variants_are_tag_discriminated() {
         let hls_json = serde_json::to_string(&SourceConfig::Hls {
             url: "u".to_string(),
+            scaling_mode: crate::deck::ScalingMode::default(),
         })
         .unwrap();
         let dash_json = serde_json::to_string(&SourceConfig::Dash {
             url: "u".to_string(),
+            scaling_mode: crate::deck::ScalingMode::default(),
         })
         .unwrap();
         assert!(hls_json.contains("\"type\":\"Hls\""));
@@ -2567,11 +2876,12 @@ mod tests {
     fn scene_config_roundtrip_html_source() {
         let source = SourceConfig::Html {
             url: "https://example.com/visuals.html".to_string(),
+            scaling_mode: crate::deck::ScalingMode::default(),
         };
         let json = serde_json::to_string(&source).unwrap();
         let restored: SourceConfig = serde_json::from_str(&json).unwrap();
         match restored {
-            SourceConfig::Html { url } => {
+            SourceConfig::Html { url, .. } => {
                 assert_eq!(url, "https://example.com/visuals.html");
             }
             _ => panic!("Expected Html source"),

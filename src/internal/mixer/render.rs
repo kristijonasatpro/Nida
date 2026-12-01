@@ -698,8 +698,83 @@ impl Mixer {
             let current: std::collections::HashSet<String> =
                 self.channels.iter().map(|c| c.uuid().to_string()).collect();
             self.drawn_on.retain(|uuid, _| current.contains(uuid));
+            self.tile_rests.retain(|uuid, _| current.contains(uuid));
+        }
+        // The tiles drawn in the frame whose work on the GPU this frame
+        // waited for — the one before, or two or three back with frames
+        // drawn ahead — by what this frame says of them: started late,
+        // their draws were too much for a frame, and they give way; on
+        // time, they were not (see `frame_started_late`).
+        let started_late = self.frame_started_late.take();
+        // A show with no rate has no frame that is late, and none to say a
+        // tile's draws are light again: nothing is held in it (two tiles
+        // on one turn, both tried again, would wait on each other for ever).
+        if target_fps == 0 {
+            self.tile_rests.clear();
+            self.tiled.clear();
+        }
+        let back = self.frames_in_flight.clamp(1, 3) as usize;
+        if std::mem::replace(&mut self.tiled_back, back) != back {
+            self.tiled.clear();
+        }
+        while self.tiled.len() > back {
+            self.tiled.pop_front();
+        }
+        let told_of = if self.tiled.len() == back {
+            self.tiled.pop_front().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for uuid in told_of {
+            // (This frame's start tells nothing: they are left as they are.)
+            let Some(started_late) = started_late else {
+                break;
+            };
+            // (One removed since: nothing is held.)
+            if !self.channels.iter().any(|ch| ch.uuid() == uuid) {
+                continue;
+            }
+            let rest = self.tile_rests.get(&uuid).copied();
+            // A tile already resting is told nothing more: what is said now
+            // is of a draw made before its rest began — with frames drawn
+            // ahead and a tile's turn every other frame (a show at 24), a
+            // draw still on its way when the rest was given; on time, it
+            // would take the rest away again.
+            if rest.is_some_and(|rest| rest.resting(frame)) {
+                continue;
+            }
+            match super::tile_rest_after(rest, started_late, frame, target_fps) {
+                Some(rest) => {
+                    // Said as its rest grows — a second, two, four, eight —
+                    // not each time the longest is given again.
+                    let longer = self
+                        .tile_rests
+                        .get(&uuid)
+                        .is_none_or(|was| was.frames != rest.frames);
+                    if rest.resting(frame) && longer {
+                        let name = self
+                            .channels
+                            .iter()
+                            .find(|ch| ch.uuid() == uuid)
+                            .map_or("", |ch| ch.name.as_str());
+                        log::info!(
+                            "[TILES] '{name}', off air, is heavy to draw: its tile made a frame start late and is left {} frames",
+                            rest.frames
+                        );
+                    }
+                    self.tile_rests.insert(uuid, rest);
+                }
+                None => {
+                    self.tile_rests.remove(&uuid);
+                }
+            }
         }
         let mut tile_now = vec![false; count];
+        // Those whose tile's turn it is this frame: a late start laid to
+        // this frame is theirs (what they show, drawn with them, is theirs
+        // too). One entry a frame, tiles shown or not: it is by counting
+        // frames back that a late start finds its frame.
+        let mut turns = Vec::new();
         if self.tile_previews {
             let mut queue: Vec<usize> = self
                 .tile_channels
@@ -713,11 +788,31 @@ impl Mixer {
                             .wrapping_add(u32::try_from(ch).unwrap_or(0))
                             % every
                             == 0
+                        && !self
+                            .tile_rests
+                            .get(self.channels[ch].uuid())
+                            .is_some_and(|rest| rest.resting(frame))
                 })
                 .collect();
+            // Of those tried again after a rest, one a turn: channels that
+            // share a turn (the second and the eighth, at 60) are told of
+            // one frame, and tried together a light one would rest for
+            // ever for the heavy one beside it.
+            let mut one_tried = false;
+            queue.retain(|&ch| {
+                let tried = self
+                    .tile_rests
+                    .get(self.channels[ch].uuid())
+                    .is_some_and(|rest| rest.tried_again(frame));
+                !(tried && std::mem::replace(&mut one_tried, true))
+            });
             for &ch in &queue {
                 tile_now[ch] = true;
             }
+            turns = queue
+                .iter()
+                .map(|&ch| self.channels[ch].uuid().to_string())
+                .collect();
             while let Some(at) = queue.pop() {
                 for &shown in self.tap_shows.get(at).map_or(&[][..], Vec::as_slice) {
                     if shown < count && !needed[shown] && !tile_now[shown] && !lately[shown] {
@@ -726,6 +821,11 @@ impl Mixer {
                     }
                 }
             }
+        }
+        // (None in a show with no rate: given one, its first frames would
+        // speak of draws made while no frame could be late.)
+        if target_fps > 0 {
+            self.tiled.push_back(turns);
         }
         let bpm = audio_data.bpm.map(f64::from);
         // A channel shown in another renders first (see `prepare_taps`).
@@ -739,6 +839,15 @@ impl Mixer {
             // about whether it reaches the program. Culling it would show that
             // deck black. See spec/program-tap.md.
             let spared = needed[ch_idx];
+            // On air, or watched: drawn every frame whatever it costs, and
+            // nothing is held against its tile any more.
+            if !culled || spared {
+                self.tile_rests.remove(channel.uuid());
+                // (Nor is a draw of its tile still to be told of laid to it.)
+                for turns in &mut self.tiled {
+                    turns.retain(|uuid| uuid != channel.uuid());
+                }
+            }
             if culled && !spared {
                 // Shown only as a tile in the control window: drawn a few
                 // times a second while its tile is seen, the channels taking
@@ -786,6 +895,9 @@ impl Mixer {
                         slot.render_cost_us = 0.0;
                         slot.gpu_render_cost_us = 0.0;
                     }
+                    // (Its copy as code values, where a layer shows it
+                    // scaled, is of the clear picture already: made when
+                    // that was drawn, or as the copy came.)
                     continue;
                 }
                 channel.settle_blank = true;
@@ -809,6 +921,10 @@ impl Mixer {
                 continue;
             }
             rendered_channels += 1;
+            // Its picture as code values, for the layers that show it at
+            // another size: they draw after it (see `prepare_taps`) and
+            // filter the copy.
+            copy_as_coded(context, &mut self.coded_copy, channel);
 
             // Per-channel GPU drain when profiling
             if profiling {
@@ -2399,4 +2515,28 @@ impl MainUnit<'_> {
         self.clears = false;
         self.passes += 1;
     }
+}
+
+/// Fill `channel`'s copy of its picture as code values, where one is wanted
+/// (see `Channel::coded_view`) and is not of this very picture already,
+/// with `copy` — built here the first time.
+pub(super) fn copy_as_coded(
+    context: &GpuContext,
+    copy: &mut Option<crate::renderer::blit::BlitPipeline>,
+    channel: &mut crate::channel::Channel,
+) {
+    if !channel.coded_wanted {
+        return;
+    }
+    let copy = match copy {
+        Some(copy) => copy,
+        None => match crate::renderer::blit::BlitPipeline::new(&context.device, context.compositing_format) {
+            Ok(made) => copy.insert(made),
+            Err(e) => {
+                log::warn!("An input shown scaled is filtered as light: {e}");
+                return;
+            }
+        },
+    };
+    channel.copy_as_coded(context, copy);
 }

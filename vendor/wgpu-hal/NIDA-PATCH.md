@@ -27,6 +27,19 @@ Taken unchanged from crates.io (wgpu-hal 30.0.0), with these changes in
   rather than wait forever; and layer settings changed off the main thread
   are committed at once (`CATransaction flush`).
 
+- A surface can be told to tag what it shows as sRGB
+  (`Surface::set_srgb_tagged`) instead of leaving its layer with no colour
+  space. Seen with none: a window on a second screen shown in two colourings
+  in turn, frame by frame — its values as they were, and the same values
+  matched from the main display's profile to that screen's — a flicker. (Why
+  macOS alternated is not known; that it did, and between which two, was
+  measured.) Off unless asked: Nida asks for its panels' windows only. The
+  control window and the output windows are left as wgpu leaves them,
+  untagged — which is no promise about how macOS shows THEIR colours either;
+  that is its own question. (wgpu tags sRGB surfaces itself after 30.0,
+  gfx-rs/wgpu#10286: when Nida moves to that wgpu, look at what it does to
+  the output windows before taking it.)
+
 Used through `[patch.crates-io]` in Nida's Cargo.toml. To update wgpu, copy
 the new wgpu-hal release here and carry the changes across (search for
 `Nida`).

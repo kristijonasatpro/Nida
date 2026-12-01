@@ -217,6 +217,14 @@ void main() {
     float timeSum = TIMEDELTA + float(FRAMEINDEX) + DATE.x + DATE.y + DATE.z + DATE.w
         + PHASE_TIME_1 + PHASE_TIME_2 + PHASE_TIME_3;
     float keep = (audioSum + timeSum) * 1e-8;
+    // Kept in a branch never taken, so that none is stripped from the block
+    // the engine fills by position — and nowhere in the picture: added to
+    // it, however small its share, the frame count and the time of day made
+    // the picture brighter by the hour.
+    if (uv.x < -1.0) {
+        fragColor = vec4(keep);
+        return;
+    }
 
     // ── Pass 0: tally — reduce the sensor image to a 32x32 grid of partial sums ──
     //
@@ -244,7 +252,7 @@ void main() {
                 energy += mo;
             }
         }
-        fragColor = vec4(acc + keep, energy);
+        fragColor = vec4(acc, energy);
         return;
     }
 
@@ -282,7 +290,7 @@ void main() {
         // followed by a settle, not a symmetric fade.
         float en = energyNorm > prev.w ? mix(prev.w, energyNorm, 0.5) : mix(prev.w, energyNorm, 0.06);
 
-        fragColor = vec4(smoothed + keep, pres, en);
+        fragColor = vec4(smoothed, pres, en);
         return;
     }
 
@@ -328,6 +336,6 @@ void main() {
     col = max(col, col2);
     col += grain * (rand((uv * RENDERSIZE) / 3.0 + t) - 0.5);
 
-    col = max(col + keep, 0.0);
+    col = max(col, 0.0);
     fragColor = vec4(col, 1.0);
 }

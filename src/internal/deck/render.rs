@@ -232,6 +232,12 @@ impl Deck {
             DeckSource::Presenter(presenter) => presenter.tick(),
             _ => {}
         }
+        // The clip's decoder makes its next frame now, for the show's next
+        // (see `VideoDecodeHandle::drawn`) — whether this one took a frame
+        // or could not: the show's frame went by either way.
+        if let DeckSource::Video { handle, .. } = &self.source {
+            handle.drawn();
+        }
         Ok(())
     }
 
@@ -822,6 +828,13 @@ impl Deck {
                         self.external_source_view.as_ref(),
                         self.external_source_coded_view.as_ref(),
                     );
+                    if read.is_some() {
+                        // What is drawn now: a bus's picture, or another's.
+                        self.holds_a_buss_picture = self
+                            .tap
+                            .as_ref()
+                            .is_some_and(|tap| matches!(tap.source, super::TapSource::Bus(_)));
+                    }
                     if let (Some((ext_view, coded)), Some(fold)) = (read, &folded) {
                         let (uv_scale, uv_offset) = scaling_mode.compute_uv_transform(
                             placed_width,
@@ -837,6 +850,7 @@ impl Deck {
                             flip: fold.flip,
                             crop: fold.crop,
                             premultiplied: matches!(kind, ExternalSourceKind::Tap),
+                            frame: false,
                             over_black: fold.over_black,
                             coded,
                         };
@@ -880,6 +894,42 @@ impl Deck {
                             matches!(kind, ExternalSourceKind::Tap),
                             coded,
                         );
+                    } else if self.holds_a_buss_picture {
+                        // A layer that showed a bus and has no picture now
+                        // — the bus is gone, or the layer was given a source
+                        // that is not there: nothing. Left as it was, the
+                        // layer would hold the bus's last picture, and shown
+                        // by itself (on Main, on another bus) keep it on
+                        // air. Drawn so every frame till it has a picture
+                        // again, not once: with an effect of its own on, a
+                        // layer draws its source into another picture than
+                        // with none, and each would bring the bus back when
+                        // the effects are switched.
+                        let mut encoder =
+                            context
+                                .device
+                                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                    label: Some("Lost Bus Tap Clear Encoder"),
+                                });
+                        {
+                            let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("Lost Bus Tap Clear Pass"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: generator_target,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                    depth_slice: None,
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                        }
+                        cmd_buffers.push(encoder.finish());
                     }
                 }
             }
@@ -1016,6 +1066,7 @@ impl Deck {
 
         // Apply effect chain (ping-pong between textures)
         let mut read_from_b = source_to_b;
+        let mut placed_later = 0;
         for (run, &effect_idx) in enabled_effects.iter().enumerate() {
             // Accumulate phase times for this effect
             let effect = &mut self.effects[effect_idx];
@@ -1057,15 +1108,63 @@ impl Deck {
             } else {
                 (&self.texture_view, &self.texture_b_view)
             };
-            self.effects[effect_idx].apply_within(
-                context,
-                input_view,
-                output_view,
-                &uniforms,
-                Some(modulation),
-                cmd_buffers,
-                plan[run + 1].as_deref(),
-            )?;
+            // A Transform that only moves and scales: by the pass that
+            // places a picture, with its filter (see `transform_filtered`)
+            // — the layer's frame its source, colour not weighted by how
+            // solid it is, clear where the picture does not reach.
+            let placement = self.effects[effect_idx]
+                .plain_placement(modulation)
+                .filter(|_| self.transform_filtered)
+                .map(|(pos, scale)| (pos, scale, self.effects[effect_idx].flips()));
+            if let Some((pos, scale, flip)) = placement {
+                if self.placed_later.len() <= placed_later {
+                    // (The fold's pass, with settings of its own: nothing
+                    // is compiled for a second or a third.)
+                    let first = self.placed.get_or_insert_with(|| {
+                        crate::renderer::placed_picture::PlacedPicturePipeline::new(
+                            &context.device,
+                            context.compositing_format,
+                        )
+                    });
+                    self.placed_later.push(first.another(&context.device));
+                }
+                let placed = crate::renderer::placed_picture::Placed {
+                    uv_scale: [1.0, 1.0],
+                    uv_offset: [0.0, 0.0],
+                    pos,
+                    scale,
+                    flip,
+                    crop: None,
+                    premultiplied: false,
+                    frame: true,
+                    over_black: 0.0,
+                    coded: false,
+                };
+                self.placed_later[placed_later].draw(
+                    &context.device,
+                    &context.queue,
+                    cmd_buffers,
+                    &placed,
+                    input_view,
+                    output_view,
+                    (self.texture.width(), self.texture.height()),
+                    plan[run + 1].as_deref(),
+                );
+                placed_later += 1;
+            } else {
+                self.effects[effect_idx].on_layer = true;
+                let applied = self.effects[effect_idx].apply_within(
+                    context,
+                    input_view,
+                    output_view,
+                    &uniforms,
+                    Some(modulation),
+                    cmd_buffers,
+                    plan[run + 1].as_deref(),
+                );
+                self.effects[effect_idx].on_layer = false;
+                applied?;
+            }
             read_from_b = !read_from_b;
         }
 
@@ -1114,14 +1213,33 @@ impl Deck {
             return plan;
         }
         let (width, height) = (self.texture.width(), self.texture.height());
-        let aspect = self.master_size.0 as f32 / self.master_size.1.max(1) as f32;
+        // As wide for its height as the passes draw it — the shape a
+        // Transform goes by (at an odd reduced size, not quite the show's).
+        #[allow(clippy::cast_precision_loss)]
+        let aspect = width as f32 / height.max(1) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let margin = (
+            PART_MARGIN as f32 / width.max(1) as f32,
+            PART_MARGIN as f32 / height.max(1) as f32,
+        );
         let mut needed: Vec<Area> = visible.clone();
         for stage in (0..plan.len()).rev() {
             plan[stage] = scissors_for(&needed, width, height, PART_MARGIN);
             let Some(&effect) = stage.checked_sub(1).and_then(|i| enabled_effects.get(i)) else {
                 break;
             };
-            if let Some(input) = self.effects[effect].input_needed(&needed, aspect, modulation) {
+            // What reads this pass's picture next — the pass after it, or
+            // the composite, which draws a layer at a reduced size with a
+            // filter two pixels wide — takes in the pixels round each part
+            // as well (the margin a part is drawn with). Those are drawn
+            // from input of their own: it is needed too.
+            let read: Vec<Area> = needed
+                .iter()
+                .map(|area| area.shrunk(-margin.0, -margin.1))
+                .collect();
+            if let Some(input) =
+                self.effects[effect].input_needed(&read, aspect, (width, height), modulation)
+            {
                 needed = input;
             } else {
                 // Everything before it draws whole, as it already stands.
@@ -1171,6 +1289,43 @@ impl Deck {
         self.external_source_view.as_ref()?;
         let fold = self.foldable(enabled_effects, modulation)?;
         Some(Fold { over_black, ..fold })
+    }
+
+    /// Whether this layer of another input draws that input's picture —
+    /// `source` pixels wide and high — at another size than it is, or
+    /// between its pixels: in a frame of another size, or scaled or moved
+    /// by part of a pixel by the Transform the pass drawing it does too
+    /// (see [`Self::fold`]; an input's layer is fitted one to one). Such a draw
+    /// filters the picture, and reads the input's copy as code values
+    /// where the mixer keeps one (`Channel::coded_view`); one that does not
+    /// shows the picture's very pixels, as light. False of any deck that
+    /// is no layer of an input.
+    pub(crate) fn tap_draws_scaled(&self, source: (u32, u32), modulation: &ModulationEngine) -> bool {
+        let DeckSource::ExternalSource {
+            kind: ExternalSourceKind::Tap,
+            ..
+        } = &self.source
+        else {
+            return false;
+        };
+        let frame = (self.texture.width(), self.texture.height());
+        if source != frame {
+            return true;
+        }
+        let enabled = self.drawn_effects(modulation);
+        let Some(fold) = self.foldable(&enabled, modulation) else {
+            return false;
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let between = |moved: f32, size: u32| {
+            let pixels = moved * size as f32;
+            (pixels - pixels.round()).abs() > 1e-3
+        };
+        let sized = |scale: f32| (scale - 1.0).abs() > f32::EPSILON;
+        sized(fold.scale[0])
+            || sized(fold.scale[1])
+            || between(fold.pos[0], frame.0)
+            || between(fold.pos[1], frame.1)
     }
 
     /// The effects a deck draws, by index. Crop and transform at their
@@ -1364,6 +1519,7 @@ impl Deck {
                 flip,
                 crop,
                 premultiplied: matches!(kind, ExternalSourceKind::Tap),
+                frame: false,
                 over_black,
                 coded: read.is_some_and(|(_, coded)| coded),
             },

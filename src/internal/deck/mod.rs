@@ -9,6 +9,7 @@ mod source;
 pub mod svg;
 pub mod text;
 pub mod timer;
+pub mod warm;
 
 pub use render::get_current_date;
 pub(crate) use render::Framing;
@@ -97,6 +98,13 @@ pub enum ScalingMode {
 }
 
 impl ScalingMode {
+    /// Whether it is the mode a layer starts with (Fill): not written to a
+    /// show for a live source.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
     /// Compute UV scale and offset for blitting source into target
     /// Returns (`uv_scale`, `uv_offset`) to transform target UVs to source UVs
     pub fn compute_uv_transform(
@@ -273,6 +281,26 @@ pub(crate) fn source_read<'a>(
         (Some(_), Some(coded)) => Some((coded, true)),
         (view, _) => view.map(|view| (view, false)),
     }
+}
+
+/// Whether a plain Transform is drawn with the placing pass's filter (see
+/// `Deck::transform_filtered`), as `NIDA_TRANSFORM_FILTERED` says, read
+/// once: it is, but for `0`.
+pub(crate) fn transform_filtered_said() -> bool {
+    static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SAID.get_or_init(|| transform_filtered_of(std::env::var("NIDA_TRANSFORM_FILTERED").ok().as_deref()))
+}
+
+fn transform_filtered_of(said: Option<&str>) -> bool {
+    said.is_none_or(|s| s.trim() != "0")
+}
+
+/// Whether an effect is handed its input as code values where it asks for
+/// it (see `Effect::coded_input`), as `NIDA_FRAMES_FILTERED` says, read
+/// once: it is, but for `0`.
+pub(crate) fn coded_input_said() -> bool {
+    static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SAID.get_or_init(|| transform_filtered_of(std::env::var("NIDA_FRAMES_FILTERED").ok().as_deref()))
 }
 
 /// A colour layer's name when nobody gave it one: its colour as hex.
@@ -678,20 +706,32 @@ pub enum TapSource {
     /// A channel composite, addressed by the channel's stable UUID so a tap
     /// survives reordering. See spec/entity-identity.md.
     Channel(String),
+    /// A bus's program AS IT IS SHOWN, by the bus's stable UUID: its region
+    /// of what it has on air — a fade in flight and whatever is drawn over
+    /// the bus included — at the region's own size. A bus is put together
+    /// after every channel, so this is always the picture of the frame
+    /// before, as a master tap is; a bus showing an input that taps the bus
+    /// is a loop that settles, a frame at a time.
+    Bus(String),
 }
 
 impl TapSource {
-    /// Display name. Channels are resolved through the `(uuid, name)` list the
-    /// caller holds; an unresolvable UUID falls back to the UUID itself, and
-    /// whether it is genuinely missing is reported separately so a stale label
-    /// never masquerades as an error.
-    pub fn label(&self, channels: &[(String, String)]) -> String {
+    /// Display name. Channels and buses are resolved through the
+    /// `(uuid, name)` lists the caller holds; an unresolvable UUID falls back
+    /// to the UUID itself, and whether it is genuinely missing is reported
+    /// separately so a stale label never masquerades as an error.
+    pub fn label(&self, channels: &[(String, String)], buses: &[(String, String)]) -> String {
         match self {
             Self::MasterProgram => "Master Program".to_string(),
             Self::Channel(uuid) => channels
                 .iter()
                 .find(|(u, _)| u == uuid)
                 .map_or_else(|| format!("Channel {uuid}"), |(_, n)| n.clone()),
+            // ("Bus …": a bus and an input may share a name.)
+            Self::Bus(uuid) => buses
+                .iter()
+                .find(|(u, _)| u == uuid)
+                .map_or_else(|| format!("Bus {uuid}"), |(_, n)| format!("Bus {n}")),
         }
     }
 }
@@ -762,6 +802,8 @@ pub struct PreprocessorSlot {
 }
 
 /// An effect in the deck's effect chain (ISF filter)
+// Each bool is an independent property of the effect, not a state enum.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Effect {
     /// Stable UUID for this effect (8-char hex).
     ///
@@ -801,6 +843,30 @@ pub struct Effect {
     /// Each pixel it puts out reads the input at that pixel only (see
     /// [`ISFShader::is_pointwise`]), so it can be run on part of the frame.
     pointwise: bool,
+    /// The shader is the Transform Nida comes with, line for line — what
+    /// the pass that places a picture does in its stead (see
+    /// `Effect::placement`). Another shader named transform — a
+    /// workspace's own, which may do more — is run as it is written.
+    bundled_transform: bool,
+    /// Whether the shader is the Crop Nida comes with (see
+    /// `is_bundled_crop`): only that one is known to keep a rectangle.
+    bundled_crop: bool,
+    /// What copies the effect's input as code values for a `CODED_INPUT`
+    /// target (see `copy_input_as_coded`, effect.rs): the device's one
+    /// (`GpuContext::layer_copy`), taken when the effect is made.
+    coded_copy: Option<crate::renderer::context::LayerCopy>,
+    /// Whether a `CODED_INPUT` target is made at all: with it a frame
+    /// filters the picture it draws at another size, without it the frame
+    /// takes one sample a pixel, as frames did. On, but for
+    /// `NIDA_FRAMES_FILTERED=0` (to set the two side by side).
+    pub coded_input: bool,
+    /// Whether the effect is being run on a layer, among its effects — set
+    /// by the layer for the run and unset after it, so it cannot go with
+    /// the effect to an input or to Main. A layer holds colour not
+    /// weighted by how solid it is, which is what a `CODED_INPUT` target
+    /// is made from and what the shader gives back; an input's own picture
+    /// and Main's hold it weighted, and get no such target.
+    pub(crate) on_layer: bool,
     /// Where the effect shows: only inside (or outside) this shape. `None`
     /// is everywhere.
     pub mask: Option<crate::engine::value::mask::EffectMask>,
@@ -814,6 +880,11 @@ pub struct Effect {
     /// Why its shader could not be loaded, when it could not: the effect is
     /// then kept as saved, drawing nothing (see `persistence::restore_effect_kept`).
     offline: Option<String>,
+    /// A frame's settings that came to it from the frame before it on its
+    /// layer: the operator's, though they may be as this frame comes (see
+    /// `VardaApp::set_layer_frame`) — until they are reset. Saved with the
+    /// show, and kept through Undo, with the effect.
+    pub carried: std::collections::BTreeSet<String>,
 }
 
 // Effect impl is in effect.rs
@@ -850,6 +921,12 @@ pub struct Deck {
     /// Name of this deck's source
     source_name: String,
 
+    /// The name it was made with, whatever it is called since (a preset
+    /// saved or loaded names the layer after itself): for an NDI source, a
+    /// stream or a page — which are made by their address — what a show
+    /// saves them by, and finds them again by.
+    made_as: String,
+
     /// Original file path used to create this deck (for persistence).
     /// Shader path, video path, or image path. None for solid color / camera.
     source_path: Option<String>,
@@ -881,6 +958,12 @@ pub struct Deck {
     /// composited over opaque black, reproducing the historical opaque behavior.
     /// See /spec/html-source.md §2 (Option A).
     transparent: bool,
+
+    /// An SRT or RTMP input that listens for its stream — a sender far away
+    /// pushes it to this computer — rather than calls out for it. Kept with
+    /// the input, so that whatever takes its picture says so — a save, an
+    /// undo step, a preset, a copy: its address alone does not.
+    listens: bool,
 
     /// What a clip does by itself going on and off air. Only clips (video
     /// and sound files) use it.
@@ -957,6 +1040,13 @@ pub struct Deck {
     /// tap, or one of Main or of an input drawn after it (a frame late,
     /// round a loop), whose picture is not told so.
     pub tapped_picture: Option<Arc<std::sync::atomic::AtomicU64>>,
+
+    /// Whether what this deck last drew of its source was a bus's picture
+    /// (`TapSource::Bus`). Left with no picture to draw — the bus gone, the
+    /// layer given a source that is not there — it draws nothing, for as
+    /// long as it has none, rather than keep the bus's last picture
+    /// (`render`).
+    pub(crate) holds_a_buss_picture: bool,
 
     /// Depth-sensor RGB view (set each frame for `DepthSensor` decks).
     pub depth_rgb_view: Option<wgpu::TextureView>,
@@ -1053,6 +1143,22 @@ pub struct Deck {
     /// Draws the picture cropped and placed in one pass, made when first
     /// needed (see `Deck::fold`).
     placed: Option<crate::renderer::placed_picture::PlacedPicturePipeline>,
+    /// The same pass for a Transform that comes later among the effects,
+    /// one for each such in a frame (each draw has its own settings),
+    /// made the first time one is drawn so (see `transform_filtered`).
+    placed_later: Vec<crate::renderer::placed_picture::PlacedPicturePipeline>,
+    /// A Transform that only moves and scales is drawn, wherever it stands
+    /// among the effects, by the pass that places a picture (see
+    /// `Deck::fold`) and with its filter — bicubic near the picture's
+    /// size, the average of the pixels covered well below it — reading the
+    /// layer's frame as the effects before it left it. Its own shader took
+    /// ONE bilinear sample a pixel: a picture a little smaller or moved by
+    /// part of a pixel came out sharp where pixels line up and soft
+    /// half-way between, in bands, and one far smaller lost what fell
+    /// between the samples. Off (`NIDA_TRANSFORM_FILTERED=0`, read as the
+    /// first deck is made): its own shader, as before. One turned,
+    /// wrapped, masked or modulated is its shader's either way.
+    pub transform_filtered: bool,
     /// A clip's frames put in its texture: none yet, and it shows nothing
     /// (see [`Deck::has_video_frame`]).
     frames_uploaded: u64,
@@ -1206,6 +1312,12 @@ impl Deck {
 
     pub fn source_name(&self) -> &str {
         &self.source_name
+    }
+
+    /// The name it was made with (see the field): its source's address,
+    /// icon and all, for the kinds that are made by one.
+    pub fn made_as(&self) -> &str {
+        &self.made_as
     }
 
     /// Override the display name (e.g. when loading a preset with a custom name).
@@ -1985,6 +2097,18 @@ impl Deck {
         self.frames_uploaded
     }
 
+    /// How many draws have called its clip's decoder (tests; see
+    /// `VideoDecodeHandle::drawn`).
+    #[cfg(test)]
+    pub(crate) fn clip_calls(&self) -> u64 {
+        match &self.source {
+            DeckSource::Video { handle, .. } | DeckSource::HapVideo { handle, .. } => {
+                handle.calls()
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether this deck preserves source alpha (transparent compositing).
     pub fn transparent(&self) -> bool {
         self.transparent
@@ -2278,6 +2402,20 @@ impl Deck {
     /// Set whether this deck preserves source alpha (transparent compositing).
     pub fn set_transparent(&mut self, transparent: bool) {
         self.transparent = transparent;
+    }
+
+    /// Whether this SRT or RTMP input listens for its stream, rather than
+    /// calls out for it.
+    pub fn listens(&self) -> bool {
+        self.listens
+    }
+
+    /// This input, listening for its stream or calling out for it — said
+    /// as the input is made, from how its receiver was started.
+    #[must_use]
+    pub fn listening(mut self, listens: bool) -> Self {
+        self.listens = listens;
+        self
     }
 
     /// Get the external source kind (if source is external)
@@ -2577,6 +2715,38 @@ mod tests {
             capture_drawn_as(Stretch, [2.0, f32::NAN]),
             drawn(1.0, 2.0, 1.0)
         );
+    }
+
+    /// A crop of one's own — Nida's lines and one more, under the same name
+    /// — is not done by the pass that draws the picture, nor taken to keep
+    /// a rectangle solid: it may do anything. Nida's own is both.
+    #[test]
+    fn a_crop_of_ones_own_is_not_taken_for_nidas() {
+        use crate::renderer::region::Area;
+        let Ok(gpu) = crate::renderer::GpuContext::new_headless() else {
+            eprintln!("Skipping: no headless GPU available");
+            return;
+        };
+        let modulation = crate::modulation::ModulationEngine::new();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/crop.fs");
+        let ours = std::fs::read_to_string(&path).expect("crop.fs");
+        let dir = tempfile::tempdir().expect("a folder");
+        let own = dir.path().join("crop.fs");
+        std::fs::write(&own, format!("{ours}\n// one line more\n")).expect("written");
+        let whole = Area { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
+        for (file, nidas) in [(&path, true), (&own, false)] {
+            let shader = crate::isf::ISFShader::from_file(file).expect("the shader");
+            let mut effect = Effect::new(&gpu, shader).expect("an effect");
+            effect.params.set("crop_left", crate::params::ParamValue::Float(0.25));
+            assert_eq!(effect.plain_crop(&modulation).is_some(), nidas, "done by the drawing pass");
+            assert_eq!(effect.is_static_framing(&modulation), nidas, "known to stand still");
+            let mut fringe = 0.0;
+            assert_eq!(
+                effect.opaque_after(whole, 16.0 / 9.0, &modulation, &mut fringe).is_some(),
+                nidas,
+                "known to keep a rectangle solid"
+            );
+        }
     }
 
     /// A deck's capture is drawn as the deck shows it: by its scaling mode,

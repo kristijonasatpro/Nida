@@ -97,6 +97,9 @@ struct FrameSources<'a> {
     mixer: &'a crate::mixer::Mixer,
     bus_feeds: &'a std::collections::HashMap<String, crate::app::BusFeed>,
     domemaster_view: Option<&'a wgpu::TextureView>,
+    /// These pictures as their code values, for a screen that draws one at
+    /// another size than it is (see `as_coded_where_scaled`).
+    copies: &'a super::screen_copies::ScreenCopies,
 }
 
 /// What LED feeds need each frame beyond the sources: the master's size (a
@@ -106,6 +109,9 @@ struct LedFrame<'a> {
     cards: &'a crate::renderer::led_card::LedCards,
     /// The outputs' own test cards (calibration `Projector`).
     output_cards: &'a crate::renderer::led_card::OutputCards,
+    /// Whether any output blends its edges (see `blends_edges`): then
+    /// every surface is drawn as it is, on every output.
+    blends_edges: bool,
 }
 
 /// One LED screen ready to draw: where it lands in the feed (fractions) and
@@ -116,6 +122,8 @@ struct LedDraw<'a> {
     uv_scale: [f32; 2],
     uv_offset: [f32; 2],
     view: &'a wgpu::TextureView,
+    /// Whether `view` holds code values (see `as_coded_where_scaled`).
+    coded: bool,
     uuid: &'a str,
 }
 
@@ -124,6 +132,7 @@ impl LedDraw<'_> {
         SurfaceRenderInfo {
             uuid: self.uuid,
             content_view: self.view,
+            coded: self.coded,
             vertices: &self.quad,
             extra_contours: &[],
             bounding_box: self.rect,
@@ -146,6 +155,7 @@ impl LedDraw<'_> {
             uv_offset: self.uv_offset,
             homography: None,
             overlap_zones: no_zones,
+            coded: self.coded,
             vertices: crate::renderer::blit::PolygonBlitPipeline::triangulate_verts(
                 &self.quad, x, y, w, h,
             ),
@@ -321,6 +331,47 @@ impl VardaApp {
             .end(std::time::Instant::now(), frame_ms);
     }
 
+    /// Frames a second over the last frames, each given as its own rate (one
+    /// over the time since the frame before it): how many there were, over
+    /// the time they took. Not the mean of their rates, which it was: that
+    /// reads high as soon as frames come unevenly — a frame 25 ms after the
+    /// one before and the next 8 ms after it are sixty a second, and their
+    /// own rates, 40 and 125, average 82. A show under load read above its
+    /// own rate, and the more the worse its frames were paced.
+    pub(crate) fn frames_a_second(rates: &std::collections::VecDeque<f32>) -> f32 {
+        let (frames, took) = rates
+            .iter()
+            .filter(|rate| rate.is_finite() && **rate > 0.0)
+            .fold((0_u32, 0.0_f32), |(frames, took), rate| (frames + 1, took + 1.0 / rate));
+        if took > 0.0 {
+            #[allow(clippy::cast_precision_loss)]
+            let frames = frames as f32;
+            frames / took
+        } else {
+            0.0
+        }
+    }
+
+    /// One more frame, `dt` seconds after the one before: its time is kept
+    /// for the pacing figures, and the rate shown worked out anew from the
+    /// last sixty frames. A gap of a second or more is a pause — a launch, a
+    /// dialog — not a frame: it is kept among the intervals (the figures
+    /// leave it out themselves) and is not in the rate, which it would hold
+    /// down for the sixty frames after it.
+    pub(crate) fn note_frame_time(&mut self, dt: f32) {
+        if self.frame_stats.intervals.len() >= super::PACING_FRAMES {
+            self.frame_stats.intervals.pop_front();
+        }
+        self.frame_stats.intervals.push_back(dt * 1000.0);
+        if dt > 0.0 && dt < 1.0 {
+            self.frame_stats.fps_history.push_back(1.0 / dt);
+            if self.frame_stats.fps_history.len() > 60 {
+                self.frame_stats.fps_history.pop_front();
+            }
+            self.frame_stats.fps_smoothed = Self::frames_a_second(&self.frame_stats.fps_history);
+        }
+    }
+
     /// Update frame timing (FPS measurement) and system stats. Call once per frame before any work.
     pub fn update_frame_timing(&mut self) {
         let now = std::time::Instant::now();
@@ -346,19 +397,7 @@ impl VardaApp {
                 self.frame_stats.fps_smoothed,
             );
         }
-        if self.frame_stats.intervals.len() >= super::PACING_FRAMES {
-            self.frame_stats.intervals.pop_front();
-        }
-        self.frame_stats.intervals.push_back(dt * 1000.0);
-        if dt > 0.0 {
-            let instant_fps = 1.0 / dt;
-            self.frame_stats.fps_history.push_back(instant_fps);
-            if self.frame_stats.fps_history.len() > 60 {
-                self.frame_stats.fps_history.pop_front();
-            }
-            self.frame_stats.fps_smoothed = self.frame_stats.fps_history.iter().sum::<f32>()
-                / self.frame_stats.fps_history.len() as f32;
-        }
+        self.note_frame_time(dt);
         self.frame_stats.frame_time_secs = now
             .duration_since(self.frame_stats.start_instant)
             .as_secs_f64();
@@ -803,13 +842,19 @@ impl VardaApp {
                         }
                     };
                     // A screen or window captured is drawn from its code
-                    // values (see `Deck::external_source_coded_view`);
-                    // nothing else is, nor a PowerPoint show's capture.
+                    // values (see `Deck::external_source_coded_view`), and
+                    // so is a camera — a capture box with a laptop on it is
+                    // the same kind of picture (see
+                    // `CameraManager::coded_view`). Nothing else is, nor a
+                    // PowerPoint show's capture.
                     slot.deck.external_source_coded_view = match kind {
                         ExternalSourceKind::ScreenCapture(id)
                             if slot.deck.draws_its_capture_coded() =>
                         {
                             self.screen_capture_manager.coded_view(id).cloned()
+                        }
+                        ExternalSourceKind::Camera(id) => {
+                            self.camera_manager.coded_view(id).cloned()
                         }
                         _ => None,
                     };
@@ -850,6 +895,19 @@ impl VardaApp {
                     };
                 }
             }
+        }
+
+        // A layer that shows a bus shows the picture the bus had the frame
+        // before, kept by the output stage (see `bus_tap`): handed to the
+        // mixer here. Nothing is, in a show with no such layer.
+        if self.mixer.tapped_buses().is_empty() {
+            self.mixer
+                .set_bus_taps(std::collections::HashMap::new(), Vec::new());
+        } else {
+            let buses = &self.production_buses;
+            let kept = self.output.bus_taps.views(|bus| buses.contains(bus));
+            let names = self.bus_labels();
+            self.mixer.set_bus_taps(kept, names);
         }
 
         // Runs after the binding loop but still before any deck renders, which
@@ -909,6 +967,11 @@ impl VardaApp {
         self.mixer.decks_shown_alone = self.decks_shown_alone();
         self.mixer.tile_previews = self.ui_tiles;
         self.mixer.tile_channels.clone_from(&self.tile_channels);
+        // A frame that started late is laid to the tiles drawn before it:
+        // they give way (see `Mixer::frame_started_late`).
+        self.mixer.frame_started_late =
+            super::started_late(&self.frame_stats.intervals, target_fps);
+        self.mixer.frames_in_flight = self.frames_in_flight;
         self.mixer.previewed_decks.clone_from(&self.previewed_decks);
         // The refresh is taken by the mixer: when the frame was drawn is kept
         // for the outputs first, or the recording timed every frame by when
@@ -924,12 +987,15 @@ impl VardaApp {
             refresh_at: self.frame_stats.refresh_at.take(),
             held: self.frames_follow_a_screen(),
         };
-        if let Err(e) = self
+        let drawn = self
             .mixer
-            .render(&self.context, &inputs, target_fps, &watched)
-        {
+            .render(&self.context, &inputs, target_fps, &watched);
+        if let Err(e) = &drawn {
             log::error!("Failed to render mixer: {e}");
         }
+        // The stills asked for since the last frame are of this one, now
+        // that it is drawn — or of none, if it could not be.
+        self.begin_stills(drawn.is_ok());
 
         self.report_gpu_faults();
         self.report_arrangement_blackout();
@@ -1140,6 +1206,25 @@ impl VardaApp {
             mixer.black_view(),
             &overlays,
         );
+        // The picture of each bus some layer shows, whole now — a dissolve
+        // and its lower thirds with it — kept for the mixer's next frame.
+        {
+            let tapped = mixer.tapped_buses();
+            let sizes = if tapped.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                self.production_buses
+                    .picture_sizes((self.render_width, self.render_height))
+            };
+            self.output.bus_taps.render(
+                context,
+                &bus_feeds,
+                &sizes,
+                &tapped,
+                |source| Self::resolve_direct(mixer, source, None),
+                mixer.black_view(),
+            );
+        }
 
         // Run domemaster renderer if enabled (content rotation is updated each frame via set_content_rotation)
         let domemaster_view = if let Some(dome) = &self.output.domemaster {
@@ -1153,6 +1238,38 @@ impl VardaApp {
         } else {
             None
         };
+
+        let blends_edges = Self::blends_edges(self.output.outputs.iter().map(|output| {
+            match output {
+                crate::renderer::context::UnifiedOutput::Window(w) => {
+                    (w.edge_blend_mode, &w.edge_blend, w.surface_assignments.as_slice())
+                }
+                crate::renderer::context::UnifiedOutput::Headless(h) => {
+                    (h.edge_blend_mode, &h.edge_blend, h.surface_assignments.as_slice())
+                }
+            }
+        }));
+        // Every picture is this frame's now: those some screen draws scaled
+        // are copied as their code values (see `screen_copies`) — and those
+        // a recording, a stream or another plain output will, asked for
+        // here, before the copies are made.
+        for outputs in [
+            &self.output.outputs,
+            &self.streaming.output,
+            &self.recording.output,
+        ] {
+            Self::ask_for_plain_outputs(
+                &self.output.screen_copies,
+                outputs,
+                |source| Self::resolve_source(mixer, source, domemaster_view, &bus_feeds),
+                &bus_feeds,
+                blends_edges,
+                [self.render_width, self.render_height],
+            );
+        }
+        self.output.screen_copies.make(context, |source| {
+            Self::resolve_source(mixer, source, domemaster_view, &bus_feeds)
+        });
 
         self.output.led_cards.prepare(
             &self.context.device,
@@ -1204,6 +1321,7 @@ impl VardaApp {
             master: [self.render_width, self.render_height],
             cards: &self.output.led_cards,
             output_cards: &self.output.output_cards,
+            blends_edges,
         };
         self.frame_stats.parts.add("outputs prep", t_prep.elapsed());
         self.frame_stats.windows_presented = false;
@@ -1233,6 +1351,7 @@ impl VardaApp {
                             mixer,
                             bus_feeds: &bus_feeds,
                             domemaster_view,
+                            copies: &self.output.screen_copies,
                         },
                         &self.output.surface_manager,
                         &self.output.calibration_textures,
@@ -1277,6 +1396,7 @@ impl VardaApp {
                 mixer,
                 bus_feeds: &bus_feeds,
                 domemaster_view,
+                copies: &self.output.screen_copies,
             },
             &self.output.surface_manager,
             sinks,
@@ -1305,6 +1425,7 @@ impl VardaApp {
                 mixer,
                 bus_feeds: &bus_feeds,
                 domemaster_view,
+                copies: &self.output.screen_copies,
             },
             &self.output.surface_manager,
             sinks,
@@ -1331,6 +1452,7 @@ impl VardaApp {
                 mixer,
                 bus_feeds: &bus_feeds,
                 domemaster_view,
+                copies: &self.output.screen_copies,
             },
             &self.output.surface_manager,
             sinks,
@@ -1370,7 +1492,11 @@ impl VardaApp {
         }
         // An LED feed: each screen at its own pixels, in place of surfaces.
         if let Some(layout) = output.led.clone() {
-            let draws = Self::led_draws(&layout, frame, led);
+            let pixels = output
+                .rotation
+                .effective_dimensions(output.size.width, output.size.height);
+            // (A window shows no transparency.)
+            let draws = Self::led_draws(&layout, frame, led, pixels, true);
             let infos: Vec<SurfaceRenderInfo<'_>> = draws.iter().map(LedDraw::info).collect();
             output.render_surfaces(context, &infos);
             output.request_redraw();
@@ -1378,11 +1504,34 @@ impl VardaApp {
         }
         // Surfaces calibration: each surface shows a colored test card through its warp.
         let surfaces_cal = output.calibration_mode == CalibrationMode::Surfaces;
+        // A bus's own screen keeps the bus's shape (see `bus_screen_fitted`):
+        // each surface as it is drawn here, where that is not as it is.
+        let pixels = output
+            .rotation
+            .effective_dimensions(output.size.width, output.size.height);
+        let fitted = Self::bus_screens_fitted(
+            &surface_manager.surfaces,
+            Self::draws_as_they_are(surfaces_cal, led.blends_edges, &output.surface_assignments),
+            bus_feeds,
+            render_aspect,
+            pixels,
+        );
         if surface_manager.surfaces.is_empty() {
             // No stage geometry, so the window is the whole canvas and the
             // master's shape is the only thing that can define the picture.
             // Surfaces below are user-placed and carry their own aspect.
-            output.render_fit(context, mixer.composite_view(), render_aspect);
+            // (Fitted into a window of another size than Main's, Main's copy
+            // as code values is what is filtered: see `as_coded_where_scaled`.)
+            let fit = crate::renderer::context::aspect_fit_rect(render_aspect, pixels.0, pixels.1);
+            let (view, coded) = Self::as_coded_where_scaled(
+                frame,
+                &OutputSource::Master,
+                mixer.composite_view(),
+                ([1.0, 1.0], [0.0, 0.0]),
+                fit,
+                pixels,
+            );
+            output.render_fit(context, view, coded, render_aspect);
         } else if !output.surface_assignments.is_empty() {
             // Draw in global stacking order (surface-manager Vec order, index 0 =
             // bottom), not per-assignment order — see 8i.12. For each surface, find
@@ -1390,7 +1539,9 @@ impl VardaApp {
             let render_infos: Vec<SurfaceRenderInfo<'_>> = surface_manager
                 .surfaces
                 .iter()
-                .filter_map(|surface| {
+                .zip(&fitted)
+                .filter_map(|(surface, fitted)| {
+                    let surface = fitted.as_ref().unwrap_or(surface);
                     let (ai, assignment) = output
                         .surface_assignments
                         .iter()
@@ -1407,9 +1558,29 @@ impl VardaApp {
                     } else {
                         Self::surface_uv(&surface.source, surface.content_mapping, &bb, bus_feeds)
                     };
+                    // (A plain rectangle that draws its picture at another
+                    // size than it is filters the picture's copy as code
+                    // values — in a show that blends no edges: where two
+                    // surfaces overlap, both are to be filtered one way.)
+                    let (content_view, coded) = if surfaces_cal
+                        || led.blends_edges
+                        || !Self::drawn_as_a_rectangle(surface)
+                    {
+                        (content_view, false)
+                    } else {
+                        Self::as_coded_where_scaled(
+                            frame,
+                            &surface.source,
+                            content_view,
+                            (uv_scale, uv_offset),
+                            [bb.x, bb.y, bb.width, bb.height],
+                            pixels,
+                        )
+                    };
                     Some(SurfaceRenderInfo {
                         uuid: &surface.uuid,
                         content_view,
+                        coded,
                         vertices: &surface.vertices,
                         extra_contours: &surface.extra_contours,
                         bounding_box: [bb.x, bb.y, bb.width, bb.height],
@@ -1439,9 +1610,29 @@ impl VardaApp {
                     } else {
                         Self::surface_uv(&surface.source, surface.content_mapping, &bb, bus_feeds)
                     };
+                    // (A plain rectangle that draws its picture at another
+                    // size than it is filters the picture's copy as code
+                    // values — in a show that blends no edges: where two
+                    // surfaces overlap, both are to be filtered one way.)
+                    let (content_view, coded) = if surfaces_cal
+                        || led.blends_edges
+                        || !Self::drawn_as_a_rectangle(surface)
+                    {
+                        (content_view, false)
+                    } else {
+                        Self::as_coded_where_scaled(
+                            frame,
+                            &surface.source,
+                            content_view,
+                            (uv_scale, uv_offset),
+                            [bb.x, bb.y, bb.width, bb.height],
+                            pixels,
+                        )
+                    };
                     Some(SurfaceRenderInfo {
                         uuid: &surface.uuid,
                         content_view,
+                        coded,
                         vertices: &surface.vertices,
                         extra_contours: &surface.extra_contours,
                         bounding_box: [bb.x, bb.y, bb.width, bb.height],
@@ -1462,10 +1653,22 @@ impl VardaApp {
     /// feed, sampling its part of Main or of its bus's region of the master.
     /// A screen whose bus shows nothing draws black; one showing test cards
     /// draws its card over its whole rectangle.
+    ///
+    /// `pixels` is the output's own size (as it is turned): a feed shown on
+    /// a smaller window is drawn smaller, and a screen at its own pixels of
+    /// the feed is then not at its own pixels of the window. A screen that
+    /// so draws its picture at another size than it is filters the
+    /// picture's copy as code values (see `as_coded_where_scaled`) — on an
+    /// output that `shows_no_transparency`: the copy is of a picture as it
+    /// shows, its colours as they are held, and an output that hands
+    /// transparency on hands on colour weighted by it, which mixed as code
+    /// values comes out dark where a picture's edge is soft.
     fn led_draws<'a>(
         layout: &'a crate::engine::value::led::LedLayout,
         frame: &FrameSources<'a>,
         led: &LedFrame<'a>,
+        pixels: (u32, u32),
+        shows_no_transparency: bool,
     ) -> Vec<LedDraw<'a>> {
         let [fw, fh] = layout.feed.map(|v| v.max(1) as f32);
         let quad = |[x, y, w, h]: [f32; 4]| [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
@@ -1482,6 +1685,7 @@ impl VardaApp {
                         uv_scale: [1.0, 1.0],
                         uv_offset: [0.0, 0.0],
                         view: led.cards.view(&screen.uuid)?,
+                        coded: false,
                         uuid: &screen.uuid,
                     });
                 }
@@ -1502,17 +1706,234 @@ impl VardaApp {
                 let picture = [0, 1]
                     .map(|i| (region_scale[i] * led.master[i] as f32).round().max(1.0) as u32);
                 let placed = screen.placement(layout.feed, picture)?;
+                let uv_scale = [0, 1].map(|i| placed.uv_scale[i] * region_scale[i]);
+                let uv_offset =
+                    [0, 1].map(|i| region_offset[i] + placed.uv_offset[i] * region_scale[i]);
+                let (view, coded) = if shows_no_transparency {
+                    Self::as_coded_where_scaled(
+                        frame,
+                        &screen.source,
+                        view,
+                        (uv_scale, uv_offset),
+                        placed.dest,
+                        pixels,
+                    )
+                } else {
+                    (view, false)
+                };
                 Some(LedDraw {
                     quad: quad(placed.dest),
                     rect: placed.dest,
-                    uv_scale: [0, 1].map(|i| placed.uv_scale[i] * region_scale[i]),
-                    uv_offset: [0, 1]
-                        .map(|i| region_offset[i] + placed.uv_offset[i] * region_scale[i]),
+                    uv_scale,
+                    uv_offset,
                     view,
+                    coded,
                     uuid: &screen.uuid,
                 })
             })
             .collect()
+    }
+
+    /// The picture a screen's draw reads, and whether it is code values:
+    /// the copy as code values of what the screen names (see
+    /// `screen_copies`) where the draw shows it at another size than it is
+    /// or off its own pixels (`draws_scaled`), and the copy is there; else
+    /// `view` itself. Asking is what has the copy made, from the outputs'
+    /// next frame on.
+    ///
+    /// `uv` is the part of the picture drawn (scale, offset), `rect` where
+    /// on the output (x, y, width, height, in fractions of it), `pixels` the
+    /// output's size.
+    fn as_coded_where_scaled<'a>(
+        frame: &FrameSources<'a>,
+        source: &OutputSource,
+        view: &'a wgpu::TextureView,
+        uv: ([f32; 2], [f32; 2]),
+        rect: [f32; 4],
+        pixels: (u32, u32),
+    ) -> (&'a wgpu::TextureView, bool) {
+        let picture = view.texture();
+        if !Self::draws_scaled(uv, (picture.width(), picture.height()), rect, pixels) {
+            return (view, false);
+        }
+        frame
+            .copies
+            .of(source)
+            .map_or((view, false), |coded| (coded, true))
+    }
+
+    /// The part of its source's picture an output's plain draw shows —
+    /// its picture over all of it: no LED layout, no surfaces — as a UV
+    /// scale and offset: a bus's region of the master; all of anything else.
+    fn plain_region(
+        source: &OutputSource,
+        bus_feeds: &std::collections::HashMap<String, crate::app::BusFeed>,
+    ) -> ([f32; 2], [f32; 2]) {
+        match source {
+            OutputSource::BusProgram(uuid) => bus_feeds
+                .get(uuid)
+                .map_or(([1.0, 1.0], [0.0, 0.0]), |f| (f.uv_scale, f.uv_offset)),
+            _ => ([1.0, 1.0], [0.0, 0.0]),
+        }
+    }
+
+    /// Where a Blackmagic output's plain draw puts its picture in its
+    /// format's frame (`fitted_in_format`); `None` for every other output:
+    /// over all of it.
+    fn plain_fit(
+        h: &crate::renderer::context::HeadlessOutput,
+        master: [u32; 2],
+        region_scale: [f32; 2],
+    ) -> Option<[f32; 4]> {
+        matches!(
+            h.target,
+            crate::renderer::context::OutputTarget::DeckLink { .. }
+        )
+        .then(|| {
+            crate::renderer::context::fitted_in_format(
+                master,
+                region_scale,
+                h.rotation,
+                h.width,
+                h.height,
+            )
+        })
+    }
+
+    /// What an output's plain draw asks `draws_scaled` with: the part of it
+    /// its picture is drawn on (`fitted`, or all of it) and its size, the
+    /// way the picture lies (`as_turned`). `None` where it filters its
+    /// picture's light whatever the size, on a screen's own terms: in a
+    /// show that blends edges, and where it hands transparency on (see
+    /// `HeadlessOutput::shows_no_transparency`).
+    fn plain_draw(
+        h: &crate::renderer::context::HeadlessOutput,
+        blends_edges: bool,
+        fitted: Option<[f32; 4]>,
+    ) -> Option<([f32; 4], (u32, u32))> {
+        let may = !blends_edges
+            && crate::renderer::context::HeadlessOutput::shows_no_transparency(
+                &h.target,
+                &h.resolved_presentation,
+            );
+        may.then(|| {
+            Self::as_turned(
+                fitted.unwrap_or([0.0, 0.0, 1.0, 1.0]),
+                (h.width, h.height),
+                h.rotation,
+            )
+        })
+    }
+
+    /// Before the copies are made (`ScreenCopies::make`): each of `outputs`
+    /// that will draw its picture plainly and at another size this frame —
+    /// a recording or a stream at half the show's — asks for the picture's
+    /// copy now, not as it is drawn, so that the first frame it sends on is
+    /// filtered as every later one is. (Asked for as it was drawn, a take's
+    /// first frame went into the file filtered as light, paler than all
+    /// that followed.) `resolve` gives the picture a name stands for this
+    /// frame, `master` the show's size.
+    fn ask_for_plain_outputs<'a>(
+        copies: &super::screen_copies::ScreenCopies,
+        outputs: &[crate::renderer::context::UnifiedOutput],
+        resolve: impl Fn(&OutputSource) -> Option<&'a wgpu::TextureView>,
+        bus_feeds: &std::collections::HashMap<String, crate::app::BusFeed>,
+        blends_edges: bool,
+        master: [u32; 2],
+    ) {
+        use crate::renderer::context::{CalibrationMode, UnifiedOutput};
+        for output in outputs {
+            let UnifiedOutput::Headless(h) = output else {
+                continue;
+            };
+            // (One showing its test card draws that, made at its pixels.)
+            if !h.active
+                || h.led.is_some()
+                || !h.surface_assignments.is_empty()
+                || h.calibration_mode == CalibrationMode::Projector
+            {
+                continue;
+            }
+            let Some(picture) = resolve(&h.source).map(wgpu::TextureView::texture) else {
+                continue;
+            };
+            let region = Self::plain_region(&h.source, bus_feeds);
+            let fitted = Self::plain_fit(h, master, region.0);
+            let Some((rect, pixels)) = Self::plain_draw(h, blends_edges, fitted) else {
+                continue;
+            };
+            if Self::draws_scaled(region, (picture.width(), picture.height()), rect, pixels) {
+                copies.ask(&h.source);
+            }
+        }
+    }
+
+    /// A part of an output (x, y, width, height, in fractions of it) and
+    /// the output's size, as the picture drawn there lies: turned a quarter
+    /// by `rotation`, the picture's width runs down the output — and it is
+    /// along the picture's own width and height that `draws_scaled` asks
+    /// what size it is drawn at.
+    pub(crate) fn as_turned(
+        rect: [f32; 4],
+        pixels: (u32, u32),
+        rotation: crate::renderer::context::OutputRotation,
+    ) -> ([f32; 4], (u32, u32)) {
+        if rotation.swaps_dimensions() {
+            ([rect[1], rect[0], rect[3], rect[2]], (pixels.1, pixels.0))
+        } else {
+            (rect, pixels)
+        }
+    }
+
+    /// Whether a surface is drawn as the plain rectangle of its own box,
+    /// its picture laid straight across it: four corners in their order, no
+    /// further outline, and no warp but the one that follows the shape. Such
+    /// a one draws every pixel of its picture at one size; a shaped, turned
+    /// or warped one does not, and is left to filter the picture itself.
+    fn drawn_as_a_rectangle(surface: &crate::surface::Surface) -> bool {
+        let bb = surface.bounding_box();
+        let corners = [
+            [bb.x, bb.y],
+            [bb.x + bb.width, bb.y],
+            [bb.x + bb.width, bb.y + bb.height],
+            [bb.x, bb.y + bb.height],
+        ];
+        surface.vertices.len() == 4
+            && surface
+                .vertices
+                .iter()
+                .zip(&corners)
+                .all(|(v, c)| (v[0] - c[0]).abs() < 1e-6 && (v[1] - c[1]).abs() < 1e-6)
+            && surface.extra_contours.is_empty()
+            && (surface.warp_bound || surface.warp.is_none())
+    }
+
+    /// Whether a part of a picture `size` pixels big — `uv`: its scale and
+    /// offset in the picture — drawn onto `rect` of an output of `pixels`
+    /// (x, y, width, height, in fractions of it) is drawn at another size
+    /// than it is, or between its own pixels: anything but each pixel of the
+    /// part on one pixel of the output. (A part begun half a pixel in, put
+    /// half a pixel in, is on its pixels: it is the two together that tell.)
+    pub(crate) fn draws_scaled(
+        uv: ([f32; 2], [f32; 2]),
+        size: (u32, u32),
+        rect: [f32; 4],
+        pixels: (u32, u32),
+    ) -> bool {
+        let between = |v: f32| (v - v.round()).abs() > 1e-3;
+        #[allow(clippy::cast_precision_loss)]
+        let (size, pixels) = (
+            [size.0 as f32, size.1 as f32],
+            [pixels.0 as f32, pixels.1 as f32],
+        );
+        (0..2).any(|i| {
+            let (texels, from) = (uv.0[i].abs() * size[i], uv.1[i] * size[i]);
+            let (drawn, at) = (rect[2 + i] * pixels[i], rect[i] * pixels[i]);
+            // Where the output's pixel `p` falls in the picture: at
+            // `from + (p + ½ − at)`, or — mirrored — `from − (p + ½ − at)`.
+            let phase = if uv.0[i] < 0.0 { from + at } else { from - at };
+            (texels - drawn).abs() > 1e-3 || between(phase)
+        })
     }
 
     /// Resolve a destination's configured source to the view it should show.
@@ -1577,6 +1998,113 @@ impl VardaApp {
             // Buses are resolved by `resolve_source`; a feed never names one.
             OutputSource::BusProgram(_) => Some(mixer.black_view()),
         }
+    }
+
+    /// A bus's own screen as it is drawn on an output of `pixels` (as the
+    /// output is turned): the bus whole, in its own shape, as large as fits,
+    /// black around it — as a bus on a Blackmagic device is (see
+    /// `fitted_in_format`), and a window with no surfaces. Its surface is the
+    /// plain one covering the whole output that a bus card's **Screen:**
+    /// picker makes (`cmd_show_bus_on_screen`), which was drawn — the bus's
+    /// region with it — over the whole screen whatever the bus's shape: a
+    /// 3840×1024 bus stretched over a 16:9 monitor.
+    ///
+    /// `None` where the surface is drawn as it is: one that follows no bus,
+    /// one the operator shaped, warped or cut holes in, and a bus's own
+    /// screen of the bus's very shape. `show_aspect` is the master's width
+    /// over its height; a bus's shape is that by its region's share of it.
+    pub(crate) fn bus_screen_fitted(
+        surface: &crate::surface::Surface,
+        bus_feeds: &std::collections::HashMap<String, crate::app::BusFeed>,
+        show_aspect: f32,
+        pixels: (u32, u32),
+    ) -> Option<crate::surface::Surface> {
+        const WHOLE: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let OutputSource::BusProgram(bus) = &surface.source else {
+            return None;
+        };
+        // (A warp that follows the shape — as every surface's does till the
+        // operator sets one — follows the fitted shape too.)
+        let plain = surface.vertices.as_slice() == WHOLE.as_slice()
+            && surface.extra_contours.is_empty()
+            && surface.hole_contours.is_empty()
+            && (surface.warp_bound || surface.warp.is_none());
+        if !plain {
+            return None;
+        }
+        let share = bus_feeds.get(bus).map_or([1.0, 1.0], |feed| feed.uv_scale);
+        let aspect = show_aspect * share[0] / share[1];
+        let [x, y, wide, high] =
+            crate::renderer::context::aspect_fit_rect(aspect, pixels.0, pixels.1);
+        // (All of the output: the bus's very shape.)
+        if (wide - 1.0).abs() < f32::EPSILON && (high - 1.0).abs() < f32::EPSILON {
+            return None;
+        }
+        let mut drawn = surface.clone();
+        drawn.vertices = vec![[x, y], [x + wide, y], [x + wide, y + high], [x, y + high]];
+        Some(drawn)
+    }
+
+    /// Each of `surfaces` as an output of `pixels` draws it where that is
+    /// not as it is: a bus's own screen, fitted (see `bus_screen_fitted`).
+    /// None of them `as_they_are` — on an output showing its surfaces'
+    /// calibration cards, and in a show that blends edges (see
+    /// `blends_edges`).
+    pub(crate) fn bus_screens_fitted(
+        surfaces: &[crate::surface::Surface],
+        as_they_are: bool,
+        bus_feeds: &std::collections::HashMap<String, crate::app::BusFeed>,
+        show_aspect: f32,
+        pixels: (u32, u32),
+    ) -> Vec<Option<crate::surface::Surface>> {
+        surfaces
+            .iter()
+            .map(|surface| {
+                if as_they_are {
+                    return None;
+                }
+                Self::bus_screen_fitted(surface, bus_feeds, show_aspect, pixels)
+            })
+            .collect()
+    }
+
+    /// Whether an output draws its surfaces as they are, none fitted (see
+    /// `bus_screens_fitted`): while it shows their calibration cards; in a
+    /// show that `blends` edges (see `blends_edges`); and unless it is
+    /// given ONE surface — a bus's own screen is a window of its own, made
+    /// by the bus card's Screen picker. A window with more surfaces is a
+    /// stage: a bus fitted there would bare what lies under it where its
+    /// bars should be. (A window given none shows them all: a stage too.)
+    pub(crate) fn draws_as_they_are(
+        calibrating: bool,
+        blends: bool,
+        assignments: &[crate::renderer::context::SurfaceAssignment],
+    ) -> bool {
+        calibrating || blends || assignments.iter().filter(|a| a.enabled).count() != 1
+    }
+
+    /// Whether the show blends the edges of its outputs anywhere, `outputs`
+    /// being each one's blend mode, ramps and assignments: an output set to
+    /// work its blends out (Auto), a ramp set by hand, or a zone of an
+    /// overlap on an assignment. Such a show's surfaces are laid out for
+    /// its projectors — each fade for the surfaces as they are, on both
+    /// sides of it, whichever output draws it — so none of them is drawn
+    /// fitted on any output (see `bus_screen_fitted`): a ramp would fall in
+    /// the bars, a zone on the wrong part of the picture.
+    pub(crate) fn blends_edges<'a>(
+        mut outputs: impl Iterator<
+            Item = (
+                crate::renderer::edge_blend::EdgeBlendMode,
+                &'a crate::renderer::edge_blend::EdgeBlendConfig,
+                &'a [crate::renderer::context::SurfaceAssignment],
+            ),
+        >,
+    ) -> bool {
+        outputs.any(|(mode, edges, assignments)| {
+            mode == crate::renderer::edge_blend::EdgeBlendMode::Auto
+                || edges.any_enabled()
+                || assignments.iter().any(|a| a.overlap_zones.any_enabled())
+        })
     }
 
     /// UV for a surface, letting a bus feed override the surface's own mapping.
@@ -1718,7 +2246,16 @@ impl VardaApp {
             };
 
             if let Some(layout) = &h.led {
-                let draws = Self::led_draws(layout, frame, led);
+                let draws = Self::led_draws(
+                    layout,
+                    frame,
+                    led,
+                    (h.width, h.height),
+                    crate::renderer::context::HeadlessOutput::shows_no_transparency(
+                        &h.target,
+                        &h.resolved_presentation,
+                    ),
+                );
                 let descs: Vec<crate::renderer::blit::PolygonDrawDesc<'_>> =
                     draws.iter().map(|d| d.desc(&no_zones)).collect();
                 let (prepared, vertex_pool) =
@@ -1754,34 +2291,42 @@ impl VardaApp {
                 };
                 // A bus sends only its region of the master, as it does on a
                 // screen; every other source is sent whole.
-                let region = match &h.source {
-                    OutputSource::BusProgram(uuid) if card.is_none() => bus_feeds
-                        .get(uuid)
-                        .map_or(([1.0, 1.0], [0.0, 0.0]), |f| (f.uv_scale, f.uv_offset)),
-                    _ => ([1.0, 1.0], [0.0, 0.0]),
+                let region = if card.is_none() {
+                    Self::plain_region(&h.source, bus_feeds)
+                } else {
+                    ([1.0, 1.0], [0.0, 0.0])
                 };
-                h.blit_pipeline.set_presentation_of_region(
-                    &context.queue,
-                    h.rotation.index(),
-                    &h.resolved_presentation,
-                    region,
-                );
                 // A Blackmagic output's frame is its format's: the picture
                 // fitted into it, never stretched — its test card, made at
                 // its pixels, filling it.
                 let fitted = if card.is_some() {
                     None
                 } else {
-                    matches!(
-                        h.target,
-                        crate::renderer::context::OutputTarget::DeckLink { .. }
-                    )
-                    .then(|| {
-                        crate::renderer::context::fitted_in_format(
-                            led.master, region.0, h.rotation, h.width, h.height,
-                        )
-                    })
+                    Self::plain_fit(h, led.master, region.0)
                 };
+                // Of another size than its picture — a recording or a stream
+                // at half the show's, a Blackmagic format — the output
+                // filters the picture's copy as code values, as a screen
+                // does (see `as_coded_where_scaled`), on the terms of
+                // `plain_draw` — and never its test card, made at its pixels.
+                let (source_view, as_shown) = match Self::plain_draw(h, led.blends_edges, fitted) {
+                    Some((rect, pixels)) if card.is_none() => Self::as_coded_where_scaled(
+                        frame,
+                        &h.source,
+                        source_view,
+                        region,
+                        rect,
+                        pixels,
+                    ),
+                    _ => (source_view, false),
+                };
+                h.blit_pipeline.set_presentation_of_region(
+                    &context.queue,
+                    h.rotation.index(),
+                    &h.resolved_presentation,
+                    region,
+                    as_shown,
+                );
                 let bind_group = h
                     .blit_pipeline
                     .create_bind_group(&context.device, source_view);
@@ -1835,6 +2380,28 @@ impl VardaApp {
                             &bb,
                             bus_feeds,
                         );
+                        // (A plain rectangle that draws its picture at
+                        // another size than it is filters the picture's copy
+                        // as code values — on an output that shows no
+                        // transparency: see `led_draws`.)
+                        let (content_view, coded) = if !led.blends_edges
+                            && crate::renderer::context::HeadlessOutput::shows_no_transparency(
+                                &h.target,
+                                &h.resolved_presentation,
+                            )
+                            && Self::drawn_as_a_rectangle(surface)
+                        {
+                            Self::as_coded_where_scaled(
+                                frame,
+                                &surface.source,
+                                content_view,
+                                (uv_scale, uv_offset),
+                                [bb.x, bb.y, bb.width, bb.height],
+                                (h.width, h.height),
+                            )
+                        } else {
+                            (content_view, false)
+                        };
                         // Warp is per-surface now; `None` = no warp (native
                         // position). `effective_warp` applies auto-warp binding.
                         let eff_warp = surface.effective_warp();
@@ -1907,6 +2474,7 @@ impl VardaApp {
                             uv_offset,
                             homography,
                             overlap_zones: &assignment.overlap_zones,
+                            coded,
                             vertices,
                             mask_uuid: &surface.uuid,
                             mask_uv_contours: surface.hole_uv_contours(),
@@ -2390,6 +2958,302 @@ mod tests {
     use super::*;
     use crate::surface::{BoundingBox, ContentMapping};
 
+    /// An LED screen's draw says whether its picture is code values in both
+    /// its forms: a window's, and an output's without one.
+    #[test]
+    fn an_led_screens_draw_carries_whether_its_picture_is_code_values() {
+        let Ok(gpu) = crate::renderer::GpuContext::new_headless() else {
+            eprintln!("Skipping: no headless GPU available");
+            return;
+        };
+        let texture = gpu.create_compositing_texture(4, 4);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let no_zones = crate::renderer::edge_blend::SurfaceOverlapZones::default();
+        for coded in [true, false] {
+            let draw = LedDraw {
+                quad: [[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]],
+                rect: [0.0, 0.0, 0.5, 0.5],
+                uv_scale: [1.0, 1.0],
+                uv_offset: [0.0, 0.0],
+                view: &view,
+                coded,
+                uuid: "screen",
+            };
+            assert_eq!(draw.info().coded, coded, "in a window");
+            assert_eq!(draw.desc(&no_zones).coded, coded, "without one");
+        }
+    }
+
+    /// An output turned a quarter is asked about along its picture's own
+    /// width and height: its size and the part drawn on, both the other way
+    /// round; turned a half, or not at all, as they are.
+    #[test]
+    fn a_quarter_turn_swaps_the_outputs_size_and_the_part_drawn_on() {
+        use crate::renderer::context::OutputRotation;
+        let (rect, pixels) = ([0.1, 0.0, 0.8, 1.0], (1920, 1080));
+        for turn in [OutputRotation::Deg90, OutputRotation::Deg270] {
+            assert_eq!(
+                VardaApp::as_turned(rect, pixels, turn),
+                ([0.0, 0.1, 1.0, 0.8], (1080, 1920)),
+                "{turn:?}"
+            );
+        }
+        for turn in [OutputRotation::Deg0, OutputRotation::Deg180] {
+            assert_eq!(VardaApp::as_turned(rect, pixels, turn), (rect, pixels), "{turn:?}");
+        }
+    }
+
+    /// What is drawn scaled: anything but each pixel of the part on one
+    /// pixel of the output.
+    #[test]
+    fn a_part_drawn_scaled_is_one_not_on_its_own_pixels() {
+        let whole = ([1.0, 1.0], [0.0, 0.0]);
+        let all = [0.0, 0.0, 1.0, 1.0];
+        let scaled = VardaApp::draws_scaled;
+        assert!(!scaled(whole, (3840, 2160), all, (3840, 2160)), "all of it, at its size");
+        assert!(scaled(whole, (3840, 2160), all, (1920, 1080)), "all of it, halved");
+        assert!(scaled(whole, (1920, 1080), all, (3840, 2160)), "all of it, doubled");
+        // A part 2560×896 from (640, 0) onto 2560×896 at (640, 0) of a feed
+        // the picture's size: its own pixels.
+        let part = ([2560.0 / 3840.0, 896.0 / 2160.0], [640.0 / 3840.0, 0.0]);
+        let at = [640.0 / 3840.0, 0.0, 2560.0 / 3840.0, 896.0 / 2160.0];
+        assert!(!scaled(part, (3840, 2160), at, (3840, 2160)), "a part at its own pixels");
+        // The same feed shown on a window half its size: not.
+        assert!(scaled(part, (3840, 2160), at, (1920, 1080)), "that part on a smaller window");
+        // The whole picture fitted into that part: not.
+        assert!(scaled(whole, (3840, 2160), at, (3840, 2160)), "all of it fitted into a part");
+        // Half a pixel off, at its own size: between its pixels.
+        let off = [640.5 / 3840.0, 0.0, 2560.0 / 3840.0, 896.0 / 2160.0];
+        assert!(scaled(part, (3840, 2160), off, (3840, 2160)), "half a pixel off");
+        // Begun half a pixel in and put half a pixel in: on its pixels.
+        let begun_between = ([2560.0 / 3840.0, 896.0 / 2160.0], [640.5 / 3840.0, 0.0]);
+        assert!(!scaled(begun_between, (3840, 2160), off, (3840, 2160)), "half a pixel in, both");
+        // Wider than high by one pixel in 3840: not its size.
+        let wider = [0.0, 0.0, 1.0, 1.0];
+        assert!(scaled(whole, (3839, 2160), wider, (3840, 2160)), "a pixel wider");
+        assert!(scaled(whole, (3840, 2159), wider, (3840, 2160)), "a pixel higher");
+        // Taken from half a pixel into the picture, at its own size.
+        let from_between = ([2560.0 / 3840.0, 896.0 / 2160.0], [640.5 / 3840.0, 0.0]);
+        assert!(scaled(from_between, (3840, 2160), at, (3840, 2160)), "from between two pixels");
+        let down_between = ([2560.0 / 3840.0, 896.0 / 2160.0], [640.0 / 3840.0, 0.5 / 2160.0]);
+        assert!(scaled(down_between, (3840, 2160), at, (3840, 2160)), "and down");
+        let lower = [640.0 / 3840.0, 0.5 / 2160.0, 2560.0 / 3840.0, 896.0 / 2160.0];
+        assert!(scaled(part, (3840, 2160), lower, (3840, 2160)), "half a pixel lower");
+        // Mirrored, at its own pixels: its own size still.
+        let mirrored = ([-2560.0 / 3840.0, 896.0 / 2160.0], [3200.0 / 3840.0, 0.0]);
+        assert!(!scaled(mirrored, (3840, 2160), at, (3840, 2160)), "mirrored at its own pixels");
+        // Mirrored, the picture runs the other way under the output's
+        // pixels: begun a quarter of a pixel in and put a quarter short, it
+        // is on its pixels (the two add up to a whole) — as one not
+        // mirrored would be between them; put a quarter in as well, it is
+        // half a pixel off, where one not mirrored would be on them.
+        let mirrored_between = ([-2560.0 / 3840.0, 896.0 / 2160.0], [3200.25 / 3840.0, 0.0]);
+        let a_quarter_short = [639.75 / 3840.0, 0.0, 2560.0 / 3840.0, 896.0 / 2160.0];
+        let a_quarter_in = [640.25 / 3840.0, 0.0, 2560.0 / 3840.0, 896.0 / 2160.0];
+        assert!(
+            !scaled(mirrored_between, (3840, 2160), a_quarter_short, (3840, 2160)),
+            "mirrored: a quarter in, a quarter short"
+        );
+        assert!(
+            scaled(mirrored_between, (3840, 2160), a_quarter_in, (3840, 2160)),
+            "mirrored: a quarter in, both"
+        );
+    }
+
+    /// What is drawn as a plain rectangle: four corners in their order, no
+    /// further outline, no warp but the one that follows the shape.
+    #[test]
+    fn a_plain_rectangle_is_four_corners_in_order_unwarped() {
+        let rect = || {
+            crate::surface::Surface::new_rect("r".into(), 0.25, 0.25, 0.5, 0.5, OutputSource::Master)
+        };
+        let plain = VardaApp::drawn_as_a_rectangle;
+        assert!(plain(&rect()), "a rectangle as it is made");
+        let mut turned = rect();
+        turned.vertices.rotate_left(1);
+        assert!(!plain(&turned), "its corners begun at another");
+        let mut sheared = rect();
+        sheared.vertices[1][1] += 0.1;
+        assert!(!plain(&sheared), "a corner moved");
+        // (A fifth corner on its left side, and a second outline inside it:
+        // neither changes the box its four corners are held against.)
+        let mut five = rect();
+        five.vertices.push([0.25, 0.5]);
+        assert!(!plain(&five), "five corners");
+        let mut two = rect();
+        two.extra_contours.push(vec![[0.4, 0.4], [0.6, 0.4], [0.6, 0.6]]);
+        assert!(!plain(&two), "a second outline");
+        let mut warped = rect();
+        warped.warp = Some(warped.conforming_warp());
+        warped.warp_bound = false;
+        assert!(!plain(&warped), "a warp of the operator's own");
+        let mut bound = rect();
+        bound.warp = Some(bound.conforming_warp());
+        assert!(plain(&bound), "a warp kept, but the shape's followed");
+    }
+
+    /// A bus sent to a screen from its card keeps its own shape there: whole,
+    /// as large as fits, black around it. (It was drawn over the whole
+    /// screen — a 3840×1024 bus stretched over a 16:9 monitor.) A bus of the
+    /// screen's own shape is drawn as it was, and so is every surface that
+    /// is not a bus's own screen.
+    #[test]
+    fn a_buss_own_screen_keeps_the_buss_shape() {
+        use crate::app::{BusFeed, FeedPicture};
+        use crate::renderer::context::SurfaceAssignment;
+        use crate::renderer::edge_blend::{
+            EdgeBlendConfig, EdgeBlendMode, OverlapZone, SurfaceOverlapZones,
+        };
+        let whole = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut stage = crate::surface::SurfaceManager::new();
+        let made = |stage: &mut crate::surface::SurfaceManager, vertices: &[[f32; 2]], source| {
+            let uuid = stage.add_polygon_surface("a screen".into(), vertices.to_vec(), source);
+            stage
+                .surfaces
+                .iter()
+                .find(|s| s.uuid == uuid)
+                .expect("made")
+                .clone()
+        };
+        let bus = |uuid: &str| OutputSource::BusProgram(uuid.to_string());
+        let feed = |share: [f32; 2]| BusFeed {
+            picture: FeedPicture::Source(OutputSource::Master),
+            uv_scale: share,
+            uv_offset: [0.0, 0.0],
+        };
+        // A 3840×2160 show: PGM all of it, LED its 3840×1024.
+        let show = 3840.0 / 2160.0;
+        let feeds = std::collections::HashMap::from([
+            ("pgm".to_string(), feed([1.0, 1.0])),
+            ("led".to_string(), feed([1.0, 1024.0 / 2160.0])),
+        ]);
+        let fitted = |surface: &crate::surface::Surface, pixels| {
+            VardaApp::bus_screen_fitted(surface, &feeds, show, pixels)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+        // The LED bus on a 1920×1080 monitor: as wide as it, 512 high, in
+        // the middle — and the same surface still (its warp follows it).
+        let led = made(&mut stage, &whole, bus("led"));
+        let drawn = fitted(&led, (1920, 1080)).expect("fitted");
+        let bb = drawn.bounding_box();
+        assert!(near(bb.x, 0.0) && near(bb.width, 1.0), "{bb:?}");
+        assert!(near(bb.height, 512.0 / 1080.0), "{bb:?}");
+        assert!(near(bb.y, (1.0 - 512.0 / 1080.0) / 2.0), "{bb:?}");
+        assert_eq!(drawn.uuid, led.uuid);
+        assert_eq!(drawn.source, led.source);
+        assert!(drawn.effective_warp().is_some(), "its warp, from its new shape");
+
+        // PGM on a monitor of the show's shape: as it was. On a 16:10 one:
+        // bars above and below. Turned on its side (the output's pixels as
+        // it is turned): bars too.
+        let pgm = made(&mut stage, &whole, bus("pgm"));
+        assert!(fitted(&pgm, (1920, 1080)).is_none(), "the screen's own shape");
+        assert!(fitted(&pgm, (3840, 2160)).is_none());
+        let bb = fitted(&pgm, (1920, 1200)).expect("fitted").bounding_box();
+        assert!(near(bb.width, 1.0) && near(bb.height, 1080.0 / 1200.0), "{bb:?}");
+        let bb = fitted(&pgm, (1080, 1920)).expect("fitted").bounding_box();
+        assert!(near(bb.width, 1.0) && near(bb.height, 1080.0 * 1080.0 / 1920.0 / 1920.0));
+        // A bus that is gone: the show's shape.
+        let gone = made(&mut stage, &whole, bus("gone"));
+        assert!(fitted(&gone, (1920, 1080)).is_none());
+        assert!(fitted(&gone, (1920, 1200)).is_some());
+
+        // Not a bus's own screen: drawn as it is.
+        let master = made(&mut stage, &whole, OutputSource::Master);
+        assert!(fitted(&master, (1920, 1200)).is_none(), "follows no bus");
+        let part = [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]];
+        let shaped = made(&mut stage, &part, bus("led"));
+        assert!(fitted(&shaped, (1920, 1080)).is_none(), "shaped by the operator");
+        let mut warped = led.clone();
+        warped.warp_bound = false;
+        warped.warp = Some(led.conforming_warp());
+        assert!(fitted(&warped, (1920, 1080)).is_none(), "warped by the operator");
+        let mut joined = led.clone();
+        joined.extra_contours = vec![part.to_vec()];
+        assert!(fitted(&joined, (1920, 1080)).is_none(), "joined with another");
+        // A show that blends the edges of its outputs anywhere — an
+        // output on Auto, a ramp set by hand, a zone of an overlap — has
+        // its surfaces drawn as they are on every output.
+        let assigned = |zones: Vec<OverlapZone>| SurfaceAssignment {
+            surface_uuid: led.uuid.clone(),
+            overlap_zones: SurfaceOverlapZones { zones },
+            enabled: true,
+        };
+        let plain_edges = EdgeBlendConfig::default();
+        let mut ramped = EdgeBlendConfig::default();
+        ramped.left.enabled = true;
+        let zone = OverlapZone {
+            uv_rect: [0.0, 0.0, 0.2, 1.0],
+            gamma: 2.0,
+            ramp_x: -1.0,
+            ramp_y: 0.0,
+        };
+        let plain = [assigned(Vec::new())];
+        let zoned = [assigned(Vec::new()), assigned(vec![zone])];
+        let blends = |outputs: &[(EdgeBlendMode, &EdgeBlendConfig, &[SurfaceAssignment])]| {
+            VardaApp::blends_edges(outputs.iter().copied())
+        };
+        let manual = EdgeBlendMode::Manual;
+        assert!(!blends(&[]), "no output");
+        assert!(!blends(&[(manual, &plain_edges, &plain), (manual, &plain_edges, &[])]));
+        assert!(
+            blends(&[(manual, &plain_edges, &plain), (EdgeBlendMode::Auto, &plain_edges, &[])]),
+            "an output on Auto"
+        );
+        assert!(
+            blends(&[(manual, &plain_edges, &plain), (manual, &ramped, &plain)]),
+            "a ramp set by hand"
+        );
+        assert!(blends(&[(manual, &plain_edges, &zoned)]), "a zone of an overlap");
+
+        // An output draws its surfaces as they are while it calibrates, in
+        // a show that blends, and unless it is given one surface alone.
+        let other = SurfaceAssignment {
+            surface_uuid: pgm.uuid.clone(),
+            overlap_zones: SurfaceOverlapZones::default(),
+            enabled: true,
+        };
+        let off = SurfaceAssignment {
+            enabled: false,
+            ..other.clone()
+        };
+        assert!(!VardaApp::draws_as_they_are(false, false, &plain), "a bus's own window");
+        assert!(VardaApp::draws_as_they_are(true, false, &plain), "calibrating");
+        assert!(VardaApp::draws_as_they_are(false, true, &plain), "a show that blends");
+        assert!(VardaApp::draws_as_they_are(false, false, &[]), "given none: shows all");
+        assert!(
+            VardaApp::draws_as_they_are(false, false, &[plain[0].clone(), other]),
+            "a stage of two"
+        );
+        assert!(
+            !VardaApp::draws_as_they_are(false, false, &[plain[0].clone(), off]),
+            "the other switched off: its own window still"
+        );
+
+        // An output's surfaces, each as it draws it: the LED bus's screen
+        // fitted, PGM's and the master's as they are — and all as they are
+        // where that is asked.
+        let all = [led.clone(), pgm.clone(), master.clone()];
+        let screens = |as_they_are| {
+            VardaApp::bus_screens_fitted(&all, as_they_are, &feeds, show, (1920, 1080))
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<bool>>()
+        };
+        assert_eq!(screens(false), [true, false, false]);
+        assert_eq!(screens(true), [false, false, false], "as they are");
+
+        let mut holed = led.clone();
+        holed.hole_contours = vec![vec![[0.4, 0.4], [0.6, 0.4], [0.6, 0.6]]];
+        assert!(fitted(&holed, (1920, 1080)).is_none(), "with a hole cut in it");
+        // (One whose warp was taken off altogether is still plain.)
+        let mut flat = led.clone();
+        flat.warp_bound = false;
+        flat.warp = None;
+        assert!(fitted(&flat, (1920, 1080)).is_some(), "no warp at all");
+    }
+
     /// Only a camera whose LUT its decks name in the show's folder moves
     /// with it — named by the last of its decks, as a frame sets it; one
     /// named by a path of its own, even the same file, does not, nor one
@@ -2504,9 +3368,126 @@ mod tests {
         for _ in 0..60 {
             app.frame_stats.fps_history.push_back(60.0);
         }
-        app.frame_stats.fps_smoothed = app.frame_stats.fps_history.iter().sum::<f32>()
-            / app.frame_stats.fps_history.len() as f32;
+        app.frame_stats.fps_smoothed = VardaApp::frames_a_second(&app.frame_stats.fps_history);
         assert!((app.frame_stats.fps_smoothed - 60.0).abs() < 0.01);
+    }
+
+    /// The rate shown is the frames over the time they took, however
+    /// unevenly they came: a frame 25 ms after the one before and the next
+    /// 8⅓ ms after it, over and over, are sixty a second — not the 80 their
+    /// own rates average to. And it is never above the rate of the frames
+    /// that came fastest, nor under that of the slowest.
+    #[test]
+    fn the_rate_shown_is_frames_over_their_time_however_unevenly_they_come() {
+        let rates = |times: &[f32]| -> std::collections::VecDeque<f32> {
+            times.iter().cycle().take(60).map(|ms| 1000.0 / ms).collect()
+        };
+        let even = VardaApp::frames_a_second(&rates(&[1000.0 / 60.0]));
+        assert!((even - 60.0).abs() < 0.01, "even frames: {even}");
+        let uneven = VardaApp::frames_a_second(&rates(&[25.0, 25.0 / 3.0]));
+        assert!((uneven - 60.0).abs() < 0.01, "uneven frames: {uneven}");
+        let slow = VardaApp::frames_a_second(&rates(&[1000.0 / 41.0]));
+        assert!((slow - 41.0).abs() < 0.01, "a steady 41: {slow}");
+        let one_late = VardaApp::frames_a_second(&rates(&[
+            16.667, 16.667, 16.667, 16.667, 50.0, 16.667, 16.667, 16.667, 16.667, 16.667,
+        ]));
+        // (Ten frames in 200 ms: fifty a second. Their own rates average 56.)
+        assert!((one_late - 50.0).abs() < 0.05, "one frame in ten three frames long: {one_late}");
+        assert!(VardaApp::frames_a_second(&std::collections::VecDeque::new()).abs() < f32::EPSILON, "none");
+    }
+
+    /// As frames come, the rate shown is that of the last sixty; a pause
+    /// between two of them is not a frame, and does not hold the rate down;
+    /// every time between frames is kept for the pacing figures, the last
+    /// three hundred.
+    #[test]
+    fn the_rate_shown_follows_the_frames_as_they_come() {
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            eprintln!("Skipping: no headless GPU available");
+            return;
+        };
+        let Ok(mut app) = VardaApp::new(gpu, &crate::testing::headless_config()) else {
+            eprintln!("Skipping: VardaApp creation failed");
+            return;
+        };
+        app.frame_stats.fps_history.clear();
+        app.frame_stats.intervals.clear();
+        // A late frame and its catch-up, forty times over: sixty a second.
+        for _ in 0..40 {
+            app.note_frame_time(0.025);
+            app.note_frame_time(0.025 / 3.0);
+        }
+        assert!((app.frame_stats.fps_smoothed - 60.0).abs() < 0.05, "{}", app.frame_stats.fps_smoothed);
+        assert_eq!(app.frame_stats.fps_history.len(), 60, "the last sixty");
+        assert_eq!(app.frame_stats.intervals.len(), 80, "every one's time kept");
+        // A dialog, two seconds: kept among the times, not in the rate.
+        app.note_frame_time(2.0);
+        assert!((app.frame_stats.fps_smoothed - 60.0).abs() < 0.05, "after a pause: {}", app.frame_stats.fps_smoothed);
+        assert_eq!(app.frame_stats.intervals.len(), 81);
+        assert!((app.frame_stats.intervals[80] - 2000.0).abs() < 0.01);
+        // Then a steady thirty: the rate comes down to it within sixty frames.
+        for _ in 0..60 {
+            app.note_frame_time(1.0 / 30.0);
+        }
+        assert!((app.frame_stats.fps_smoothed - 30.0).abs() < 0.05, "{}", app.frame_stats.fps_smoothed);
+        for _ in 0..400 {
+            app.note_frame_time(1.0 / 30.0);
+        }
+        assert_eq!(app.frame_stats.intervals.len(), crate::app::PACING_FRAMES, "the last three hundred");
+    }
+
+    /// The app tells the mixer of each frame that started late — the time
+    /// since the frame before, as the late frames shown are counted — and
+    /// the tile drawn before it gives way: an off-air input whose every
+    /// tile draw is followed by a frame thirty milliseconds on is drawn
+    /// four times in four seconds, not forty, and the state says its tile
+    /// rests.
+    #[test]
+    fn a_frame_that_started_late_is_laid_to_the_tile_drawn_before_it() {
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            eprintln!("Skipping: no headless GPU available");
+            return;
+        };
+        let Ok(mut app) = VardaApp::new(gpu, &crate::testing::headless_config()) else {
+            eprintln!("Skipping: VardaApp creation failed");
+            return;
+        };
+        for (channel, colour) in [(0, [0.0, 0.0, 1.0, 1.0]), (1, [1.0, 0.0, 0.0, 1.0])] {
+            let deck = crate::deck::Deck::new_solid_color(&app.context, colour, 64, 64).expect("a deck");
+            app.mixer.channel_mut(channel).expect("a channel").add_deck(deck);
+        }
+        app.mixer.set_mix_mode(crate::mixer::MixMode::Program);
+        let on_main = app.mixer.channel(0).unwrap().uuid().to_string();
+        app.mixer
+            .main_mut()
+            .take(crate::mixer::MainSource::Channel(on_main), false);
+        app.set_ui_tiles(true);
+        app.set_tile_channels(vec![1]);
+        let drawn = |app: &VardaApp| app.mixer.channel(1).unwrap().frames_drawn();
+        let seconds = |app: &mut VardaApp, n: u32, late_ms: f32| {
+            let before = drawn(app);
+            let mut drew = false;
+            for _ in 0..n * 60 {
+                app.note_frame_time(if drew { late_ms / 1000.0 } else { 1.0 / 60.0 });
+                let was = drawn(app);
+                app.render_mixer_frame();
+                drew = drawn(app) > was;
+            }
+            drawn(app) - before
+        };
+        // Twenty milliseconds after a tile's draw is not late: at its rate.
+        assert_eq!(seconds(&mut app, 2, 20.0), 20, "a frame 20 ms on is on time");
+        assert!(app.build_engine_state().pacing.tiles_resting.is_empty());
+        // Thirty is: two draws, then one after a second, one after two more.
+        assert_eq!(seconds(&mut app, 4, 30.0), 4, "a frame 30 ms on is late");
+        assert_eq!(app.build_engine_state().pacing.tiles_resting, vec![1], "the state says so");
+        // And of how many frames are in flight: it is the frame a late one
+        // waited for that it is laid to.
+        assert_eq!(app.mixer.frames_in_flight, 1);
+        app.set_frames_in_flight(3);
+        app.note_frame_time(1.0 / 60.0);
+        app.render_mixer_frame();
+        assert_eq!(app.mixer.frames_in_flight, 3, "told of the frames in flight");
     }
 
     #[test]

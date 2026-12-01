@@ -235,6 +235,14 @@ void main() {
         + DATE.x + DATE.y + DATE.z + DATE.w
         + PHASE_TIME_1 + PHASE_TIME_2 + PHASE_TIME_3;
     float keep = (audioSum + timeSum) * 1e-8;
+    // Kept in a branch never taken, so that none is stripped from the block
+    // the engine fills by position — and nowhere in the picture: added to
+    // it, however small its share, the frame count and the time of day made
+    // the picture brighter by the hour.
+    if (uv.x < -1.0) {
+        fragColor = vec4(keep);
+        return;
+    }
 
     float t = PHASE_TIME_0;
     float decay = clamp(persistence, 0.5, 0.995);
@@ -259,7 +267,7 @@ void main() {
         v += motion_at(uv) * motion_force * 0.05;
 
         v *= decay;
-        fragColor = vec4(v + keep, 0.0, 1.0);
+        fragColor = vec4(v, 0.0, 1.0);
         return;
     }
 
@@ -304,7 +312,7 @@ void main() {
         col.g = col.g * decay + emit_b * 0.16;
         col.b = col.b * decay + emit_c * 0.30;
 
-        fragColor = vec4(clamp(col, 0.0, 2.0) + keep, 1.0);
+        fragColor = vec4(clamp(col, 0.0, 2.0), 1.0);
         return;
     }
 
@@ -391,5 +399,5 @@ void main() {
     const float MID = 0.35;
     col = MID * pow(max(col, 0.0) / MID, vec3(CONTRAST)) * BRIGHTNESS;
 
-    fragColor = vec4(max(col + keep, 0.0), 1.0);
+    fragColor = vec4(max(col, 0.0), 1.0);
 }

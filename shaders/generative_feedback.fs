@@ -122,6 +122,14 @@ void main() {
     // Add them with epsilon values that don't visibly affect output
     float uniformKeeper = (audio_level + audio_bass + audio_mid + audio_treble + audio_bpm + audio_beat_phase) * 0.000001
                         + (TIMEDELTA + float(FRAMEINDEX) + DATE.x + DATE.y + DATE.z + DATE.w) * 0.000001;
+    // Kept in a branch never taken, so that none is stripped from the block
+    // the engine fills by position — and nowhere in the picture: added to
+    // it, however small its share, the frame count and the time of day made
+    // the picture brighter by the hour.
+    if (uv.x < -1.0) {
+        fragColor = vec4(uniformKeeper);
+        return;
+    }
 
     if (PASSINDEX == 0) {
         // Pass 0: Update the feedback buffer
@@ -153,7 +161,7 @@ void main() {
             newColor *= color_intensity;
         }
 
-        vec3 outRgb = decayed + newColor + uniformKeeper;
+        vec3 outRgb = decayed + newColor;
         float outA = clamp(max(max(outRgb.r, outRgb.g), outRgb.b), 0.0, 1.0);
         fragColor = vec4(outRgb, outA);
     } else {
@@ -164,7 +172,7 @@ void main() {
         vec3 color = feedback.rgb;
         color = pow(color, vec3(0.9)); // Slight gamma boost
 
-        vec3 outRgb = color + uniformKeeper;
+        vec3 outRgb = color;
         float outA = clamp(max(max(outRgb.r, outRgb.g), outRgb.b), 0.0, 1.0);
         fragColor = vec4(outRgb, outA);
     }

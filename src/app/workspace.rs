@@ -112,6 +112,12 @@ pub(crate) fn answer_when_landed(reply: super::Reply) -> crate::persistence::wri
     })
 }
 
+/// A show's folder as one show is told from another by: its real path, so
+/// that two ways to the same folder are one show.
+pub(crate) fn show_identity(root: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
 impl VardaApp {
     /// The UI's layout as it is now, for a save that arrives without one —
     /// the API's `SaveWorkspace` — so it does not write back the panels as
@@ -232,6 +238,9 @@ impl VardaApp {
         then: Option<crate::persistence::writer::Then>,
     ) -> crate::persistence::writer::ShowSave {
         let into = crate::persistence::Workspace::new(self.show_folder().to_path_buf());
+        // Saved into its own folder, the sound mixer's settings are this
+        // show's: loaded from it again, the same show over itself.
+        self.session.sound_of = Some(self.show_folder().to_path_buf());
         self.show_save_into(&into, layout, announce, then)
     }
 
@@ -259,6 +268,8 @@ impl VardaApp {
         scene.frames_in_flight = (self.frames_in_flight != 1).then_some(self.frames_in_flight);
         scene.free_control_screen = !self.control_screen_rate();
         scene.free_night_shift = !self.night_shift_off();
+        #[cfg(target_os = "macos")]
+        self.save_waiting_syphon(&mut scene);
         files.push(ShowFile {
             key: "scene",
             label: "scene",
@@ -294,9 +305,19 @@ impl VardaApp {
             layout.dome_geometry,
             self.output.domemaster_resolution,
         );
+        // An output still waiting to be opened — the show just loaded, its
+        // windows made on the next turn of the event loop — is the show's
+        // as much as an open one. A save made meanwhile — a show opened
+        // and saved by a script, Nida quit at once — left it out, and the
+        // show had lost the output, its screen and its LED map.
+        for waiting in &self.output.pending_output_creates {
+            if !stage.outputs.iter().any(|output| output.uuid == waiting.uuid) {
+                stage.outputs.push(waiting.clone());
+            }
+        }
         stage.timecode = self.timecode_config();
         stage.rundown = self.rundown_config();
-        stage.audio_mix = Some(self.audio_mix.config().clone());
+        stage.audio_mix = Some(self.sound_settings_to_save());
         stage.stream = Some(self.stream_settings().clone());
         stage.record = Some(self.record_settings().clone());
         stage.screen_layout = serde_json::to_value(&layout.screen).ok();
@@ -350,6 +371,100 @@ impl VardaApp {
         }
     }
 
+    /// Put the Syphon inputs still waiting for their sender into `scene`.
+    ///
+    /// A Syphon input whose sender — the app that publishes it — is not
+    /// running as the show opens is not in the mixer: it waits
+    /// (`external_io.pending_syphon`) and is put in when the sender appears
+    /// (`reconcile_syphon`). A save wrote the mixer alone, so a show opened
+    /// with the sender not running and saved — Nida saves as it quits —
+    /// had lost the input: its settings, its effects, and what buses were
+    /// routed from it. Now it is saved as the show's file had it, at the
+    /// end of its channel, where it is put when its sender appears. One
+    /// whose channel has been removed since is let go, as it is then.
+    #[cfg(target_os = "macos")]
+    fn save_waiting_syphon(&self, scene: &mut crate::scene::SceneConfig) {
+        use crate::scene::SourceConfig;
+        // The senders whose pictures are in the mixer, channel by channel.
+        // One put in by hand while an input of that sender waits there is
+        // given the waiting one's name and settings a moment later
+        // (`reconcile_syphon`): until then the one in the mixer alone is
+        // saved, as before — both written, they were made into one as the
+        // show opened, under either's name (Codex).
+        let in_the_mixer: Vec<(String, String)> = scene
+            .channels
+            .iter()
+            .flat_map(|channel| {
+                channel.decks.iter().filter_map(|input| match &input.source {
+                    SourceConfig::Syphon { name, .. } => Some((channel.uuid.clone(), name.clone())),
+                    _ => None,
+                })
+            })
+            .collect();
+        for waiting in &self.external_io.pending_syphon {
+            let SourceConfig::Syphon { name, .. } = &waiting.config.source else {
+                continue;
+            };
+            if in_the_mixer.contains(&(waiting.channel_uuid.clone(), name.clone())) {
+                continue;
+            }
+            let Some(channel) = scene
+                .channels
+                .iter_mut()
+                .find(|channel| channel.uuid == waiting.channel_uuid)
+            else {
+                continue;
+            };
+            if !channel.decks.iter().any(|input| input.uuid == waiting.config.uuid) {
+                channel.decks.push(waiting.config.clone());
+            }
+        }
+    }
+
+    /// OSC as the open show says, under what Nida was started with
+    /// (`--no-osc`, `--osc-port`, `--osc-out`): feedback goes to its targets
+    /// and no others, and its port is the one listened on — or none, with
+    /// OSC input off. Only the show Nida started in was listened for as it
+    /// said: one opened after it, or brought back, had its port and its
+    /// "off" from the next start, and feedback went on to the targets of
+    /// every show open before it (Codex).
+    pub(crate) fn osc_as_the_show_says(&mut self) {
+        let input = &mut self.input;
+        if let Some(sender) = &mut input.osc_feedback {
+            sender.forget_targets();
+            let targets = input.osc_config.feedback_targets.iter();
+            for target in targets.chain(&input.osc_launch.targets) {
+                if let Err(e) = sender.add_target(target) {
+                    log::warn!("Failed to add OSC feedback target '{target}': {e}");
+                }
+            }
+        }
+        let asked = input.osc_launch.listens_on(&input.osc_config);
+        if asked == input.osc_asked {
+            return;
+        }
+        input.osc_asked = asked;
+        // The one listening is let go first: its port is given back by
+        // then, and may be the one asked for now.
+        input.osc_receiver = None;
+        let Some(port) = asked else {
+            log::info!("OSC input off: the show has it so");
+            return;
+        };
+        match crate::osc::OscReceiver::new(port) {
+            Ok(receiver) => {
+                log::info!("OSC input on port {}, as the show says", receiver.port());
+                self.input.osc_receiver = Some(receiver);
+            }
+            Err(e) => {
+                log::warn!("Failed to start OSC receiver on port {port}: {e:#}");
+                self.session.notifications.warn(format!(
+                    "OSC is not listened for: port {port}, the show's, cannot be opened ({e:#})"
+                ));
+            }
+        }
+    }
+
     /// Keep a show's file that did not load: Nida carries on with what it
     /// holds instead (the show open before, or nothing), and the next save —
     /// Quit saves — would write that over it. A copy is kept beside it (see
@@ -372,6 +487,24 @@ impl VardaApp {
         }
     }
 
+    /// Say which controllers the show's MIDI mappings wait for — not
+    /// connected as the show opened, or after a rescan: the mappings are
+    /// kept with the show (`MidiMappingStore::waiting`), and none of them
+    /// does anything until its controller is found.
+    pub(crate) fn tell_midi_mappings_waiting(&mut self) {
+        for (device, count) in self.input.midi_mappings.waiting_for() {
+            let mappings = if count == 1 {
+                "1 MIDI mapping waits".to_string()
+            } else {
+                format!("{count} MIDI mappings wait")
+            };
+            self.session.notifications.warn_unless_up(format!(
+                "{mappings} for “{device}”, which is not connected. Kept with the show: \
+                 plug it in, then Rescan MIDI"
+            ));
+        }
+    }
+
     /// Load workspace from `.varda/` if it exists.
     /// If a scene is found, replaces the default mixer with the restored one.
     /// Returns layout preferences loaded from stage.json (if any), plus any
@@ -386,11 +519,27 @@ impl VardaApp {
         self.forget_rundown_live();
         if !self.session.workspace.exists() {
             log::info!("No .varda/ directory found, starting fresh");
+            // The settings the mixer starts with are this show's: saved and
+            // loaded again, it is the same show over itself.
+            self.session.sound_of = Some(self.session.workspace.root().to_path_buf());
             return WorkspaceLoad {
                 layout: None,
                 errors: Vec::new(),
             };
         }
+        // The show as it is on the disk now, before this session saves over
+        // it, is kept beside it: what is taken out of the show by mistake
+        // and saved can be brought back (`persistence::backups`). A copy
+        // that cannot be made stops no show from opening.
+        match crate::persistence::backups::keep(
+            &self.session.workspace.varda_dir(),
+            &crate::persistence::backups::stamp_now(),
+        ) {
+            Ok(Some(copy)) => log::info!("The show as opened is kept in {}", copy.display()),
+            Ok(None) => {}
+            Err(e) => log::warn!("The show as opened could not be kept: {e}"),
+        }
+        self.look_up_show_copies();
         // Loading a workspace replaces the live scene/stage, so the undo/redo
         // timeline (which references the previous state) must be cleared.
         self.session.history.clear();
@@ -406,6 +555,8 @@ impl VardaApp {
         // (a new show's, or one from before buses), which must cover the
         // whole master the scene below sets.
         let mut buses_are_made_up = false;
+        // Whether the sound mixer's settings now in place came from this load.
+        let mut sound_is_from_this_load = false;
         if self.session.workspace.has_stage() {
             match crate::persistence::StagePrefs::load(self.session.workspace.stage_path()) {
                 Ok(prefs) => {
@@ -437,12 +588,34 @@ impl VardaApp {
                         ..UILayoutState::default()
                     });
                     self.apply_timecode_config(&prefs.timecode);
-                    self.audio_mix.load(
-                        prefs
-                            .audio_mix
-                            .clone()
-                            .unwrap_or_else(crate::audio_mix::AudioMixConfig::with_master),
-                    );
+                    // The show loaded again over itself — Load Workspace, a
+                    // backup brought back — changes nothing that is heard;
+                    // another show's settings are its own (see `reload`).
+                    let show = self.session.workspace.root().to_path_buf();
+                    let same_show = self
+                        .session
+                        .sound_of
+                        .as_deref()
+                        .is_some_and(|of| show_identity(of) == show_identity(&show));
+                    match (prefs.audio_mix.clone(), same_show) {
+                        // The same show, saying nothing of its sound (one
+                        // from before the mixer was saved with it): the
+                        // mixer stays as it is. A new one made up at each
+                        // load has another Master, and what is sent to this
+                        // one would be sent nowhere.
+                        (None, true) => {}
+                        (Some(sound), true) => {
+                            self.audio_mix.reload(sound);
+                            sound_is_from_this_load = true;
+                        }
+                        (sound, false) => {
+                            self.audio_mix.load(sound.unwrap_or_else(
+                                crate::audio_mix::AudioMixConfig::with_master,
+                            ));
+                            sound_is_from_this_load = true;
+                        }
+                    }
+                    self.session.sound_of = Some(show);
                     self.load_stream_settings(prefs.stream.clone());
                     self.load_record_settings(prefs.record.clone());
                     // Buses are restored here but reconciled against the scene
@@ -576,6 +749,19 @@ impl VardaApp {
                     match self.replace_scene(&scene_config) {
                         Ok(()) => {
                             scene_is_the_requested_one = true;
+                            // (Told to the mixer, with sound settings loaded
+                            // or without: the inputs that are gone were the
+                            // scene before's.)
+                            self.audio_mix.scene_replaced();
+                            // The show's own scene under its own sound
+                            // settings — and only then, and now, before
+                            // anything else touches the scene: its live
+                            // sources are given the strips their layers had,
+                            // should an older Nida have saved it (once for a
+                            // show).
+                            if sound_is_from_this_load {
+                                self.adopt_layer_strips();
+                            }
                             // Its decks are new, if under the same UUIDs: no
                             // fade of the show before keeps them down.
                             self.rundown_scene_replaced();
@@ -677,6 +863,7 @@ impl VardaApp {
                             "MIDI config found but no MIDI devices connected, mappings deferred"
                         );
                     }
+                    self.tell_midi_mappings_waiting();
                 }
                 Err(e) => {
                     log::warn!("Failed to load MIDI config: {e}");
@@ -713,19 +900,12 @@ impl VardaApp {
             self.input.keymap.load_config(&keymap_config);
             log::info!("Loaded {} keyboard shortcuts", keymap_config.bindings.len());
         }
-        // Load OSC config (already loaded in new(), but refresh feedback targets on workspace load)
+        // The show's own OSC: where it listens, where its feedback goes.
         if self.session.workspace.has_osc() {
             match crate::osc::OscConfig::load(self.session.workspace.osc_path()) {
                 Ok(config) => {
-                    // Update feedback targets
-                    if let Some(ref mut sender) = self.input.osc_feedback {
-                        for target in &config.feedback_targets {
-                            if let Err(e) = sender.add_target(target) {
-                                log::warn!("Failed to add OSC feedback target '{target}': {e}");
-                            }
-                        }
-                    }
                     self.input.osc_config = config;
+                    self.osc_as_the_show_says();
                     log::info!(
                         "Loaded OSC config: port={}, enabled={}, {} feedback target(s)",
                         self.input.osc_config.in_port,
@@ -810,6 +990,10 @@ impl VardaApp {
             outgoing.into_iter().map(|h| h.minus(&still_held)).collect();
 
         self.mixer = result.mixer;
+        // The pictures kept of buses for the layers that show them were the
+        // scene before's: a layer of a bus in this one shows nothing for its
+        // first frame, not a frame of the show before.
+        self.output.bus_taps.forget();
         self.show_generation += 1;
         for h in releasing {
             self.release_held_resources(h);
@@ -1067,6 +1251,14 @@ impl VardaApp {
                             if let Some(old) = existing {
                                 replaced.push(old);
                             }
+                            // Made again with an effect kept offline: said,
+                            // as when a show is opened — the patch below
+                            // finds the offline one in place and says nothing.
+                            warnings.extend(
+                                deck.effects
+                                    .iter()
+                                    .filter_map(crate::persistence::offline_effect_message),
+                            );
                             crate::channel::DeckSlot::new(deck)
                         }
                         // A failed replacement must not also destroy what was
@@ -1097,7 +1289,13 @@ impl VardaApp {
                         }
                     }
                 };
-                Self::patch_deck_slot(&mut slot, deck_config, &self.context, &self.registry);
+                Self::patch_deck_slot(
+                    &mut slot,
+                    deck_config,
+                    &self.context,
+                    &self.registry,
+                    &mut warnings,
+                );
                 ch.decks.push(slot);
             }
 
@@ -1401,8 +1599,12 @@ impl VardaApp {
         // flags live in UI layout and are restored by the windowed caller.
         self.apply_stage_diff(&snapshot.stage);
         self.mixer.clear_sub_mix_cache();
-        for w in &warnings {
-            log::warn!("History restore warning: {w}");
+        // What could not be put back as it was — an effect whose shader is
+        // gone, an input that would not be made again — is said to the
+        // operator, as opening a show says it (and so into the log): the
+        // show is not what the step back promised.
+        for warning in warnings {
+            self.session.notifications.warn(warning);
         }
         super::history::HistoryRestore {
             snapshot,
@@ -1541,12 +1743,15 @@ impl VardaApp {
         self.recompute_auto_edge_blend();
     }
 
-    /// Patch a `DeckSlot`'s properties from config without rebuilding the source.
+    /// Patch a `DeckSlot`'s properties from config without rebuilding the
+    /// source. What of its effects could not be put back is added to
+    /// `warnings`, for the operator.
     pub(crate) fn patch_deck_slot(
         slot: &mut crate::channel::DeckSlot,
         config: &crate::scene::DeckConfig,
         context: &crate::renderer::GpuContext,
         registry: &crate::registry::ShaderRegistry,
+        warnings: &mut Vec<String>,
     ) {
         // No `set_uuid` here: the merge selects a runtime *because* it already
         // carries this identity, and a newly constructed one takes the saved
@@ -1579,6 +1784,12 @@ impl VardaApp {
             slot.deck.camera_colour = *colour;
             slot.deck.camera_profile.clone_from(profile);
             slot.deck.camera_lowest_latency = *lowest_latency;
+        }
+
+        // A live source's picture fitted as the config has it: a layer
+        // bound late, or put back by an undo, as one loaded with the show.
+        if let Some(mode) = config.source.live_scaling_mode() {
+            slot.deck.set_scaling_mode(mode);
         }
 
         // Patch a playlist, which plays on from what it shows.
@@ -1674,7 +1885,7 @@ impl VardaApp {
             context,
             registry,
             context.compositing_format,
-            &mut Vec::new(),
+            warnings,
         );
         slot.deck.settle_layer_mask();
 
@@ -1756,6 +1967,7 @@ impl VardaApp {
                 eff.enabled = cfg.enabled;
                 eff.params.values.clone_from(&cfg.params);
                 eff.mask.clone_from(&cfg.mask);
+                eff.carried.clone_from(&cfg.carried);
                 effects.push(eff);
                 continue;
             }
@@ -1844,6 +2056,504 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// A show is kept as it was opened, before the session saves over it:
+    /// an output taken out of the show and saved — as Nida saves quitting —
+    /// is still in the copy (`persistence::backups`).
+    #[test]
+    fn a_show_opened_is_kept_as_it_was() {
+        use crate::engine::{CommandResult, EngineCommand};
+        use crate::renderer::context::OutputTarget;
+
+        let tmp = TempDir::new().unwrap();
+        {
+            let Some(mut app) = headless_app_in(tmp.path()) else {
+                return;
+            };
+            assert!(matches!(
+                app.execute_command(EngineCommand::CreateHeadlessOutput {
+                    target: OutputTarget::SyphonServer {
+                        server_name: "Wall".into(),
+                    },
+                }),
+                CommandResult::Ok
+            ));
+            app.save_workspace(&UILayoutState::default()).expect("saved");
+        }
+        let varda = tmp.path().join(".varda");
+        let backups = varda.join(crate::persistence::backups::DIR);
+        let copies = || -> Vec<std::path::PathBuf> {
+            let mut copies: Vec<_> = std::fs::read_dir(&backups)
+                .map(|dir| dir.map(|e| e.unwrap().path()).collect())
+                .unwrap_or_default();
+            copies.sort();
+            copies
+        };
+        let stage = |dir: &std::path::Path| std::fs::read_to_string(dir.join("stage.json")).unwrap();
+        assert!(copies().is_empty(), "a save keeps no copy");
+        let as_saved = stage(&varda);
+        assert!(as_saved.contains("Wall"));
+
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        assert!(app.load_workspace().is_ok());
+        // Its output let go, and the show saved over.
+        app.close_outputs_not_in(&[]);
+        app.save_workspace(&UILayoutState::default()).expect("saved");
+        assert!(!stage(&varda).contains("Wall"));
+        let kept = copies();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(stage(&kept[0]), as_saved, "the show as it was opened");
+
+        // Opened again as it is now: a second copy, the first still there.
+        assert!(app.load_workspace().is_ok());
+        let kept = copies();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(stage(&kept[0]), as_saved);
+        assert!(!stage(&kept[1]).contains("Wall"));
+        // And once more, nothing changed: no third.
+        assert!(app.load_workspace().is_ok());
+        assert_eq!(copies().len(), 2);
+    }
+
+    /// A show brought back as it was opened has its output again. As it
+    /// was until then it is kept too, and brought back the same way; one
+    /// and the other, turn about, make no more copies.
+    #[test]
+    fn a_show_is_brought_back_as_it_was_opened() {
+        use crate::engine::{CommandResult, EngineCommand};
+        use crate::renderer::context::OutputTarget;
+
+        let tmp = TempDir::new().unwrap();
+        {
+            let Some(mut app) = headless_app_in(tmp.path()) else {
+                return;
+            };
+            assert!(matches!(
+                app.execute_command(EngineCommand::CreateHeadlessOutput {
+                    target: OutputTarget::SyphonServer {
+                        server_name: "Wall".into(),
+                    },
+                }),
+                CommandResult::Ok
+            ));
+            app.save_workspace(&UILayoutState::default()).expect("saved");
+        }
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let layout = UILayoutState::default();
+        let stage = tmp.path().join(".varda/stage.json");
+        let on_disk = || std::fs::read_to_string(&stage).unwrap();
+        assert!(app.show_copies().is_empty());
+        assert!(app.load_workspace().is_ok());
+        let copies = app.show_copies();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].outputs, Some(1));
+        let with_wall = copies[0].name.clone();
+        // Its output let go, and the show saved over.
+        app.close_outputs_not_in(&[]);
+        app.save_workspace(&layout).expect("saved");
+        assert!(app.pending_outputs().is_empty());
+        assert!(!on_disk().contains("Wall"));
+
+        let loaded = app.bring_back_show(&with_wall, &layout).expect("brought back");
+        assert!(loaded.is_ok(), "{:?}", loaded.error_message());
+        assert_eq!(app.pending_outputs().len(), 1, "its output asked for again");
+        assert!(on_disk().contains("Wall"));
+        let copies = app.show_copies();
+        assert_eq!(copies.len(), 2, "as it was until then, kept too");
+        assert_eq!(copies[1].name, with_wall);
+        assert_eq!(copies[0].outputs, Some(0));
+        let without = copies[0].name.clone();
+
+        // One and the other, turn about: no more copies. (The output is
+        // let go each time, as it is here before any window is made.)
+        app.close_outputs_not_in(&[]);
+        assert!(app.bring_back_show(&without, &layout).is_ok());
+        assert!(app.pending_outputs().is_empty());
+        assert!(!on_disk().contains("Wall"));
+        assert!(app.bring_back_show(&with_wall, &layout).is_ok());
+        assert_eq!(app.pending_outputs().len(), 1);
+        assert_eq!(app.show_copies().len(), 2);
+
+        // What was not saved yet is saved, and kept, first.
+        app.close_outputs_not_in(&[]);
+        assert!(matches!(
+            app.execute_command(EngineCommand::CreateHeadlessOutput {
+                target: OutputTarget::SyphonServer {
+                    server_name: "Lobby".into(),
+                },
+            }),
+            CommandResult::Ok
+        ));
+        assert!(app.bring_back_show(&with_wall, &layout).is_ok());
+        let copies = app.show_copies();
+        assert_eq!(copies.len(), 3);
+        let backups = tmp.path().join(".varda").join(crate::persistence::backups::DIR);
+        let newest = std::fs::read_to_string(backups.join(&copies[0].name).join("stage.json"));
+        assert!(newest.unwrap().contains("Lobby"));
+        assert_eq!(app.pending_outputs().len(), 1);
+        assert!(app.outputs_ref().is_empty(), "the one made since is closed");
+        assert!(on_disk().contains("Wall") && !on_disk().contains("Lobby"));
+
+        // No such copy, a name that leads elsewhere, a copy whose stage
+        // cannot be read: said, and the show stays as it is.
+        let as_it_is = on_disk();
+        for name in ["2020-01-01 00-00-00", "../../elsewhere", ""] {
+            assert!(app.bring_back_show(name, &layout).is_err(), "{name:?}");
+        }
+        std::fs::write(backups.join(&without).join("stage.json"), "{ not a stage").unwrap();
+        let Err(error) = app.bring_back_show(&without, &layout) else {
+            panic!("a copy whose stage cannot be read was brought back");
+        };
+        assert!(format!("{error:#}").contains("its stage cannot be read"), "{error:#}");
+        assert_eq!(app.pending_outputs().len(), 1);
+        assert!(on_disk().contains("Wall"));
+        assert_eq!(on_disk().len(), as_it_is.len());
+    }
+
+    /// An output left open is made again from the show brought back. Left
+    /// as it was — as it is when a show opens — it kept what was changed
+    /// on it since, and the next save wrote that over the show brought back.
+    #[test]
+    fn a_show_brought_back_makes_its_outputs_again() {
+        use crate::engine::{CommandResult, EngineCommand};
+        use crate::renderer::context::OutputTarget;
+
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let layout = UILayoutState::default();
+        assert!(matches!(
+            app.execute_command(EngineCommand::CreateHeadlessOutput {
+                target: OutputTarget::SyphonServer {
+                    server_name: "Wall".into(),
+                },
+            }),
+            CommandResult::Ok
+        ));
+        app.save_workspace(&layout).expect("saved");
+        assert!(app.load_workspace().is_ok());
+        assert_eq!(app.outputs_ref().len(), 1, "left open as the show opens");
+        let copy = app.show_copies()[0].name.clone();
+        let output = app.outputs_ref()[0].uuid().to_string();
+        let as_saved = crate::persistence::output_config(&app.outputs_ref()[0]);
+
+        // Sent to another sender since, and saved.
+        let sent = app.execute_command(EngineCommand::SetOutputTarget {
+            output_uuid: output.clone(),
+            target: OutputTarget::SyphonServer {
+                server_name: "Lobby".into(),
+            },
+        });
+        assert!(matches!(sent, CommandResult::Ok), "{sent:?}");
+        app.save_workspace(&layout).expect("saved");
+
+        assert!(app.bring_back_show(&copy, &layout).is_ok());
+        assert!(app.outputs_ref().is_empty(), "closed, to be made again");
+        let made_again = app.pending_outputs();
+        assert_eq!(made_again.len(), 1);
+        assert_eq!(made_again[0].uuid, output);
+        assert_eq!(
+            serde_json::to_value(&made_again[0]).unwrap(),
+            serde_json::to_value(&as_saved).unwrap(),
+            "as the show brought back has it"
+        );
+    }
+
+    /// A show brought back has the copy's MIDI mappings and OSC feedback
+    /// targets alone. A show opening added to what was there: what was made
+    /// since the copy stayed, and the next save wrote it over the show
+    /// brought back.
+    #[test]
+    fn a_show_brought_back_has_its_mappings_and_feedback_alone() {
+        use crate::midi::{MidiDeviceManager, MidiKey};
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let layout = UILayoutState::default();
+        let mut midi = MidiDeviceManager::detached();
+        midi.find_for_test(Ok(&["nanoKONTROL"]));
+        midi.scan_devices().unwrap();
+        app.input.midi_devices = Some(midi);
+        let sender = crate::osc::OscFeedbackSender::new().expect("a socket to send feedback from");
+        app.input.osc_feedback = Some(sender);
+        app.input.midi_mappings.set(MidiKey::CC(0, 0, 7), "ch/a/opacity".into());
+        app.save_workspace(&layout).expect("saved");
+        assert!(app.load_workspace().is_ok());
+        let copy = app.show_copies()[0].name.clone();
+
+        // Since: another knob learned, feedback sent somewhere.
+        app.input.midi_mappings.set(MidiKey::CC(0, 0, 8), "ch/b/opacity".into());
+        let feedback = app.input.osc_feedback.as_mut().expect("set above");
+        feedback.add_target("127.0.0.1:9001").unwrap();
+        assert_eq!(feedback.targets_for_test(), ["127.0.0.1:9001"]);
+        app.save_workspace(&layout).expect("saved");
+
+        assert!(app.bring_back_show(&copy, &layout).is_ok());
+        let mapped: Vec<&String> = app.input.midi_mappings.mappings.values().collect();
+        assert_eq!(mapped, [&"ch/a/opacity".to_string()], "the copy's mapping alone");
+        let feedback = app.input.osc_feedback.as_ref().expect("the sender stays");
+        assert!(feedback.targets_for_test().is_empty(), "the copy sends none");
+        app.save_workspace(&layout).expect("saved");
+        let saved = std::fs::read_to_string(tmp.path().join(".varda/midi.json")).unwrap();
+        assert!(!saved.contains("ch/b/opacity"), "{saved}");
+    }
+
+    /// A show left keeps what was its own, and the one that comes next
+    /// starts as its own. A pass of automation still being written is
+    /// closed into the show it was played in before that is saved — ended
+    /// later, it was written into the show that came next, and was in no
+    /// save of this one — and the transport starts over: the show brought
+    /// back is not drawn where the one before had played to.
+    #[test]
+    fn a_show_brought_back_starts_over_with_no_pass_open() {
+        use crate::engine::EngineCommand;
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let layout = UILayoutState::default();
+        let channel = app.mixer_ref().channels()[0].uuid().to_string();
+        let made = app.execute_command(EngineCommand::AddSolidColorDeck {
+            channel_uuid: channel,
+            color: [1.0; 4],
+        });
+        let crate::engine::CommandResult::OkWithId { uuid: deck } = made else {
+            panic!("no input made: {made:?}");
+        };
+        let key = crate::arrangement::opacity_param_key(&deck);
+        app.save_workspace(&layout).expect("saved");
+        assert!(app.load_workspace().is_ok());
+        let as_opened = app.show_copies()[0].name.clone();
+        let curves = |app: &super::super::VardaApp| {
+            app.mixer_ref().modulation().assignments_for(&key).len()
+        };
+        assert_eq!(curves(&app), 0);
+
+        // A pass under way: armed, the show playing, the fader moved.
+        app.set_record_armed(true);
+        for (dt, opacity) in [(0.5, 0.2), (0.5, 0.8), (0.5, 0.4)] {
+            app.transport.tick(dt);
+            app.tick_recorder();
+            app.execute_command(EngineCommand::SetDeckOpacity {
+                deck_uuid: deck.clone(),
+                opacity,
+            });
+        }
+        assert_eq!(app.recording_params(), [key.as_str()], "a take is open");
+        assert!(app.transport.has_run());
+
+        assert!(app.bring_back_show(&as_opened, &layout).is_ok());
+        assert!(!app.record_armed(), "the pass is over");
+        assert!(app.recording_params().is_empty());
+        assert_eq!(curves(&app), 0, "the show as it was opened has no curve");
+        assert_eq!(app.transport.position(), 0.0);
+        assert!(!app.transport.has_run() && !app.transport.running());
+
+        // What was played is in the show as it was left: kept, and brought
+        // back from there.
+        let as_left = app.show_copies()[0].name.clone();
+        assert_ne!(as_left, as_opened);
+        assert!(app.bring_back_show(&as_left, &layout).is_ok());
+        assert_eq!(curves(&app), 1, "the pass is in the show it was played in");
+    }
+
+    /// A show opened, and a new one made, start at their own beginning with
+    /// no pass open. One that is not opened after all — the folder holds
+    /// other files, or no show — leaves the show open as it is, its pass too.
+    #[test]
+    fn a_show_opened_starts_at_its_beginning() {
+        let tmp = TempDir::new().unwrap();
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        let Some(mut app) = headless_app_in(&first) else {
+            return;
+        };
+        let layout = UILayoutState::default();
+        app.save_workspace(&layout).expect("saved");
+        let play = |app: &mut super::super::VardaApp| {
+            app.set_record_armed(true);
+            app.transport.tick(3.0);
+            assert!(app.transport.has_run() && app.record_armed());
+        };
+        let at_its_beginning = |app: &super::super::VardaApp| {
+            app.transport.position() == 0.0
+                && !app.transport.has_run()
+                && !app.transport.running()
+                && !app.record_armed()
+        };
+
+        // Refused, the show open stays as it is — its pass too.
+        play(&mut app);
+        let full = tmp.path().join("full");
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("notes.txt"), "not a show").unwrap();
+        assert!(app.new_show(&full, &layout).is_err());
+        assert!(app.open_show(&full, &layout).is_err());
+        assert!(app.bring_back_show("2001-01-01 00-00-00", &layout).is_err());
+        assert!(app.record_armed() && app.transport.has_run(), "left as it was");
+
+        app.new_show(&second, &layout).expect("made");
+        assert!(at_its_beginning(&app), "a new show");
+        play(&mut app);
+        assert!(app.open_show(&first, &layout).is_ok());
+        assert!(at_its_beginning(&app), "a show opened");
+    }
+
+    /// A show is listened for where it says — or not at all — and its
+    /// feedback goes where it says and nowhere else, as it is opened: not
+    /// from the next start of Nida, with the targets of every show open
+    /// before it. What Nida was started with stays over it.
+    #[test]
+    fn a_show_opened_has_its_own_osc() {
+        use std::net::UdpSocket;
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        app.save_workspace(&UILayoutState::default()).expect("saved");
+        // Started with OSC, and with a target of its own: the apps tests
+        // make are started without.
+        app.input.osc_launch.disabled = false;
+        app.input.osc_launch.targets = vec!["127.0.0.1:9100".into()];
+        app.input.osc_feedback = crate::osc::OscFeedbackSender::new().ok();
+        // The show asks for port 0 — one the system gives: a port picked
+        // here by number could be another test's by the time it is
+        // listened on (Codex).
+        let free = |port: u16| UdpSocket::bind(("0.0.0.0", port)).is_ok();
+        let listened_on = |app: &super::super::VardaApp| {
+            let receiver = app.input.osc_receiver.as_ref().expect("listening");
+            receiver.port()
+        };
+        let osc = tmp.path().join(".varda/osc.json");
+        let show_says = |enabled: bool, target: &str| {
+            let says = format!(
+                r#"{{"enabled": {enabled}, "in_port": 0, "feedback_targets": ["{target}"]}}"#
+            );
+            std::fs::write(&osc, says).unwrap();
+        };
+        let sent_to = |app: &super::super::VardaApp| {
+            let feedback = app.input.osc_feedback.as_ref().expect("a sender");
+            feedback.targets_for_test()
+        };
+
+        show_says(true, "127.0.0.1:9001");
+        assert!(app.load_workspace().is_ok());
+        let port = listened_on(&app);
+        assert!(port != 0 && !free(port), "the show is listened for");
+        assert_eq!(sent_to(&app), ["127.0.0.1:9001", "127.0.0.1:9100"]);
+
+        // The same again: the one listening stays.
+        assert!(app.load_workspace().is_ok());
+        assert_eq!(listened_on(&app), port);
+
+        // A show with OSC off, its feedback sent elsewhere.
+        show_says(false, "127.0.0.1:9002");
+        assert!(app.load_workspace().is_ok());
+        assert!(app.input.osc_receiver.is_none());
+        assert!(free(port), "its port is given back");
+        assert_eq!(sent_to(&app), ["127.0.0.1:9002", "127.0.0.1:9100"]);
+
+        // A port something else holds: said once, not as each show loads.
+        let held = UdpSocket::bind("0.0.0.0:0").expect("a socket");
+        let taken = held.local_addr().expect("its port").port();
+        let said = |app: &super::super::VardaApp| {
+            let notices = app.session.notifications.history().iter();
+            notices
+                .filter(|notice| notice.message.contains("OSC is not listened for"))
+                .count()
+        };
+        std::fs::write(&osc, format!(r#"{{"enabled": true, "in_port": {taken}}}"#)).unwrap();
+        assert!(app.load_workspace().is_ok());
+        assert!(app.input.osc_receiver.is_none());
+        assert_eq!(said(&app), 1);
+        assert!(app.load_workspace().is_ok());
+        assert_eq!(said(&app), 1, "said once");
+
+        // Started without OSC, no show is listened for.
+        app.input.osc_launch.disabled = true;
+        show_says(true, "127.0.0.1:9001");
+        assert!(app.load_workspace().is_ok());
+        assert!(app.input.osc_receiver.is_none());
+    }
+
+    /// A backup is not brought back while a Save As still copies the show:
+    /// the save made first waits for the copy, which moves the show — the
+    /// backup would be put over the show left behind, and the one moved to
+    /// opened as if it had been brought back.
+    #[test]
+    fn a_backup_is_not_brought_back_while_the_show_is_being_saved_as() {
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join("first");
+        std::fs::create_dir_all(&first).unwrap();
+        let Some(mut app) = headless_app_in(&first) else {
+            return;
+        };
+        let layout = UILayoutState::default();
+        app.save_workspace(&layout).unwrap();
+        assert!(app.load_workspace().is_ok());
+        let copy = app.show_copies()[0].name.clone();
+        let backups = first.join(".varda").join(crate::persistence::backups::DIR);
+        let kept = || std::fs::read_dir(&backups).unwrap().count();
+        assert_eq!(kept(), 1);
+
+        app.slow_saves_for_test(SLOW_DISK);
+        let second = tmp.path().join("second");
+        app.save_show_as(&second, &layout).unwrap();
+        let Err(refused) = app.bring_back_show(&copy, &layout) else {
+            panic!("brought back while the show was being saved as");
+        };
+        assert!(format!("{refused:#}").contains("Save As"), "{refused:#}");
+        app.flush_saves();
+        assert_eq!(app.show_name(), "second", "the Save As landed as it would have");
+        assert_eq!(kept(), 1, "the show left behind is as it was");
+    }
+
+    /// The copies of a show as it was opened stay with its folder: a Save
+    /// As, and a new show made beside it, take none along — a copy brought
+    /// back there would be another show's.
+    #[test]
+    fn copies_of_a_show_as_opened_stay_with_its_folder() {
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join("first");
+        std::fs::create_dir_all(&first).unwrap();
+        let Some(mut app) = headless_app_in(&first) else {
+            return;
+        };
+        let backups = |show: &std::path::Path| show.join(".varda").join(crate::persistence::backups::DIR);
+        let lut = ".varda/luts/look.cube";
+        app.save_workspace(&UILayoutState::default()).unwrap();
+        assert!(app.load_workspace().is_ok());
+        assert!(backups(&first).is_dir(), "kept as it was opened");
+        assert_eq!(app.show_copies().len(), 1);
+        std::fs::create_dir_all(backups(&first).join("mine")).unwrap();
+        std::fs::create_dir_all(first.join(".varda/luts")).unwrap();
+        std::fs::write(first.join(lut), "LUT").unwrap();
+
+        let second = tmp.path().join("second");
+        app.save_show_as(&second, &UILayoutState::default()).unwrap();
+        app.flush_saves();
+        assert_eq!(app.show_name(), "second");
+        assert!(second.join(lut).is_file(), "the rest goes along");
+        assert!(!backups(&second).exists(), "the copies stay behind");
+        assert!(backups(&first).join("mine").is_dir());
+        assert!(app.show_copies().is_empty(), "the show it is now has none");
+
+        // A new show made from the first: the desk's setup goes along, the
+        // first show's copies do not.
+        assert!(app.open_show(&first, &UILayoutState::default()).is_ok());
+        assert_eq!(app.show_name(), "first");
+        let third = tmp.path().join("third");
+        app.new_show(&third, &UILayoutState::default()).unwrap();
+        assert_eq!(app.show_name(), "third");
+        assert!(third.join(lut).is_file(), "the rest goes along");
+        assert!(!backups(&third).join("mine").exists(), "the copies stay behind");
+    }
+
     #[test]
     fn save_load_roundtrip_scene() {
         let tmp = TempDir::new().unwrap();
@@ -1866,6 +2576,876 @@ mod tests {
             "deck should survive roundtrip"
         );
         assert!((snap.crossfader - 0.6).abs() < 1e-4);
+    }
+
+    /// A show never loaded from a disk is its folder's from the start, and
+    /// from its first save: Save and then Load Workspace is the same show
+    /// over itself, which changes nothing that is heard.
+    #[test]
+    fn a_show_is_its_folders_from_its_start_and_its_first_save() {
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        assert_eq!(app.session.sound_of, None);
+        let _ = app.load_workspace();
+        assert_eq!(app.session.sound_of.as_deref(), Some(tmp.path()), "started fresh in it");
+        app.session.sound_of = None;
+        app.save_workspace(&UILayoutState::default())
+            .expect("save workspace");
+        assert_eq!(app.session.sound_of.as_deref(), Some(tmp.path()), "saved into it");
+    }
+
+    /// A show from before the mixer was saved with it says nothing of its
+    /// sound. Loaded again over itself, the mixer stays as it is — its
+    /// Master the same, what is sent to it still sent; opened as another
+    /// show's, it gets a mixer of its own.
+    #[test]
+    fn a_show_saying_nothing_of_its_sound_keeps_the_mixer_when_loaded_again() {
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        app.save_workspace(&UILayoutState::default())
+            .expect("save workspace");
+        let stage = tmp.path().join(".varda").join("stage.json");
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stage).unwrap()).unwrap();
+        assert!(saved.as_object_mut().unwrap().remove("audio_mix").is_some());
+        std::fs::write(&stage, serde_json::to_string(&saved).unwrap()).unwrap();
+        let master = |app: &super::super::VardaApp| app.audio_mix.default_bus().map(str::to_string);
+        let before = master(&app);
+        let _ = app.load_workspace();
+        assert_eq!(master(&app), before, "the same show: the mixer as it was");
+        app.session.sound_of = Some(std::path::PathBuf::from("/another/show"));
+        let _ = app.load_workspace();
+        assert_ne!(master(&app), before, "another show's: a mixer of its own");
+    }
+
+    /// A show saved as another carries on there: the sound mixer's running
+    /// settings are that show's from then on — loaded there again it is the
+    /// same show over itself, and the folder it was saved from is another.
+    #[test]
+    fn a_show_saved_as_another_takes_its_sound_settings_along() {
+        let tmp = TempDir::new().unwrap();
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        let Some(mut app) = headless_app_in(&first) else {
+            return;
+        };
+        app.save_workspace(&UILayoutState::default())
+            .expect("save workspace");
+        let _ = app.load_workspace();
+        assert_eq!(app.session.sound_of.as_deref(), Some(first.as_path()));
+        app.save_show_as(&second, &UILayoutState::default())
+            .unwrap();
+        frames_until(&mut app, |app| app.show_name() == "second");
+        assert_eq!(app.session.sound_of.as_deref(), Some(second.as_path()), "the copy's now");
+        // Two ways to one folder are one show.
+        assert_eq!(show_identity(&second.join("../second")), show_identity(&second));
+    }
+
+    /// A show opened — its scene and its sound settings of one save — has
+    /// its live sources looked over for the strips an older Nida gave their
+    /// layers: once, the show marked. Sound settings opened under a scene
+    /// that is not theirs (the show's scene gone) are not looked over.
+    #[test]
+    fn a_show_opened_is_looked_over_for_its_layers_strips() {
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        assert!(app.audio_mix.config().live_by_source, "a mixer made here keeps strips by source");
+        app.save_workspace(&UILayoutState::default())
+            .expect("save workspace");
+        let path = tmp.path().join(".varda").join("stage.json");
+        let stage = std::fs::read_to_string(&path).unwrap();
+        assert!(stage.contains("live_by_source"), "and says so when it saves");
+        // As an older Nida saves: the mark not there.
+        let mut older: serde_json::Value = serde_json::from_str(&stage).unwrap();
+        let sound = older["audio_mix"].as_object_mut().expect("its sound settings");
+        assert!(sound.remove("live_by_source").is_some());
+        std::fs::write(&path, serde_json::to_string(&older).unwrap()).unwrap();
+
+        let Some(mut opened) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let _ = opened.load_workspace();
+        opened.update_audio_mix();
+        assert!(opened.audio_mix.config().live_by_source, "looked over as it opened");
+
+        std::fs::remove_file(tmp.path().join(".varda").join("scene.json")).unwrap();
+        let Some(mut settings_only) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let _ = settings_only.load_workspace();
+        settings_only.update_audio_mix();
+        assert!(
+            !settings_only.audio_mix.config().live_by_source,
+            "the scene is not this show's: its layers' strips are not read against it"
+        );
+    }
+
+    /// An NDI input is saved by its source's name, whatever the layer is
+    /// called: a preset saved on it names the layer after itself, and saved
+    /// by that name the input was looked for under it when the show was
+    /// next opened — and never found. The layer's own name is saved beside
+    /// it, and the layer still counts as that source's.
+    #[test]
+    fn an_input_made_by_its_address_is_saved_by_it_whatever_it_is_called() {
+        use crate::engine::{CommandResult, EngineCommand};
+        use crate::scene::SourceConfig;
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let source = "STUDIO (Speaker)";
+        let receiver = app.external_io.ndi_manager.receiver_for_test(source);
+        let deck =
+            crate::deck::Deck::new_from_ndi(app.gpu_context(), receiver, source, 1920, 1080, 64, 36)
+                .expect("a layer");
+        let uuid = deck.uuid().to_string();
+        assert_eq!(deck.made_as(), "📡 STUDIO (Speaker)");
+        app.mixer.channel_mut(0).expect("the channel").add_deck(deck);
+        let saved = |app: &super::super::VardaApp| {
+            crate::persistence::snapshot_scene(app.mixer_ref(), None, 64, 36)
+                .channels
+                .into_iter()
+                .flat_map(|ch| ch.decks)
+                .find(|deck| deck.uuid == uuid)
+                .expect("the layer, saved")
+        };
+        let before = saved(&app);
+        assert_eq!(before.name, "📡 STUDIO (Speaker)");
+
+        assert!(matches!(
+            app.execute_command(EngineCommand::SaveDeckPreset {
+                deck_uuid: uuid.clone(),
+                name: "Lectern close-up".into(),
+            }),
+            CommandResult::Ok
+        ));
+        let after = saved(&app);
+        assert_eq!(after.name, "Lectern close-up", "called after the preset");
+        assert!(
+            matches!(&after.source, SourceConfig::Ndi { name, .. } if name == source),
+            "saved by its source's name still: {:?}",
+            after.source
+        );
+        let layer = app
+            .mixer_ref()
+            .channels()
+            .iter()
+            .flat_map(|ch| &ch.decks)
+            .find(|slot| slot.deck.uuid() == uuid)
+            .expect("the layer");
+        assert_eq!(layer.deck.source_name(), "Lectern close-up");
+        assert!(
+            crate::persistence::source_configs_match(&layer.deck, &before.source),
+            "the same source as before it was renamed"
+        );
+        assert!(!crate::persistence::source_configs_match(
+            &layer.deck,
+            &SourceConfig::Ndi {
+                name: "Lectern close-up".into(),
+                scaling_mode: crate::deck::ScalingMode::default(),
+            }
+        ));
+    }
+
+    /// The show loaded again over itself keeps the strip of a live source
+    /// its saved settings lack — a capture card's sound, say, that came
+    /// after the show was last saved — as the operator set it; opened as
+    /// another show's, the same settings give that source a new strip.
+    #[test]
+    fn a_show_loaded_again_over_itself_keeps_a_running_strip_and_another_show_does_not() {
+        use crate::engine::{CommandResult, EngineCommand};
+        fn sounding(
+            _: &crate::camera::CameraDeviceInfo,
+            _: Option<crate::camera::CameraMode>,
+            sink: &std::sync::Arc<crate::camera::Sink>,
+            stop: &std::sync::atomic::AtomicBool,
+            opened: &std::sync::mpsc::Sender<anyhow::Result<crate::camera::CameraMode>>,
+        ) {
+            let _ = opened.send(Ok(crate::camera::CameraMode {
+                width: 64,
+                height: 36,
+                fps: 30,
+            }));
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                sink.put_sound(&[0; 4], 2);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        app.camera_manager = crate::camera::CameraManager::with_devices(
+            &[("decklink:1", "UltraStudio Recorder 3G (Blackmagic)")],
+            sounding,
+        );
+        let camera = app.camera_manager.devices()[0].id;
+        let channel = app.mixer.channels()[0].uuid().to_string();
+        let deck = match app.execute_command(EngineCommand::AddCameraDeck {
+            channel_uuid: channel,
+            camera_id: camera,
+            mode: None,
+            audio: None,
+        }) {
+            CommandResult::OkWithId { uuid } => uuid,
+            other => panic!("expected a layer, got {other:?}"),
+        };
+        // The show saved before the card's sound is in the mixer: no strip.
+        app.save_workspace(&UILayoutState::default())
+            .expect("save workspace");
+        let stage = tmp.path().join(".varda").join("stage.json");
+        assert!(!std::fs::read_to_string(&stage).unwrap().contains(&deck), "no strip saved");
+        let _ = app.load_workspace();
+        assert_eq!(app.session.sound_of.as_deref(), Some(tmp.path()), "this show's settings");
+        let heard = |app: &mut super::super::VardaApp| {
+            let start = std::time::Instant::now();
+            while app.audio_mix.live_key(&deck).is_none() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5), "its sound never came");
+                app.reconcile_cameras();
+                app.update_audio_mix();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let level = |app: &super::super::VardaApp| {
+            app.audio_mix
+                .config()
+                .strips
+                .iter()
+                .find(|s| s.uuid == deck)
+                .map(|s| s.gain_db)
+        };
+        let set = |app: &mut super::super::VardaApp| {
+            assert!(matches!(
+                app.execute_command(EngineCommand::SetAudioSourceGain {
+                    uuid: deck.clone(),
+                    gain_db: -6.0,
+                }),
+                CommandResult::Ok
+            ));
+        };
+        heard(&mut app);
+        set(&mut app);
+
+        // An NDI source added since the show was saved, set by hand.
+        let speaker = "STUDIO (Speaker)";
+        let of_speaker = crate::audio_mix::live_strip_uuid("ndi:STUDIO (Speaker)");
+        let add_speaker = |app: &mut super::super::VardaApp| {
+            let receiver = app.external_io.ndi_manager.receiver_for_test(speaker);
+            let layer =
+                crate::deck::Deck::new_from_ndi(app.gpu_context(), receiver, speaker, 1920, 1080, 64, 36)
+                    .expect("a layer");
+            app.mixer.channel_mut(0).expect("the channel").add_deck(layer);
+            app.external_io.ndi_manager.hear_for_test(receiver, 48_000, 2);
+            app.update_audio_mix();
+        };
+        let level_of = |app: &super::super::VardaApp, uuid: &str| {
+            app.audio_mix
+                .config()
+                .strips
+                .iter()
+                .find(|s| s.uuid == uuid)
+                .map(|s| s.gain_db)
+        };
+        add_speaker(&mut app);
+        assert!(matches!(
+            app.execute_command(EngineCommand::SetAudioSourceGain {
+                uuid: of_speaker.clone(),
+                gain_db: -5.0,
+            }),
+            CommandResult::Ok
+        ));
+
+        // Loaded again over itself: what the operator set holds.
+        let _ = app.load_workspace();
+        heard(&mut app);
+        assert_eq!(level(&app), Some(-6.0), "the strip it had, as set");
+        // The show loaded has no such NDI input: its strip is not kept for
+        // the day the source is added again — that is a new source's.
+        assert_eq!(level_of(&app, &of_speaker), None);
+        add_speaker(&mut app);
+        assert_eq!(level_of(&app, &of_speaker), Some(0.0), "added again: a new strip");
+
+        // The same files taken for another show's — a copy, with the very
+        // same input: that show says nothing of its sound. It is new live
+        // sound to it, as when the show is opened cold: a new strip, not
+        // the one it was set to in the show before.
+        set(&mut app);
+        app.session.sound_of = Some(std::path::PathBuf::from("/another/show"));
+        let _ = app.load_workspace();
+        heard(&mut app);
+        assert_eq!(level(&app), Some(0.0), "the same input, in another show: a new strip");
+        assert_eq!(app.session.sound_of.as_deref(), Some(tmp.path()), "its settings are this show's now");
+
+        // The show's sound settings loaded again with no scene beside them:
+        // the scene stays, and so does what its running source is set to.
+        set(&mut app);
+        std::fs::remove_file(tmp.path().join(".varda").join("scene.json")).unwrap();
+        let _ = app.load_workspace();
+        app.update_audio_mix();
+        assert_eq!(level(&app), Some(-6.0), "kept over the scene that stays");
+    }
+
+    /// A copy of the running show opened over it — Save As, then the
+    /// original opened again: its inputs are the same, and nothing that is
+    /// set changes. A source on Main, its strip switched Off by hand with
+    /// Audio Auto left on, stays Off — Audio Auto does not take it for newly
+    /// on air, nor when its sound is back over the connection the show
+    /// opened makes for its input (a new one, as ever) — and one left On
+    /// stays On.
+    #[test]
+    fn a_copy_of_the_show_opened_changes_nothing_that_is_heard() {
+        use crate::engine::{CommandResult, EngineCommand};
+        use crate::mixer::{MainSource, MixMode};
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let speaker = "STUDIO (Speaker)";
+        let strip = crate::audio_mix::live_strip_uuid("ndi:STUDIO (Speaker)");
+        let receiver = app.external_io.ndi_manager.receiver_for_test(speaker);
+        let layer =
+            crate::deck::Deck::new_from_ndi(app.gpu_context(), receiver, speaker, 1920, 1080, 64, 36)
+                .expect("a layer");
+        app.mixer.channel_mut(0).expect("the channel").add_deck(layer);
+        app.external_io.ndi_manager.hear_for_test(receiver, 48_000, 2);
+        app.update_audio_mix();
+        let go = |app: &mut super::super::VardaApp, command: EngineCommand| {
+            assert!(matches!(app.execute_command(command), CommandResult::Ok));
+            app.update_audio_mix();
+        };
+        let channel = app.mixer.channels()[0].uuid().to_string();
+        go(&mut app, EngineCommand::SetMixMode { mode: MixMode::Program });
+        go(
+            &mut app,
+            EngineCommand::TakeToMain {
+                source: MainSource::Channel(channel),
+                fade: false,
+            },
+        );
+        let muted = |app: &super::super::VardaApp| {
+            let strips = &app.audio_mix.config().strips;
+            strips.iter().find(|s| s.uuid == strip).expect("its strip").muted
+        };
+        assert!(!muted(&app), "on Main with Audio Auto: On");
+        let mut key = app.audio_mix.live_key(&strip).expect("picked up");
+        app.external_io.ndi_manager.senders_are_there_for_test();
+
+        for off_by_hand in [true, false] {
+            go(
+                &mut app,
+                EngineCommand::SetAudioSourceMute {
+                    uuid: strip.clone(),
+                    muted: off_by_hand,
+                },
+            );
+            app.save_workspace(&UILayoutState::default())
+                .expect("save workspace");
+            // The same files, as a show that is not this one: a copy.
+            app.session.sound_of = Some(std::path::PathBuf::from("/a/copy/of/it"));
+            let _ = app.load_workspace();
+            app.update_audio_mix();
+            assert_eq!(muted(&app), off_by_hand, "as set by hand, on air all along");
+            // Its sound, back over the input's new connection: the same
+            // strip, as it was set.
+            let again = app.external_io.ndi_manager.newest_for_test(speaker);
+            app.external_io.ndi_manager.hear_for_test(again, 48_000, 2);
+            app.update_audio_mix();
+            let now = app.audio_mix.live_key(&strip).expect("picked up again");
+            assert_ne!(now >> 32, key >> 32, "over the connection the show opened made");
+            assert_eq!(muted(&app), off_by_hand, "and as set, its sound back");
+            key = now;
+        }
+    }
+
+    /// Another show's stage with no scene beside it (an incomplete copy):
+    /// its sound settings load, the scene before stays — and a strip of a
+    /// running source's name, On in those settings, does not switch that
+    /// source on. It is not that show's input.
+    #[test]
+    fn another_shows_settings_without_its_scene_do_not_switch_a_running_source_on() {
+        use crate::engine::{CommandResult, EngineCommand};
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let speaker = "STUDIO (Speaker)";
+        let strip = crate::audio_mix::live_strip_uuid("ndi:STUDIO (Speaker)");
+        let receiver = app.external_io.ndi_manager.receiver_for_test(speaker);
+        let layer =
+            crate::deck::Deck::new_from_ndi(app.gpu_context(), receiver, speaker, 1920, 1080, 64, 36)
+                .expect("a layer");
+        let running = layer.uuid().to_string();
+        app.mixer.channel_mut(0).expect("the channel").add_deck(layer);
+        app.external_io.ndi_manager.hear_for_test(receiver, 48_000, 2);
+        app.update_audio_mix();
+        let set = |app: &mut super::super::VardaApp, command: EngineCommand| {
+            assert!(matches!(app.execute_command(command), CommandResult::Ok));
+        };
+        let muted = |app: &super::super::VardaApp| {
+            let strips = &app.audio_mix.config().strips;
+            strips.iter().find(|s| s.uuid == strip).expect("its strip").muted
+        };
+        set(&mut app, EngineCommand::SetAudioAuto { uuid: strip.clone(), auto: false });
+        // The other show: saved with the source On — on an input of its own.
+        set(&mut app, EngineCommand::SetAudioSourceMute { uuid: strip.clone(), muted: false });
+        app.save_workspace(&UILayoutState::default())
+            .expect("save workspace");
+        let stage = tmp.path().join(".varda").join("stage.json");
+        let first = if running.starts_with('0') { "1" } else { "0" };
+        let theirs = format!("{first}{}", &running[1..]);
+        let saved = std::fs::read_to_string(&stage).unwrap();
+        assert!(saved.contains(&running), "the strip says which layer it belongs to");
+        std::fs::write(&stage, saved.replace(&running, &theirs)).unwrap();
+        std::fs::remove_file(tmp.path().join(".varda").join("scene.json")).unwrap();
+        // The show running: the source Off.
+        set(&mut app, EngineCommand::SetAudioSourceMute { uuid: strip.clone(), muted: true });
+        app.session.sound_of = Some(std::path::PathBuf::from("/the/show/running"));
+        let _ = app.load_workspace();
+        app.update_audio_mix();
+        assert!(muted(&app), "not that show's input: Off");
+        // Loaded once more, as one does when a show did not come up: still
+        // another input's strip, and still Off.
+        let _ = app.load_workspace();
+        app.update_audio_mix();
+        assert!(muted(&app), "nor the second time");
+    }
+
+    /// The other half: a scene with no stage beside it (an incomplete copy
+    /// of another show), which has an NDI source on an input of its own.
+    /// The sound settings running stay — and a strip of that source's
+    /// name, left On in them by an input since removed, says nothing of
+    /// this scene's input: it comes Off, as an input new to the show.
+    #[test]
+    fn another_shows_scene_without_its_settings_does_not_take_a_strip_left_on() {
+        use crate::engine::{CommandResult, EngineCommand};
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let speaker = "STUDIO (Speaker)";
+        let strip = crate::audio_mix::live_strip_uuid("ndi:STUDIO (Speaker)");
+        let receiver = app.external_io.ndi_manager.receiver_for_test(speaker);
+        let layer =
+            crate::deck::Deck::new_from_ndi(app.gpu_context(), receiver, speaker, 1920, 1080, 64, 36)
+                .expect("a layer");
+        let of_the_show_running = layer.uuid().to_string();
+        app.mixer.channel_mut(0).expect("the channel").add_deck(layer);
+        app.external_io.ndi_manager.hear_for_test(receiver, 48_000, 2);
+        app.update_audio_mix();
+        let set = |app: &mut super::super::VardaApp, command: EngineCommand| {
+            assert!(matches!(app.execute_command(command), CommandResult::Ok));
+        };
+        let muted = |app: &super::super::VardaApp| {
+            let strips = &app.audio_mix.config().strips;
+            strips.iter().find(|s| s.uuid == strip).expect("its strip").muted
+        };
+        set(&mut app, EngineCommand::SetAudioAuto { uuid: strip.clone(), auto: false });
+        set(&mut app, EngineCommand::SetAudioSourceMute { uuid: strip.clone(), muted: false });
+        app.save_workspace(&UILayoutState::default())
+            .expect("save workspace");
+        // The other show's scene: the same source, on another input — and
+        // no stage with it.
+        let scene = tmp.path().join(".varda").join("scene.json");
+        let first = if of_the_show_running.starts_with('0') { "1" } else { "0" };
+        let of_the_other = format!("{first}{}", &of_the_show_running[1..]);
+        let saved = std::fs::read_to_string(&scene).unwrap();
+        assert!(saved.contains(&of_the_show_running));
+        std::fs::write(&scene, saved.replace(&of_the_show_running, &of_the_other)).unwrap();
+        std::fs::remove_file(tmp.path().join(".varda").join("stage.json")).unwrap();
+        // Here its input is removed, its strip left On.
+        set(&mut app, EngineCommand::RemoveDeck { deck_uuid: of_the_show_running });
+        app.update_audio_mix();
+        assert!(!muted(&app), "left On");
+
+        // (Its sender is still on the network for the scene to find.)
+        app.external_io.ndi_manager.senders_are_there_for_test();
+        let _ = app.load_workspace();
+        let receiver = app.external_io.ndi_manager.newest_for_test(speaker);
+        app.external_io.ndi_manager.hear_for_test(receiver, 48_000, 2);
+        app.update_audio_mix();
+        assert!(app.audio_mix.live_key(&strip).is_some(), "the other show's input brings it");
+        assert!(muted(&app), "an input new to these settings: Off");
+    }
+
+    /// A show opened cold, an NDI source in it saved On by hand (no Audio
+    /// Auto) and off air: when its sound first comes it is On, as saved —
+    /// the loader tells the mixer which sources are the show's own. (One
+    /// added to the show later starts Off.)
+    #[test]
+    fn a_show_opened_has_its_own_source_on_as_saved_at_its_first_sound() {
+        use crate::engine::{CommandResult, EngineCommand};
+        let tmp = TempDir::new().unwrap();
+        let speaker = "STUDIO (Speaker)";
+        let strip = crate::audio_mix::live_strip_uuid("ndi:STUDIO (Speaker)");
+        let muted = |app: &super::super::VardaApp| {
+            let strips = &app.audio_mix.config().strips;
+            strips.iter().find(|s| s.uuid == strip).map(|s| s.muted)
+        };
+        {
+            let Some(mut app) = headless_app_in(tmp.path()) else {
+                return;
+            };
+            let receiver = app.external_io.ndi_manager.receiver_for_test(speaker);
+            let layer = crate::deck::Deck::new_from_ndi(
+                app.gpu_context(),
+                receiver,
+                speaker,
+                1920,
+                1080,
+                64,
+                36,
+            )
+            .expect("a layer");
+            app.mixer.channel_mut(0).expect("the channel").add_deck(layer);
+            app.external_io.ndi_manager.hear_for_test(receiver, 48_000, 2);
+            app.update_audio_mix();
+            for command in [
+                EngineCommand::SetAudioAuto {
+                    uuid: strip.clone(),
+                    auto: false,
+                },
+                EngineCommand::SetAudioSourceMute {
+                    uuid: strip.clone(),
+                    muted: false,
+                },
+            ] {
+                assert!(matches!(app.execute_command(command), CommandResult::Ok));
+            }
+            app.save_workspace(&UILayoutState::default())
+                .expect("save workspace");
+        }
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        // Its sender is on the network; no sound has come from it yet.
+        app.external_io.ndi_manager.senders_are_there_for_test();
+        let _ = app.load_workspace();
+        let receiver = app.external_io.ndi_manager.newest_for_test(speaker);
+        app.update_audio_mix();
+        assert_eq!(muted(&app), Some(false), "saved On");
+        assert_eq!(app.audio_mix.live_key(&strip), None, "not heard yet");
+        app.external_io.ndi_manager.hear_for_test(receiver, 48_000, 2);
+        app.update_audio_mix();
+        assert!(app.audio_mix.live_key(&strip).is_some(), "its sound is there");
+        assert_eq!(muted(&app), Some(false), "the show's own: On, as saved");
+    }
+
+    /// A backup from before the mixer was saved with the show, brought
+    /// back over the running show: its stage says nothing of the sound,
+    /// so the mixer stays as it is — and its scene has the capture card
+    /// on another input. That input is not the one before, removed: the
+    /// card's strip, On by hand at a level of its own, does not go to it
+    /// with the card's sound. It is new there.
+    #[test]
+    fn a_scene_brought_back_without_sound_settings_does_not_take_a_cards_strip_along() {
+        use crate::engine::{CommandResult, EngineCommand};
+        fn sounding(
+            _: &crate::camera::CameraDeviceInfo,
+            _: Option<crate::camera::CameraMode>,
+            sink: &std::sync::Arc<crate::camera::Sink>,
+            stop: &std::sync::atomic::AtomicBool,
+            opened: &std::sync::mpsc::Sender<anyhow::Result<crate::camera::CameraMode>>,
+        ) {
+            let _ = opened.send(Ok(crate::camera::CameraMode {
+                width: 64,
+                height: 36,
+                fps: 30,
+            }));
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                sink.put_sound(&[0; 4], 2);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        if app.mixer.channels().is_empty() {
+            return;
+        }
+        app.camera_manager = crate::camera::CameraManager::with_devices(
+            &[("decklink:1", "UltraStudio Recorder 3G (Blackmagic)")],
+            sounding,
+        );
+        let camera = app.camera_manager.devices()[0].id;
+        let channel = app.mixer.channels()[0].uuid().to_string();
+        let CommandResult::OkWithId { uuid: before } = app.execute_command(EngineCommand::AddCameraDeck {
+            channel_uuid: channel,
+            camera_id: camera,
+            mode: None,
+            audio: None,
+        }) else {
+            panic!("a layer");
+        };
+        let looks = |app: &mut super::super::VardaApp| {
+            app.reconcile_cameras();
+            app.update_audio_mix();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let start = std::time::Instant::now();
+        while app.audio_mix.live_key(&before).is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "its sound never came");
+            looks(&mut app);
+        }
+        for command in [
+            EngineCommand::SetAudioAuto {
+                uuid: before.clone(),
+                auto: false,
+            },
+            EngineCommand::SetAudioSourceMute {
+                uuid: before.clone(),
+                muted: false,
+            },
+            EngineCommand::SetAudioSourceGain {
+                uuid: before.clone(),
+                gain_db: -6.0,
+            },
+        ] {
+            assert!(matches!(app.execute_command(command), CommandResult::Ok));
+        }
+        app.save_workspace(&UILayoutState::default())
+            .expect("save workspace");
+        // The backup: the scene with the card on another input, and a
+        // stage from before the mixer was saved with it.
+        let folder = tmp.path().join(".varda");
+        let first = if before.starts_with('0') { "1" } else { "0" };
+        let after = format!("{first}{}", &before[1..]);
+        let scene = std::fs::read_to_string(folder.join("scene.json")).unwrap();
+        assert!(scene.contains(&before));
+        std::fs::write(folder.join("scene.json"), scene.replace(&before, &after)).unwrap();
+        let stage = std::fs::read_to_string(folder.join("stage.json")).unwrap();
+        let mut stage: serde_json::Value = serde_json::from_str(&stage).unwrap();
+        assert!(stage.as_object_mut().unwrap().remove("audio_mix").is_some(), "its sound settings taken out");
+        std::fs::write(folder.join("stage.json"), serde_json::to_string_pretty(&stage).unwrap()).unwrap();
+        // Brought back over the show that runs: the same show.
+        app.session.sound_of = Some(app.session.workspace.root().to_path_buf());
+        let _ = app.load_workspace();
+        let start = std::time::Instant::now();
+        while app.audio_mix.live_key(&after).is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "the card's sound never came to its input");
+            looks(&mut app);
+        }
+        let strips = &app.audio_mix.config().strips;
+        let there = strips.iter().find(|s| s.uuid == after).expect("a strip for the scene's input");
+        assert!(
+            there.auto && there.gain_db.abs() < 1e-6,
+            "new there — not the strip of the input before: Audio Auto {}, {} dB",
+            there.auto,
+            there.gain_db
+        );
+    }
+
+    /// What the show saves of its sound is what is made for saving — each
+    /// source's strip, the copies for an older Nida under its inputs, the
+    /// mark that strips are the sources' own — not the mixer's settings
+    /// as they stand.
+    #[test]
+    fn the_show_saves_its_sound_as_it_is_made_for_saving() {
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let speaker = "STUDIO (Speaker)";
+        let receiver = app.external_io.ndi_manager.receiver_for_test(speaker);
+        let layer =
+            crate::deck::Deck::new_from_ndi(app.gpu_context(), receiver, speaker, 1920, 1080, 64, 36)
+                .expect("a layer");
+        let of_the_layer = layer.uuid().to_string();
+        app.mixer.channel_mut(0).expect("the channel").add_deck(layer);
+        app.external_io.ndi_manager.hear_for_test(receiver, 48_000, 2);
+        app.update_audio_mix();
+        assert!(!app.audio_mix.has_strip(&of_the_layer), "the mixer has the source's strip, none for the layer");
+        app.save_workspace(&UILayoutState::default())
+            .expect("save workspace");
+        let stage = std::fs::read_to_string(tmp.path().join(".varda").join("stage.json")).unwrap();
+        let stage: serde_json::Value = serde_json::from_str(&stage).unwrap();
+        let sound = &stage["audio_mix"];
+        assert_eq!(sound["live_by_source"], true, "marked: strips are the sources' own");
+        let strips = sound["strips"].as_array().expect("its strips");
+        assert!(
+            strips.iter().any(|strip| strip["uuid"] == of_the_layer.as_str()),
+            "a copy under the input, for an older Nida"
+        );
+    }
+
+    /// A camera's layer set to Fit is Fit when its show is opened again —
+    /// its camera there or not: here it is waited for. (It came back as
+    /// Fill: a 16:10 laptop's slides, cropped top and bottom each time the
+    /// show was opened.) And a layer patched from a saved one — bound late,
+    /// or put back by an undo — is fitted as that one says.
+    #[test]
+    fn a_camera_layers_fit_comes_back_with_the_show() {
+        use crate::deck::ScalingMode;
+        use crate::engine::{CommandResult, EngineCommand};
+        let tmp = TempDir::new().unwrap();
+        let layer = {
+            let Some(mut app) = headless_app_in(tmp.path()) else {
+                return;
+            };
+            let (width, height) = (app.render_width, app.render_height);
+            let deck = crate::deck::Deck::new_from_camera(
+                &app.context,
+                crate::camera::UNBOUND_CAMERA,
+                "USB Capture HDMI",
+                1920,
+                1200,
+                width,
+                height,
+            )
+            .unwrap();
+            let layer = deck.uuid().to_string();
+            app.mixer.channels_mut()[0].add_deck(deck);
+            let set = app.execute_command(EngineCommand::SetDeckScalingMode {
+                deck_uuid: layer.clone(),
+                mode: ScalingMode::Fit,
+            });
+            assert!(matches!(set, CommandResult::Ok), "{set:?}");
+            app.save_workspace(&UILayoutState::default())
+                .expect("save workspace");
+            layer
+        };
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let _ = app.load_workspace();
+        let slot = app
+            .mixer
+            .channels()
+            .iter()
+            .flat_map(|ch| &ch.decks)
+            .find(|slot| slot.deck.uuid() == layer)
+            .expect("the camera's layer, back");
+        assert_eq!(slot.deck.camera_waiting_for(), Some("USB Capture HDMI"));
+        assert_eq!(slot.deck.scaling_mode(), Some(ScalingMode::Fit), "as it was set");
+
+        // Patched from a saved layer that says Stretch.
+        let scene = crate::persistence::snapshot_scene(
+            &app.mixer,
+            None,
+            app.render_width,
+            app.render_height,
+        );
+        let mut saved = scene
+            .channels
+            .iter()
+            .flat_map(|ch| &ch.decks)
+            .find(|deck| deck.uuid == layer)
+            .expect("saved")
+            .clone();
+        assert_eq!(saved.source.live_scaling_mode(), Some(ScalingMode::Fit));
+        let crate::scene::SourceConfig::Camera { scaling_mode, .. } = &mut saved.source else {
+            panic!("a camera: {:?}", saved.source);
+        };
+        *scaling_mode = ScalingMode::Stretch;
+        let slot = app
+            .mixer
+            .channels_mut()
+            .iter_mut()
+            .flat_map(|ch| &mut ch.decks)
+            .find(|slot| slot.deck.uuid() == layer)
+            .expect("the layer");
+        let mut warnings = Vec::new();
+        super::super::VardaApp::patch_deck_slot(
+            slot,
+            &saved,
+            &app.context,
+            &app.registry,
+            &mut warnings,
+        );
+        assert_eq!(slot.deck.scaling_mode(), Some(ScalingMode::Stretch));
+    }
+
+    /// A layer that shows a bus is the show's: saved, and the show opened
+    /// again, it shows that bus still — named after it from the first
+    /// frame, its picture's scaling as it was set.
+    #[test]
+    fn a_layer_of_a_bus_comes_back_with_the_show() {
+        use crate::engine::{CommandResult, EngineCommand};
+        let tmp = TempDir::new().unwrap();
+        let (bus, layer) = {
+            let Some(mut app) = headless_app_in(tmp.path()) else {
+                return;
+            };
+            let channel = app.mixer.channels()[0].uuid().to_string();
+            let CommandResult::OkWithId { uuid: bus } = app.execute_command(EngineCommand::AddBus {
+                name: "LED".into(),
+                width: 640,
+                height: 160,
+            }) else {
+                panic!("a bus");
+            };
+            let CommandResult::OkWithId { uuid: layer } = app.execute_command(EngineCommand::AddTapDeck {
+                channel_uuid: channel,
+                source: crate::scene::TapSourceConfig::Bus { uuid: bus.clone() },
+            }) else {
+                panic!("a layer of the bus");
+            };
+            app.save_workspace(&UILayoutState::default())
+                .expect("save workspace");
+            (bus, layer)
+        };
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let _ = app.load_workspace();
+        let deck = |app: &super::super::VardaApp| {
+            let slot = app
+                .mixer
+                .channels()
+                .iter()
+                .flat_map(|ch| &ch.decks)
+                .find(|slot| slot.deck.uuid() == layer)
+                .expect("the layer, back");
+            (
+                slot.deck.tap.as_ref().map(|tap| tap.source.clone()),
+                slot.deck.source_name().to_string(),
+                slot.deck.scaling_mode(),
+            )
+        };
+        let (source, _, scaling) = deck(&app);
+        assert_eq!(source, Some(crate::deck::TapSource::Bus(bus.clone())), "the bus it showed");
+        assert_eq!(scaling, Some(crate::deck::ScalingMode::Fit), "all of the bus's picture, as it was made");
+        app.render_mixer_frame();
+        assert_eq!(deck(&app).1, "🔁 Bus LED", "named after its bus from the first frame");
+
+        // In the show's file it is a channel's layer whose UUID says it is
+        // a bus's: what a Nida from before this reads, shows nothing for,
+        // and writes back as it read it. So it is the bus's layer whichever
+        // Nida saved the show last — and with the bus gone too: the bus
+        // removed, the show saved and opened again.
+        let scene = std::fs::read_to_string(tmp.path().join(".varda").join("scene.json")).unwrap();
+        let scene: serde_json::Value = serde_json::from_str(&scene).unwrap();
+        let written: Vec<&serde_json::Value> = scene["channels"]
+            .as_array()
+            .expect("channels")
+            .iter()
+            .flat_map(|channel| channel["decks"].as_array().expect("decks"))
+            .map(|layer| &layer["source"]["source"])
+            .filter(|source| !source.is_null())
+            .collect();
+        assert_eq!(
+            written,
+            vec![&serde_json::json!({"kind": "channel", "uuid": format!("bus:{bus}")})]
+        );
+        let removed = app.execute_command(EngineCommand::RemoveBus { uuid: bus.clone() });
+        assert!(matches!(removed, CommandResult::Ok), "{removed:?}");
+        app.save_workspace(&UILayoutState::default())
+            .expect("save workspace");
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let _ = app.load_workspace();
+        assert_eq!(
+            deck(&app).0,
+            Some(crate::deck::TapSource::Bus(bus.clone())),
+            "the layer of a bus, its bus gone"
+        );
     }
 
     #[test]
@@ -1934,6 +3514,54 @@ mod tests {
         assert_eq!((app.render_width, app.render_height), (3840, 2160), "the show's size");
         assert_eq!(app.output.outputs.len(), 1, "the output kept open");
         assert_eq!(app.output.outputs[0].led(), Some(&saved), "its screens as saved");
+    }
+
+    /// An output still waiting to be opened is saved with the show: a save
+    /// made before the event loop has made its window — a show opened and
+    /// saved at once — left it out, and the show had lost it.
+    #[test]
+    fn an_output_still_waiting_to_open_is_saved_with_the_show() {
+        use crate::engine::{CommandResult, EngineCommand};
+        use crate::renderer::context::OutputTarget;
+
+        let tmp = TempDir::new().unwrap();
+        {
+            let Some(mut app) = headless_app_in(tmp.path()) else {
+                return;
+            };
+            assert!(matches!(
+                app.execute_command(EngineCommand::CreateHeadlessOutput {
+                    target: OutputTarget::SyphonServer {
+                        server_name: "Wall".into(),
+                    },
+                }),
+                CommandResult::Ok
+            ));
+            app.save_workspace(&UILayoutState::default()).expect("saved");
+        }
+        let stage = tmp.path().join(".varda/stage.json");
+        let outputs = || -> Vec<serde_json::Value> {
+            let stage: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&stage).unwrap()).unwrap();
+            stage["outputs"].as_array().cloned().unwrap_or_default()
+        };
+        let as_saved = outputs();
+        assert_eq!(as_saved.len(), 1);
+
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        for _ in 0..2 {
+            assert!(app.load_workspace().is_ok());
+            assert!(app.outputs_ref().is_empty(), "not opened yet");
+            assert_eq!(app.pending_outputs().len(), 1, "waiting to be");
+            app.save_workspace(&UILayoutState::default()).expect("saved");
+            assert_eq!(outputs(), as_saved, "saved as the show had it, once");
+        }
+        // Let go by the operator, it is gone from the show.
+        app.close_outputs_not_in(&[]);
+        app.save_workspace(&UILayoutState::default()).expect("saved");
+        assert!(outputs().is_empty());
     }
 
     /// The same for an output still opening — the show opened, its output
@@ -2406,6 +4034,202 @@ mod tests {
         // Nothing to say on the operator's screen: the API asked.
         app.flush_saves();
         assert!(!notices(&app).iter().any(|m| m.contains("saved")));
+    }
+
+    /// A controller not plugged in as the show opens: its MIDI mappings stay
+    /// the show's, and are saved with it again.
+    #[test]
+    fn midi_mappings_of_a_controller_not_plugged_in_stay_the_shows() {
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        app.input.midi_devices = Some(crate::midi::MidiDeviceManager::detached());
+        app.save_workspace(&UILayoutState::default()).unwrap();
+        let midi = tmp.path().join(".varda/midi.json");
+        std::fs::write(
+            &midi,
+            r#"{"version":1,"mappings":[{"device_name":"APC mini","msg_type":"cc",
+                "channel":0,"number":7,"param_path":"/mixer/channel/0/opacity"}]}"#,
+        )
+        .unwrap();
+        let loaded = app.load_workspace();
+        assert!(loaded.is_ok(), "{:?}", loaded.error_message());
+        app.save_workspace(&UILayoutState::default()).unwrap();
+        let saved = std::fs::read_to_string(&midi).unwrap();
+        assert!(
+            saved.contains("APC mini") && saved.contains("/mixer/channel/0/opacity"),
+            "{saved}"
+        );
+        assert!(app.input.midi_mappings.mappings.is_empty(), "bound to nothing");
+        assert_eq!(
+            app.build_engine_state().midi.waiting,
+            [("APC mini".to_string(), 1)],
+            "told to the MIDI panel"
+        );
+        let said: Vec<String> = app
+            .session
+            .notifications
+            .visible()
+            .iter()
+            .map(|n| n.message.clone())
+            .collect();
+        assert!(
+            said.iter().any(|m| m.starts_with("1 MIDI mapping waits for “APC mini”")),
+            "{said:?}"
+        );
+        // Opened again, saved again: there still, once.
+        assert!(app.load_workspace().is_ok());
+        app.save_workspace(&UILayoutState::default()).unwrap();
+        let saved = std::fs::read_to_string(&midi).unwrap();
+        assert_eq!(saved.matches("APC mini").count(), 1, "{saved}");
+        // Cleared by the operator, they are gone.
+        app.execute_command(crate::engine::EngineCommand::ClearMidiMappings);
+        app.save_workspace(&UILayoutState::default()).unwrap();
+        assert!(!std::fs::read_to_string(&midi).unwrap().contains("APC mini"));
+    }
+
+    /// A Syphon input whose sender is not running as the show opens waits
+    /// for it — and is the show's still: saved with it again, once, with
+    /// its settings. Left out of the save, it was gone from the show.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_syphon_input_waiting_for_its_sender_stays_the_shows() {
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        app.save_workspace(&UILayoutState::default()).unwrap();
+        let file = tmp.path().join(".varda/scene.json");
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+        };
+        // The show as it was saved with an input from another app.
+        let mut scene = read();
+        let decks = scene["channels"][0]["decks"].as_array_mut().expect("a channel");
+        let before = decks.len();
+        decks.push(serde_json::json!({
+            "uuid": "5yph0001",
+            "name": "Slides",
+            "source": { "type": "Syphon", "name": "Keynote" },
+            "opacity": 0.5,
+            "mute": true,
+        }));
+        std::fs::write(&file, serde_json::to_string_pretty(&scene).unwrap()).unwrap();
+
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        let loaded = app.load_workspace();
+        assert!(loaded.is_ok(), "{:?}", loaded.error_message());
+        assert_eq!(app.external_io.pending_syphon.len(), 1, "it waits for Keynote");
+        let saved_decks = |scene: &serde_json::Value| scene["channels"][0]["decks"].as_array().unwrap().clone();
+        for _ in 0..2 {
+            app.save_workspace(&UILayoutState::default()).unwrap();
+            let decks = saved_decks(&read());
+            assert_eq!(decks.len(), before + 1, "{decks:?}");
+            let waiting = &decks[before];
+            assert_eq!(waiting["uuid"], "5yph0001");
+            assert_eq!(waiting["source"]["name"], "Keynote");
+            assert_eq!(waiting["opacity"], 0.5);
+            assert_eq!(waiting["mute"], true);
+            // Opened again, saved again: there still, once.
+            assert!(app.load_workspace().is_ok());
+            assert_eq!(app.external_io.pending_syphon.len(), 1);
+        }
+        // Two of one sender waiting in a channel — one moved there from
+        // another — are two inputs: both saved.
+        let mut second = app.external_io.pending_syphon[0].clone();
+        second.config.uuid = "5yph0002".into();
+        app.external_io.pending_syphon.push(second);
+        app.save_workspace(&UILayoutState::default()).unwrap();
+        let decks = saved_decks(&read());
+        assert_eq!(decks.len(), before + 2, "{decks:?}");
+        assert_eq!(decks[before + 1]["uuid"], "5yph0002");
+        app.external_io.pending_syphon.pop();
+
+        // Its sender's picture put in by hand meanwhile, before this one
+        // is: one of them is saved, the one in the mixer.
+        let by_hand = crate::deck::Deck::new_from_syphon(
+            &app.context,
+            77,
+            "Keynote",
+            1920,
+            1080,
+            app.render_width,
+            app.render_height,
+        )
+        .expect("an input");
+        let by_hand_uuid = by_hand.uuid().to_string();
+        app.mixer.channel_mut(0).expect("a channel").add_deck(by_hand);
+        app.save_workspace(&UILayoutState::default()).unwrap();
+        let decks = saved_decks(&read());
+        assert_eq!(decks.len(), before + 1, "{decks:?}");
+        assert_eq!(decks[before]["uuid"], by_hand_uuid.as_str());
+        let (ch, dk) = app.resolve_deck(&by_hand_uuid).unwrap();
+        app.mixer.channels_mut()[ch].decks.remove(dk);
+
+        // Its channel removed: there is nothing to wait in.
+        let channel = read()["channels"][0]["uuid"].as_str().unwrap().to_string();
+        app.external_io.pending_syphon[0].channel_uuid = "gone".into();
+        app.save_workspace(&UILayoutState::default()).unwrap();
+        assert_eq!(saved_decks(&read()).len(), before, "{channel}");
+    }
+
+    /// An SRT input that listens for its stream, and an RTMP one, are saved
+    /// listening — and copied so: written as inputs that call, as every one
+    /// was, they were made again as ones and received nothing.
+    #[test]
+    fn a_stream_input_that_listens_is_saved_listening() {
+        use crate::deck::Deck;
+        use crate::scene::SourceConfig;
+        let tmp = TempDir::new().unwrap();
+        let Some(mut app) = headless_app_in(tmp.path()) else {
+            return;
+        };
+        // Inputs as the library makes them, their receivers left out: a
+        // test receives nothing.
+        let (w, h) = (app.render_width, app.render_height);
+        let inputs = [
+            ("srt://0.0.0.0:9000", true, true),
+            ("srt://10.0.0.5:9000", true, false),
+            ("rtmp://0.0.0.0/live", false, true),
+            ("rtmp://10.0.0.5/live", false, false),
+        ];
+        for (n, (url, srt, listens)) in inputs.into_iter().enumerate() {
+            let made = if srt {
+                Deck::new_from_srt(&app.context, 90 + n, url, 1920, 1080, w, h)
+            } else {
+                Deck::new_from_rtmp(&app.context, 90 + n, url, 1920, 1080, w, h)
+            };
+            let input = made.expect("an input").listening(listens);
+            app.mixer.channel_mut(0).expect("a channel").add_deck(input);
+        }
+        let modes = |inputs: &[crate::scene::DeckConfig]| -> Vec<(String, String)> {
+            inputs
+                .iter()
+                .filter_map(|input| match &input.source {
+                    SourceConfig::Srt { url, mode, .. } | SourceConfig::Rtmp { url, mode, .. } => {
+                        Some((url.clone(), mode.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let as_they_take_it = [
+            ("srt://0.0.0.0:9000", "listener"),
+            ("srt://10.0.0.5:9000", "caller"),
+            ("rtmp://0.0.0.0/live", "listen"),
+            ("rtmp://10.0.0.5/live", "pull"),
+        ]
+        .map(|(url, mode)| (url.to_string(), mode.to_string()));
+        // What a copy, a preset and an undo step are made from.
+        let copied = app.channel_config(0).expect("a channel");
+        assert_eq!(modes(&copied.decks), as_they_take_it);
+        // What the show's file has.
+        app.save_workspace(&UILayoutState::default()).unwrap();
+        let saved = crate::scene::SceneConfig::load(tmp.path().join(".varda/scene.json")).unwrap();
+        assert_eq!(modes(&saved.channels[0].decks), as_they_take_it);
     }
 
     /// The later actions' keys are kept apart from keymap.json, which an
@@ -3371,6 +5195,57 @@ mod tests {
         assert_eq!(loaded.screen.name, "Classic");
     }
 
+    /// What an undo cannot put back — an effect whose shader is gone: on
+    /// an input that runs, on a channel, on an input the undo makes again
+    /// — is said to the operator, as opening a show says it. It was in the
+    /// log only, and an input's was nowhere.
+    #[test]
+    fn what_an_undo_cannot_put_back_is_said() {
+        use crate::engine::{CommandResult, EngineCommand};
+        let gone = |name: &str| crate::scene::EffectConfig {
+            uuid: crate::deck::generate_short_uuid(),
+            path: format!("/nowhere/{name}.fs"),
+            enabled: true,
+            params: std::collections::HashMap::new(),
+            mask: None,
+            carried: std::collections::BTreeSet::new(),
+        };
+        for lost in ["lost_on_a_channel", "lost_on_an_input", "lost_on_an_input_made_again"] {
+            let tmp = TempDir::new().unwrap();
+            let Some(mut app) = headless_app_in(tmp.path()) else {
+                return;
+            };
+            let channel_uuid = app.mixer_ref().channels()[0].uuid().to_string();
+            let added = app.execute_command(EngineCommand::AddSolidColorDeck {
+                channel_uuid,
+                color: [1.0, 0.0, 0.0, 1.0],
+            });
+            assert!(matches!(added, CommandResult::OkWithId { .. }), "{added:?}");
+            // The show as it is, but for one effect more: of a shader that
+            // is not there.
+            let mut before = app.history_snapshot_default();
+            let channel = &mut before.scene.channels[0];
+            match lost {
+                "lost_on_a_channel" => channel.effects.push(gone(lost)),
+                "lost_on_an_input" => channel.decks[0].effects.push(gone(lost)),
+                // Another input than the one running: the undo makes it.
+                _ => {
+                    channel.decks[0].uuid = crate::deck::generate_short_uuid();
+                    channel.decks[0].effects.push(gone(lost));
+                }
+            }
+            app.session.history.push(before);
+            let said = |app: &super::super::VardaApp| {
+                notices(app).iter().any(|notice| notice.contains(lost))
+            };
+            assert!(!said(&app), "{:?}", notices(&app));
+
+            let now = app.history_snapshot_default();
+            assert!(app.history_undo(now).is_some());
+            assert!(said(&app), "nothing said of {lost}: {:?}", notices(&app));
+        }
+    }
+
     #[test]
     fn apply_history_scene_crossfader() {
         let tmp = TempDir::new().unwrap();
@@ -3518,6 +5393,9 @@ mod tests {
             }),
         };
 
+        // What Nida said as it started is this Mac's affair — its sound
+        // cards, its MIDI ports — not the patch's.
+        let before = warnings(&app);
         app.apply_timecode_config(&config);
 
         assert_eq!(
@@ -3528,7 +5406,7 @@ mod tests {
                 rate: None,
             })
         );
-        assert!(warnings(&app).is_empty(), "the interface is right there");
+        assert_eq!(warnings(&app), before, "the interface is right there");
     }
 
     /// A rig one interface short has to say so. Pointing the patch at whatever
@@ -3617,13 +5495,15 @@ mod tests {
             ltc_input: None,
         };
 
+        // (As above: only what the patch itself says.)
+        let before = warnings(&app);
         app.apply_timecode_config(&config);
 
         assert_eq!(
             app.input.timecode.preference(),
             crate::timecode::TimecodePreference::ForceMtc { device_id: id }
         );
-        assert!(warnings(&app).is_empty());
+        assert_eq!(warnings(&app), before, "the port is right there");
     }
 
     /// A Blackmagic output running when the stage was saved is started again

@@ -112,7 +112,7 @@ cargo run --release
 
 ![Nida in the Classic layout](../tests/snapshots/full_ui_default.png)
 
-- **Top bar** — undo, redo, save and the **🎬** show menu (New, Open, Save As) on the left, then **Arrange**, **Layout**, **STREAM**, **REC** — while live, each with its figures beside it, as OBS's status bar shows them — and the live performance metrics (frame rate against its target, `50/50 FPS`, GPU, CPU, RAM). On the right, reading right to left: the **BPM / clock** readout, the **transport position** as timecode, the **📐 render resolution**, and the **🎯 target frame rate**. Each one is clickable and opens its settings.
+- **Top bar** — undo, redo, save and the **🎬** show menu (New, Open, Save As, Backups) on the left, then **Arrange**, **Layout**, **STREAM**, **REC** — while live, each with its figures beside it, as OBS's status bar shows them — and the live performance metrics (frame rate against its target, `50/50 FPS`, GPU, CPU, RAM). On the right, reading right to left: the **BPM / clock** readout, the **transport position** as timecode, the **📐 render resolution**, and the **🎯 target frame rate**. Each one is clickable and opens its settings.
 - Below it, **panels** as tabs, arranged by the screen layout — **Classic** (shown), **Broadcast**, **VJ** or your own. See [Screen Layouts](20-layouts.md).
 
 In the Classic layout:
@@ -287,10 +287,25 @@ A show is a folder (holding `.varda/`), like one of vMix's presets. The
   one) and carry on in it; its presets, LUTs and shaders go with it. The
   show it was before stays as it was. One at a time: a second Save As asked
   for before the first is there is refused — ask again a moment later.
+- **Backups** — the show as it was each time it was opened. Nida keeps the
+  show's files as they are on the disk then, before anything is saved over
+  them, in `.varda/backups/`: the newest twenty, and before those the first
+  of each day for thirty days; a show a backup already holds is not kept
+  again. Each is listed by its date and time, with how many outputs the
+  show had. Pick one and — it asks first — the show as it is now is saved
+  and kept there too, then the show is as it was then: its inputs, its
+  outputs and their maps, the sound mixer, its MIDI mappings and where OSC
+  feedback goes. The output windows close and open again. So an output
+  taken away by mistake, or a map lost, comes back even after the show was
+  saved over. Presets, LUTs and shaders are not in a backup: a save does
+  not write over them. (The folders in `.varda/backups/` are named by the
+  time in UTC; the menu shows this computer's time.) Not while the stream,
+  a recording or an output that records or streams by itself is running,
+  nor while a Save As is still copying.
 - **Show in Finder** — the show's folder.
 
-New and Open are greyed out while the stream or a recording is running:
-opening another show would stop them. Nida opens the show it had open last
+New, Open and Backups are greyed out while the stream or a recording is
+running: opening another show would stop them. Nida opens the show it had open last
 — unless `--workspace` on the command line names one.
 
 A file of the show that does not load as it opens (its scene, stage, MIDI

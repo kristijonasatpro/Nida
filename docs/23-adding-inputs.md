@@ -519,7 +519,15 @@ within a second or two, and it keeps up while the window is open. Looking
 never holds up the picture.
 
 An NDI input brings its **sound** too: a strip in the Audio Mixer named after
-the source, with Audio Auto on, like a clip's. See [Audio Mixer](16-audio-mixer.md).
+the source, with Audio Auto on, like a clip's — one strip for a source,
+however many inputs show it, and starting off instead in a show set so. See
+[Audio Mixer → Inputs](16-audio-mixer.md#inputs). Each input has a
+connection of its own, an input and its duplicates too: should a source
+freeze or lose its sound, adding it once more — or duplicating its input —
+tries another connection and leaves the ones on air as they are. The source
+keeps its one strip all the same: its sound is taken from the connection
+that has it while that one brings it, and from another input's when it does
+not.
 Its picture keeps its own shape (4:3, portrait, 16:10 are not stretched), and
 a keyed graphic sent with transparency shows what is under it.
 

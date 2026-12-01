@@ -304,6 +304,17 @@ fn render_tap_controls(
                         });
                     }
                 }
+                for bus in &data.buses {
+                    let is_current = tap.bus_uuid.as_deref() == Some(bus.bus.uuid.as_str());
+                    if ui
+                        .selectable_label(is_current, format!("Bus {}", bus.bus.name))
+                        .clicked()
+                    {
+                        chosen = Some(crate::scene::TapSourceConfig::Bus {
+                            uuid: bus.bus.uuid.clone(),
+                        });
+                    }
+                }
             });
         if let Some(source) = chosen {
             actions.commands.push(EngineCommand::SetTapSource {
@@ -3548,6 +3559,49 @@ mod tests {
             [CameraColour {
                 range: CameraRange::Full,
                 matrix: CameraMatrix::Bt709,
+            }]
+        );
+    }
+
+    /// A layer that shows one of Nida's own pictures is offered the buses
+    /// too, each by its name: the one picked is sent as that bus.
+    #[test]
+    fn a_taps_source_menu_offers_the_buses_and_sends_the_one_picked() {
+        let mut data = UIData::test_fixture();
+        let (ch, dk) = data.selected_deck.expect("fixture selects a deck");
+        let bus = data.buses.first().expect("the fixture has a bus").bus.clone();
+        let deck = &mut data.channels[ch].decks[dk];
+        deck.tap = Some(TapUI {
+            kind: "master_program".into(),
+            channel_uuid: None,
+            bus_uuid: None,
+            label: "Master Program".into(),
+            bound: true,
+        });
+        let deck_uuid = deck.uuid.clone();
+        let mut actions = UIActions::new();
+        {
+            let mut h = harness(&data, &mut actions);
+            h.get_by_value("Master Program").click();
+            h.run();
+            h.get_by_label(&format!("Bus {}", bus.name)).click();
+            h.run();
+        }
+        let sent: Vec<crate::scene::TapSourceConfig> = actions
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                EngineCommand::SetTapSource {
+                    deck_uuid: d,
+                    source,
+                } if *d == deck_uuid => Some(source.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [crate::scene::TapSourceConfig::Bus {
+                uuid: bus.uuid.clone()
             }]
         );
     }

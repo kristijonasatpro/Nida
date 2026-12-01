@@ -70,6 +70,7 @@ impl super::UIRunner {
                 ));
             }
             ShowAction::OpenRecent(folder) => self.open_show(&folder),
+            ShowAction::BringBack { show, copy } => self.bring_back_show(&show, &copy),
             ShowAction::Reveal => super::reveal_in_file_manager(varda.show_folder()),
         }
     }
@@ -108,6 +109,37 @@ impl super::UIRunner {
         let Ok(loaded) = varda.open_show(folder, &self.layout) else {
             return;
         };
+        let opened = format!("Opened “{}”", varda.show_name());
+        self.show_opened(loaded, opened);
+    }
+
+    /// Bring the show back as it was opened when `copy` was made (see
+    /// `VardaApp::bring_back_show`).
+    pub(super) fn bring_back_show(&mut self, show: &std::path::Path, copy: &str) {
+        let Some(varda) = self.varda.as_mut() else {
+            return;
+        };
+        let when = varda
+            .show_copies()
+            .iter()
+            .find(|kept| kept.name == copy)
+            .map_or_else(|| copy.to_string(), crate::persistence::backups::ShowCopy::when);
+        let Ok(loaded) = varda.bring_back_show_of(show, copy, &self.layout) else {
+            return;
+        };
+        // A clip still being read for an input of the show as it was is not
+        // put into the show brought back, whose inputs have the same names.
+        self.deck_load_targets.forget();
+        let back = format!(
+            "“{}” is as it was opened {when}. As it was until now, it is in Backups",
+            varda.show_name()
+        );
+        self.show_opened(loaded, back);
+    }
+
+    /// A show has been opened: the layout that comes with it put in place,
+    /// and `said` when all of it loaded.
+    fn show_opened(&mut self, loaded: crate::app::WorkspaceLoad, said: String) {
         let whole = loaded.is_ok();
         if let Some(layout) = loaded.layout {
             self.layout = layout;
@@ -117,7 +149,9 @@ impl super::UIRunner {
             self.layout.selected_channel = None;
         }
         if whole {
-            varda.notify_info(format!("Opened “{}”", varda.show_name()));
+            if let Some(varda) = self.varda.as_mut() {
+                varda.notify_info(said);
+            }
         }
         self.show_changed();
     }

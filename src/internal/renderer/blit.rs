@@ -37,7 +37,9 @@ struct BlitParams {
     video_levels: u32,
     /// 1 = the source is read as it was coded — sRGB code values, not
     /// light — and made light after it is filtered: a screen or window
-    /// captured (see `BlitPipeline::set_uv_transform_of`). The twelfth
+    /// captured (see `BlitPipeline::set_uv_transform_of`). 2–4 make a
+    /// picture's copy as code values, 5 reads the one made as an output
+    /// shows it (`BlitPipeline::set_presentation_of_region`). The twelfth
     /// word: the struct a 16-byte multiple, as WGSL lays it out.
     coded: u32,
 }
@@ -441,6 +443,76 @@ impl BlitPipeline {
         );
     }
 
+    /// A copy of one of Nida's own pictures as its code values (see
+    /// `coded_weighted`, `scaled_sample.wgsl`): the source — light, its
+    /// colour weighted by how solid it is — drawn whole at its own size,
+    /// each pixel its colour's code values weighted alike. A layer that
+    /// shows the picture scaled reads the copy as it reads a camera's
+    /// picture as coded, with `set_uv_transform_of(…, true, true)`.
+    pub fn set_coded_copy(&self, queue: &wgpu::Queue) {
+        queue.write_buffer(
+            &self.params_buffer,
+            0,
+            bytemuck::cast_slice(&[BlitParams {
+                opacity: 1.0,
+                rotation: 0,
+                uv_scale: [1.0, 1.0],
+                uv_offset: [0.0, 0.0],
+                premultiplied: 1,
+                srgb_encode: 0,
+                quantization_levels: 0.0,
+                dither_enabled: 0,
+                video_levels: 0,
+                coded: 2,
+            }]),
+        );
+    }
+
+    /// The same of a layer's own picture among its effects, whose colour is
+    /// NOT weighted by how solid it is (see `coded_weighted_of_straight`):
+    /// what a frame filters where it fits the picture inside it.
+    pub fn set_coded_copy_of_straight(&self, queue: &wgpu::Queue) {
+        queue.write_buffer(
+            &self.params_buffer,
+            0,
+            bytemuck::cast_slice(&[BlitParams {
+                opacity: 1.0,
+                rotation: 0,
+                uv_scale: [1.0, 1.0],
+                uv_offset: [0.0, 0.0],
+                premultiplied: 1,
+                srgb_encode: 0,
+                quantization_levels: 0.0,
+                dither_enabled: 0,
+                video_levels: 0,
+                coded: 3,
+            }]),
+        );
+    }
+
+    /// A copy of a picture as a screen shows it — its colours as they are
+    /// held, whatever it says of how solid it is — as code values (see
+    /// `coded_as_shown`): what a screen that draws the picture scaled
+    /// filters (see `app/screen_copies.rs`).
+    pub fn set_coded_copy_as_shown(&self, queue: &wgpu::Queue) {
+        queue.write_buffer(
+            &self.params_buffer,
+            0,
+            bytemuck::cast_slice(&[BlitParams {
+                opacity: 1.0,
+                rotation: 0,
+                uv_scale: [1.0, 1.0],
+                uv_offset: [0.0, 0.0],
+                premultiplied: 1,
+                srgb_encode: 0,
+                quantization_levels: 0.0,
+                dither_enabled: 0,
+                video_levels: 0,
+                coded: 4,
+            }]),
+        );
+    }
+
     /// Blit with an explicit linear → sRGB encode on output.
     ///
     /// For previews: egui assumes any texture handed to it is already
@@ -504,7 +576,13 @@ impl BlitPipeline {
         rotation: u32,
         presentation: &crate::engine::value::render::ResolvedPresentation,
     ) {
-        self.set_presentation_of_region(queue, rotation, presentation, ([1.0, 1.0], [0.0, 0.0]));
+        self.set_presentation_of_region(
+            queue,
+            rotation,
+            presentation,
+            ([1.0, 1.0], [0.0, 0.0]),
+            false,
+        );
     }
 
     /// [`Self::set_presentation`] for a screen, in video levels when
@@ -522,20 +600,28 @@ impl BlitPipeline {
             presentation,
             ([1.0, 1.0], [0.0, 0.0]),
             video_levels,
+            false,
         );
     }
 
     /// [`Self::set_presentation`] for one region of the source, given as a UV
     /// scale and offset — how an output following a bus sends only that bus's
     /// part of the master.
+    ///
+    /// `as_shown`: the source is the picture's copy as an output shows it,
+    /// in code values ([`Self::set_coded_copy_as_shown`]) — what an output of
+    /// another size than its picture filters, and makes light again after:
+    /// a recording at half the show's size averages what the eye sees of a
+    /// fine dark line, not its light, which left it pale.
     pub fn set_presentation_of_region(
         &self,
         queue: &wgpu::Queue,
         rotation: u32,
         presentation: &crate::engine::value::render::ResolvedPresentation,
         region: ([f32; 2], [f32; 2]),
+        as_shown: bool,
     ) {
-        self.write_presentation(queue, rotation, presentation, region, false);
+        self.write_presentation(queue, rotation, presentation, region, false, as_shown);
     }
 
     fn write_presentation(
@@ -545,6 +631,7 @@ impl BlitPipeline {
         presentation: &crate::engine::value::render::ResolvedPresentation,
         (uv_scale, uv_offset): ([f32; 2], [f32; 2]),
         video_levels: bool,
+        as_shown: bool,
     ) {
         let (quantization_levels, explicit_srgb_encode, dither_enabled) =
             presentation_encoding(presentation);
@@ -563,7 +650,7 @@ impl BlitPipeline {
                 // quantization in its dedicated GPU conversion pass.
                 dither_enabled: u32::from(dither_enabled),
                 video_levels: u32::from(video_levels),
-                coded: 0,
+                coded: if as_shown { 5 } else { 0 },
             }]),
         );
     }
@@ -1158,7 +1245,8 @@ impl CompositeBlitPipeline {
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct PolygonParams {
     opacity: f32,
-    _pad: f32,
+    /// 1: the source holds code values (see polygon.wgsl).
+    coded: f32,
     uv_scale: [f32; 2],
     uv_offset: [f32; 2],
     _pad2: [f32; 2],
@@ -1198,6 +1286,7 @@ impl PolygonParams {
         uv_offset: [f32; 2],
         homography: Option<&[f32; 12]>,
         overlap_zones: &SurfaceOverlapZones,
+        coded: bool,
     ) -> Self {
         let h = homography.copied().unwrap_or_else(|| {
             let id = Self::identity_homography();
@@ -1221,7 +1310,7 @@ impl PolygonParams {
 
         Self {
             opacity: 1.0,
-            _pad: 0.0,
+            coded: f32::from(u8::from(coded)),
             uv_scale,
             uv_offset,
             _pad2: [0.0, 0.0],
@@ -1301,6 +1390,9 @@ pub struct PolygonDrawDesc<'a> {
     pub uv_offset: [f32; 2],
     pub homography: Option<[f32; 12]>,
     pub overlap_zones: &'a SurfaceOverlapZones,
+    /// Whether `content_view` holds code values (see
+    /// `SurfaceRenderInfo::coded`).
+    pub coded: bool,
     pub vertices: Vec<PolygonVertex>,
     /// Surface uuid — cache key for its baked hole mask.
     pub mask_uuid: &'a str,
@@ -1697,6 +1789,7 @@ impl PolygonBlitPipeline {
                 d.uv_offset,
                 d.homography.as_ref(),
                 d.overlap_zones,
+                d.coded,
             );
             let off = slot * stride;
             params_blob[off..off + param_size].copy_from_slice(bytemuck::bytes_of(&params));
@@ -2042,6 +2135,45 @@ mod tests {
         part: Option<([f32; 2], [f32; 2])>,
         coded: bool,
     ) -> Vec<[f32; 4]> {
+        blit_columns_set(ctx, columns, to, |pipeline| {
+            if part.is_some() || coded {
+                let (scale, offset) = part.unwrap_or(([1.0, 1.0], [0.0, 0.0]));
+                pipeline.set_uv_transform_of(&ctx.queue, 1.0, scale, offset, false, coded);
+            }
+        })
+    }
+
+    /// `columns` copied as their code values, as an input's picture is for
+    /// the layers that show it scaled (`BlitPipeline::set_coded_copy`).
+    fn copied_as_coded(ctx: &GpuContext, columns: &[[f32; 4]]) -> Vec<[f32; 4]> {
+        blit_columns_set(ctx, columns, columns.len() as u32, |pipeline| {
+            pipeline.set_coded_copy(&ctx.queue);
+        })
+    }
+
+    /// Such a copy drawn `to` columns wide as a layer of the input draws it:
+    /// filtered as the code values it holds and made light — its colour
+    /// not weighted by how solid it is, as a deck holds it.
+    fn copy_drawn(ctx: &GpuContext, copy: &[[f32; 4]], to: u32) -> Vec<[f32; 4]> {
+        blit_columns_set(ctx, copy, to, |pipeline| {
+            pipeline.set_uv_transform_of(&ctx.queue, 1.0, [1.0, 1.0], [0.0, 0.0], true, true);
+        })
+    }
+
+    /// The same picture drawn so from its light, as it was before.
+    fn light_drawn(ctx: &GpuContext, columns: &[[f32; 4]], to: u32) -> Vec<[f32; 4]> {
+        blit_columns_set(ctx, columns, to, |pipeline| {
+            pipeline.set_uv_transform_of(&ctx.queue, 1.0, [1.0, 1.0], [0.0, 0.0], true, false);
+        })
+    }
+
+    /// [`blit_columns`] with the draw set up by `set`.
+    fn blit_columns_set(
+        ctx: &GpuContext,
+        columns: &[[f32; 4]],
+        to: u32,
+        set: impl FnOnce(&BlitPipeline),
+    ) -> Vec<[f32; 4]> {
         let from = columns.len() as u32;
         let texture = |label, width, usage| {
             ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -2097,10 +2229,7 @@ mod tests {
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = pipeline.create_bind_group(&ctx.device, &source_view);
-        if part.is_some() || coded {
-            let (scale, offset) = part.unwrap_or(([1.0, 1.0], [0.0, 0.0]));
-            pipeline.set_uv_transform_of(&ctx.queue, 1.0, scale, offset, false, coded);
-        }
+        set(&pipeline);
         let row_bytes = (to * 8).div_ceil(256) * 256;
         let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Greys Readback"),
@@ -2489,6 +2618,142 @@ mod tests {
         }
     }
 
+    /// Light as its code value (sRGB), past white too: `light` back.
+    fn coded(light: f32) -> f32 {
+        if light < 0.003_130_8 {
+            light * 12.92
+        } else {
+            1.055 * light.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    /// One of Nida's own pictures — light, its colour weighted by how solid
+    /// it is, brighter than white here and there — copied as its code
+    /// values holds each colour's code values weighted alike; and the copy
+    /// drawn at its own size is the picture it was copied from.
+    /// A picture copied as a screen shows it holds its colours' code values
+    /// as they are held — whatever it says of how solid it is: light where
+    /// nothing is solid (a glow) stays, colour is not divided by solidity —
+    /// on past white and mirrored below black, nothing cut off, and its
+    /// alpha as it was.
+    #[test]
+    fn a_picture_copied_as_a_screen_shows_it_keeps_its_colours_whatever_its_alpha() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        // Up to one and a half times white; the third colour below black.
+        let picture: Vec<[f32; 4]> = (0..96)
+            .map(|x| {
+                let g = ((x * 37) % 64) as f32 / 42.0;
+                [g, g * 0.5, -g * 0.5, [1.0, 0.5, 0.0][x % 3]]
+            })
+            .collect();
+        let copy = blit_columns_set(&ctx, &picture, picture.len() as u32, |pipeline| {
+            pipeline.set_coded_copy_as_shown(&ctx.queue);
+        });
+        for (x, (c, p)) in copy.iter().zip(&picture).enumerate() {
+            let want = [coded(p[0]), coded(p[1]), -coded(-p[2]), p[3]];
+            for channel in 0..4 {
+                assert!(
+                    (c[channel] - want[channel]).abs() < 2e-3,
+                    "column {x}, channel {channel}: {} for {}",
+                    c[channel],
+                    want[channel]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_copied_as_its_code_values_comes_back_the_picture_it_was() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        // Greys of every kind, up to three times white; solid, half solid
+        // and clear by turns.
+        let straight: Vec<(f32, f32)> = (0..96)
+            .map(|x| (((x * 37) % 64) as f32 / 21.0, [1.0, 0.5, 0.0][x % 3]))
+            .collect();
+        let picture: Vec<[f32; 4]> = straight.iter().map(|&(g, a)| [g * a, g * a * 0.5, 0.0, a]).collect();
+        let copy = copied_as_coded(&ctx, &picture);
+        for (x, (c, &(g, a))) in copy.iter().zip(&straight).enumerate() {
+            let want = [coded(g) * a, coded(g * 0.5) * a, 0.0, a];
+            for channel in 0..4 {
+                assert!(
+                    (c[channel] - want[channel]).abs() < 2e-3 * (1.0 + want[channel]),
+                    "column {x}, channel {channel}: {} for {}",
+                    c[channel],
+                    want[channel]
+                );
+            }
+        }
+        let back = copy_drawn(&ctx, &copy, 96);
+        for (x, (b, &(g, a))) in back.iter().zip(&straight).enumerate() {
+            // (A clear pixel has no colour to come back.)
+            let want = if a > 0.0 { [g, g * 0.5, 0.0, a] } else { [0.0; 4] };
+            for channel in 0..4 {
+                assert!(
+                    (b[channel] - want[channel]).abs() < 4e-3 * (1.0 + want[channel]),
+                    "column {x}, channel {channel}: {} for {}",
+                    b[channel],
+                    want[channel]
+                );
+            }
+        }
+    }
+
+    /// The copy drawn smaller is filtered as the code values it holds: the
+    /// finest stripes at half and a quarter size come out the grey half-way
+    /// between black and white as coded (0.214 of light), as a camera's or
+    /// a capture's do — where the picture itself, drawn so from its light,
+    /// comes out the lighter grey half-way as light. A little smaller and
+    /// at 0.41 of its size the copy's stripes weigh more than the light's
+    /// all along. Half solid all over, the same greys, half solid; and four
+    /// times white stays four times white.
+    #[test]
+    fn a_picture_copied_as_its_code_values_and_drawn_smaller_keeps_its_weight() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let columns = |greys: &[f32], a: f32| -> Vec<[f32; 4]> {
+            greys.iter().map(|&g| [g * a, g * a, g * a, a]).collect()
+        };
+        for solid in [1.0_f32, 0.5] {
+            for from in [128, 256] {
+                let picture = columns(&stripes(from), solid);
+                let copy = copied_as_coded(&ctx, &picture);
+                let as_coded = copy_drawn(&ctx, &copy, 64);
+                let as_light = light_drawn(&ctx, &picture, 64);
+                for (x, (c, l)) in as_coded.iter().zip(&as_light).enumerate().take(60).skip(4) {
+                    assert!((c[0] - light(0.5)).abs() < 0.01, "{from} wide, {solid} solid, column {x}: {}", c[0]);
+                    assert!((c[3] - solid).abs() < 2e-3, "{from} wide, column {x}: {} solid", c[3]);
+                    assert!((l[0] - 0.5).abs() < 0.01, "{from} wide, {solid} solid, column {x}: {} as light", l[0]);
+                }
+            }
+        }
+        // Lines a texel wide, one in four: a page of text.
+        let page: Vec<f32> = (0..256).map(|x| if x % 4 == 1 { 0.0 } else { 1.0 }).collect();
+        let picture = columns(&page, 1.0);
+        let copy = copied_as_coded(&ctx, &picture);
+        for to in [224, 205, 106] {
+            let mean = |drawn: &[[f32; 4]]| {
+                let inner = &drawn[8..drawn.len() - 8];
+                inner.iter().map(|c| coded(c[0])).sum::<f32>() / inner.len() as f32
+            };
+            let (as_coded, as_light) = (mean(&copy_drawn(&ctx, &copy, to)), mean(&light_drawn(&ctx, &picture, to)));
+            // The page itself: three quarters white.
+            assert!((as_coded - 0.75).abs() < 0.03, "{to} wide: the page weighs {as_coded}");
+            assert!(as_light > as_coded + 0.04, "{to} wide: as light {as_light}, paler than {as_coded}");
+        }
+        let bright = columns(&[4.0; 128], 1.0);
+        let copy = copied_as_coded(&ctx, &bright);
+        for to in [128, 64, 112] {
+            for (x, c) in copy_drawn(&ctx, &copy, to).iter().enumerate() {
+                assert!((c[0] - 4.0).abs() < 0.02, "{to} wide, column {x}: {}", c[0]);
+            }
+        }
+    }
+
     /// Drawn at a half and a quarter size — a 4K show on an HD screen, a
     /// preview of it — the finest stripes come out grey: every texel a pixel
     /// covers taken in, two at a time by a tap between them, none skipped to
@@ -2594,6 +2859,133 @@ mod tests {
         run(50);
         let took = run(1000);
         println!("4K at a quarter: {:.3} ms a draw", took.as_secs_f64() * 1000.0 / 1000.0);
+    }
+
+    /// What showing an input scaled in another costs, a thousand draws of
+    /// each waited for: the input's picture drawn from its light, as it
+    /// was; its copy as code values made (once a frame, however many
+    /// layers show it); and the copy drawn. A show of 2160 lines and one of
+    /// 1080; a layer at 0.88, 0.80, a half and 0.41 of the picture's size.
+    /// The cost does not go by what the picture is. A measurement, run by
+    /// hand (`-- --ignored --nocapture`).
+    #[test]
+    #[ignore = "a measurement"]
+    fn cost_of_an_input_shown_scaled() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let texture = |label, width, height, usage| {
+            ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let blit = BlitPipeline::new(&ctx.device, wgpu::TextureFormat::Rgba16Float).expect("blit");
+        let draw = |from: &wgpu::TextureView, to: &wgpu::TextureView, times: u32| {
+            let bind = blit.create_bind_group(&ctx.device, from);
+            let started = std::time::Instant::now();
+            for _ in 0..times {
+                let mut encoder = ctx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: to,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    blit.render(&mut pass, &bind);
+                }
+                ctx.submit(std::iter::once(encoder.finish()));
+            }
+            ctx.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .ok();
+            started.elapsed().as_secs_f64() * 1000.0 / f64::from(times)
+        };
+        for (wide, high) in [(3840_u32, 2160_u32), (1920, 1080)] {
+            let both = wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST;
+            let source = texture("An input", wide, high, both);
+            let copy = texture("Its copy", wide, high, both);
+            // Detail in every pixel: the worst a picture can be.
+            let mut seed = 0x9e37_79b9_u32;
+            let words: Vec<u16> = (0..wide * high)
+                .flat_map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let grey = half::f16::from_f32((seed >> 8) as f32 / 16_777_216.0).to_bits();
+                    [grey, grey, grey, half::f16::from_f32(1.0).to_bits()]
+                })
+                .collect();
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &source,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&words),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(wide * 8),
+                    rows_per_image: Some(high),
+                },
+                wgpu::Extent3d {
+                    width: wide,
+                    height: high,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+            let copy_view = copy.create_view(&wgpu::TextureViewDescriptor::default());
+            blit.set_coded_copy(&ctx.queue);
+            draw(&source_view, &copy_view, 50);
+            println!(
+                "{high} lines: the copy as code values, once a frame: {:.3} ms",
+                draw(&source_view, &copy_view, 1000)
+            );
+            for size in [0.8795_f32, 0.80, 0.5, 0.4148] {
+                let to = ((wide as f32 * size) as u32, (high as f32 * size) as u32);
+                let target = texture("A layer", to.0, to.1, wgpu::TextureUsages::RENDER_ATTACHMENT);
+                let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut took = [0.0; 2];
+                for (coded, took) in [false, true].into_iter().zip(&mut took) {
+                    blit.set_uv_transform_of(&ctx.queue, 1.0, [1.0; 2], [0.0; 2], true, coded);
+                    let from = if coded { &copy_view } else { &source_view };
+                    draw(from, &target_view, 50);
+                    *took = draw(from, &target_view, 1000);
+                }
+                println!(
+                    "{high} lines, a layer at {size} of it: from its light {:.3} ms, from the copy {:.3} ms",
+                    took[0], took[1]
+                );
+            }
+        }
     }
 
     /// A hard edge drawn bigger gets no halo: bicubic's overshoot either
@@ -3573,6 +3965,7 @@ mod tests {
             (0..n)
                 .map(|_| PolygonDrawDesc {
                     content_view: &view,
+                    coded: false,
                     uv_scale: [1.0, 1.0],
                     uv_offset: [0.0, 0.0],
                     homography: None,
@@ -3618,6 +4011,7 @@ mod tests {
         let zones = SurfaceOverlapZones::default();
         let draw = || PolygonDrawDesc {
             content_view: &view,
+            coded: false,
             uv_scale: [1.0, 1.0],
             uv_offset: [0.0, 0.0],
             homography: None,

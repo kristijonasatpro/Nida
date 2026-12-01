@@ -159,6 +159,10 @@ impl VardaApp {
                     .stream_manager
                     .receiver_dimensions(receiver_idx)
                     .unwrap_or((1920, 1080));
+                let listens = self
+                    .external_io
+                    .stream_manager
+                    .receiver_listens(receiver_idx);
                 match crate::deck::Deck::new_from_srt(
                     &self.context,
                     receiver_idx,
@@ -167,7 +171,9 @@ impl VardaApp {
                     src_h,
                     self.render_width,
                     self.render_height,
-                ) {
+                )
+                .map(|deck| deck.listening(listens))
+                {
                     Ok(mut deck) => {
                         self.add_default_effects(&mut deck);
                         // A keyed graphic sent over NDI shows what is under
@@ -416,6 +422,10 @@ impl VardaApp {
                     .stream_manager
                     .receiver_dimensions(receiver_idx)
                     .unwrap_or((1920, 1080));
+                let listens = self
+                    .external_io
+                    .stream_manager
+                    .receiver_listens(receiver_idx);
                 match crate::deck::Deck::new_from_rtmp(
                     &self.context,
                     receiver_idx,
@@ -424,7 +434,9 @@ impl VardaApp {
                     src_h,
                     self.render_width,
                     self.render_height,
-                ) {
+                )
+                .map(|deck| deck.listening(listens))
+                {
                     Ok(mut deck) => {
                         self.add_default_effects(&mut deck);
                         // A keyed graphic sent over NDI shows what is under
@@ -573,7 +585,7 @@ impl VardaApp {
         self.external_io
             .pending_syphon
             .retain(|p| match &p.config.source {
-                crate::scene::SourceConfig::Syphon { name } if available.contains(name) => {
+                crate::scene::SourceConfig::Syphon { name, .. } if available.contains(name) => {
                     ready.push(p.clone());
                     false
                 }
@@ -581,7 +593,7 @@ impl VardaApp {
             });
 
         for p in ready {
-            let crate::scene::SourceConfig::Syphon { name } = &p.config.source else {
+            let crate::scene::SourceConfig::Syphon { name, .. } = &p.config.source else {
                 continue;
             };
             let server_name = name.clone();
@@ -604,6 +616,7 @@ impl VardaApp {
                     // with the runtime it names.
                     let display_name = format!("🔗 {server_name}");
                     let mut bound = false;
+                    let mut warnings = Vec::new();
                     if let Ok(ch_idx) = self.resolve_channel(&channel_uuid) {
                         if let Some(ch) = self.mixer.channel_mut(ch_idx) {
                             if let Some(slot) = ch
@@ -617,10 +630,16 @@ impl VardaApp {
                                     &p.config,
                                     &self.context,
                                     &self.registry,
+                                    &mut warnings,
                                 );
                                 bound = true;
                             }
                         }
+                    }
+                    // What of its effects could not be put back, as the show
+                    // said of the others when it was opened.
+                    for warning in warnings {
+                        self.session.notifications.warn(warning);
                     }
                     // The source it was waiting for now exists, so routes that
                     // named it can resolve again. Nothing else re-checks them.

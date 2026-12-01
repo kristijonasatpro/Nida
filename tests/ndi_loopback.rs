@@ -243,16 +243,35 @@ fn main_goes_out_over_ndi_and_comes_back_in_with_its_sound() {
     assert_eq!(channel.name, source, "named after the NDI source");
     let deck = channel.decks[0].uuid.clone();
 
-    // Its sound gets a strip. Heard here with Audio Auto off, sent nowhere,
-    // so it does not come back round.
+    // Its sound gets a strip: the source's own, which names the input
+    // showing it. Heard here with Audio Auto off, sent nowhere, so it does
+    // not come back round — set by the input's layer, as a caller from
+    // before the strip was the source's knows it.
+    let shows_it = |s: &varda::audio_mix::AudioSourceSnapshot| {
+        matches!(
+            &s.kind,
+            varda::audio_mix::AudioSourceKind::Live { deck_uuid, also }
+                if *deck_uuid == deck || also.contains(&deck)
+        )
+    };
+    let mut strip = None;
     let strip_up = run_until(&mut app, 10.0, |app| {
-        app.build_engine_state()
+        strip = app
+            .build_engine_state()
             .audio_mix
             .sources
             .iter()
-            .any(|s| s.uuid == deck)
+            .find(|s| shows_it(s))
+            .map(|s| s.uuid.clone());
+        strip.is_some()
     });
     assert!(strip_up, "no strip for the NDI source's sound");
+    let strip = strip.unwrap();
+    assert_eq!(
+        strip,
+        varda::audio_mix::live_strip_uuid(&format!("ndi:{source}")),
+        "the source's own, by its name"
+    );
     ok(send_cmd(
         &mut app,
         EngineCommand::SetAudioAuto {
@@ -286,7 +305,7 @@ fn main_goes_out_over_ndi_and_comes_back_in_with_its_sound() {
             .audio_mix
             .sources
             .iter()
-            .find(|s| s.uuid == deck)
+            .find(|s| s.uuid == strip)
             .map_or(-96.0, |s| s.meter_db[0].max(s.meter_db[1]));
         loudest = loudest.max(meter);
         meter > -30.0

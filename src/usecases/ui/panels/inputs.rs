@@ -375,14 +375,6 @@ fn render_tile(
         egui::vec2(width - 2.0 * PAD, TITLE_HEIGHT),
     );
     painter.rect_filled(title, 2.0, accent.linear_multiply(0.25));
-    let name = ch.numbered();
-    painter.with_clip_rect(title).text(
-        title.left_center() + egui::vec2(6.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        &name,
-        egui::FontId::proportional(15.0),
-        egui::Color32::WHITE,
-    );
     let tally = if ch.overlay {
         Some(if overlay_on {
             ("OVERLAY ON", ON_MAIN_RED)
@@ -396,6 +388,9 @@ fn render_tile(
     } else {
         None
     };
+    // The name ends before the × and, where there is one, before the badge:
+    // a long name ran on under both, and its end hid the ×.
+    let mut name_ends = title.right() - CLOSE_WIDTH;
     if let Some((text, fill)) = tally.filter(|_| main_mode) {
         let galley = painter.layout_no_wrap(
             text.to_string(),
@@ -409,6 +404,7 @@ fn render_tile(
             ),
             egui::vec2(galley.size().x + 8.0, 18.0),
         );
+        name_ends = badge.left() - NAME_GAP;
         painter.rect_filled(badge, 3.0, fill);
         painter.galley(
             badge.min + egui::vec2(4.0, 2.0),
@@ -416,6 +412,7 @@ fn render_tile(
             egui::Color32::WHITE,
         );
     }
+    let name_cut_short = paint_name(painter, ch, title, name_ends);
 
     // Picture.
     let picture = picture_size(width, data);
@@ -451,6 +448,31 @@ fn render_tile(
                 egui::Color32::GRAY,
             );
         }
+    }
+
+    // Its tile rests — off air and heavy to draw, it is drawn for its tile
+    // only every few seconds, so that it does not hold the show's frames
+    // back (see `Mixer::frame_started_late`): said on its picture, which
+    // stands still meanwhile.
+    if data
+        .channel_render_stats
+        .get(ch.ch_idx)
+        .is_some_and(|stats| stats.tile_rests)
+    {
+        let badge = egui::Rect::from_min_size(
+            picture_rect.min + egui::vec2(4.0, 4.0),
+            egui::vec2(24.0, 20.0),
+        );
+        ui.painter()
+            .rect_filled(badge, 3.0, egui::Color32::from_black_alpha(190));
+        let mut badge_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(badge)
+                .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        );
+        badge_ui
+            .label(egui::RichText::new("⏸").color(egui::Color32::from_rgb(255, 205, 90)))
+            .on_hover_text(super::popovers::TILE_RESTS);
     }
 
     // Buttons: Cut / Fade (or an overlay's On / Off), and the overlay switch.
@@ -510,7 +532,7 @@ fn render_tile(
         );
     }
 
-    render_title_bar(ui, ch, title, data, actions);
+    render_title_bar(ui, ch, title, name_cut_short, data, actions);
     render_delete_confirm(ui, ch, picture_rect, actions);
 
     response.widget_info(|| {
@@ -534,6 +556,54 @@ fn render_tile(
 
 /// Room at the name bar's right end for its ×.
 const CLOSE_WIDTH: f32 = 22.0;
+/// Between the end of a name and the badge after it.
+const NAME_GAP: f32 = 4.0;
+
+/// Where the name in the name bar `title` starts, and how wide it may be
+/// when it has to end at `ends`: nothing, where that is before its start.
+fn name_room(title: egui::Rect, ends: f32) -> (f32, f32) {
+    let at = title.left() + 6.0;
+    (at, (ends - at).max(0.0))
+}
+
+/// The input's number and name in the name bar `title`, from its left to
+/// `ends` at most: a name longer than that is cut short with "…". Where the
+/// room is too little even for its number and the "…": its number alone —
+/// an input is known by its number first — and where that does not fit
+/// whole, nothing (part of a number is another input's). Whether it was cut
+/// short.
+fn paint_name(
+    painter: &egui::Painter,
+    ch: &ChannelUIInfo,
+    title: egui::Rect,
+    ends: f32,
+) -> bool {
+    let (at, width) = name_room(title, ends);
+    let font = egui::FontId::proportional(15.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        ch.numbered(),
+        font.clone(),
+        egui::Color32::WHITE,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let mut galley = painter.layout_job(job);
+    let cut_short = galley.elided;
+    let number = ch.number().to_string();
+    // (What shows of a name cut short ends with the "…".)
+    let shown: usize = galley.rows.iter().map(|row| row.glyphs.len()).sum();
+    if cut_short && shown <= number.chars().count() {
+        galley = painter.layout_no_wrap(number, font, egui::Color32::WHITE);
+        if galley.size().x > width {
+            return true;
+        }
+    }
+    painter.with_clip_rect(title).galley(
+        egui::pos2(at, title.center().y - galley.size().y / 2.0),
+        galley,
+        egui::Color32::WHITE,
+    );
+    cut_short
+}
 
 /// The name bar as a handle: click for Preview, double-click to rename,
 /// right-click to fold the tile, drag to move the channel; and its × to
@@ -542,6 +612,7 @@ fn render_title_bar(
     ui: &mut egui::Ui,
     ch: &ChannelUIInfo,
     title: egui::Rect,
+    name_cut_short: bool,
     data: &UIData,
     actions: &mut UIActions,
 ) {
@@ -559,8 +630,13 @@ fn render_title_bar(
             format!("{} name bar", ch.name),
         )
     });
-    let handle =
-        handle.on_hover_text("Drag to move · double-click to rename · right-click to fold");
+    let what = "Drag to move · double-click to rename · right-click to fold";
+    // (A name cut short in the bar is read whole here.)
+    let handle = if name_cut_short {
+        handle.on_hover_text(format!("{}\n{what}", ch.numbered()))
+    } else {
+        handle.on_hover_text(what)
+    };
     if handle.clicked() {
         actions.session.select_channel = Some(ch.ch_idx);
     }
@@ -994,9 +1070,13 @@ mod tests {
     }
 
     fn harness(data: UIData) -> egui_kittest::Harness<'static, Seen> {
+        harness_as_wide_as(data, 1200.0)
+    }
+
+    fn harness_as_wide_as(data: UIData, width: f32) -> egui_kittest::Harness<'static, Seen> {
         let data = std::rc::Rc::new(data);
         let mut harness = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1200.0, 900.0))
+            .with_size(egui::vec2(width, 900.0))
             // Short frames, so two clicks fall within egui's double-click time.
             .with_step_dt(1.0 / 60.0)
             .build_ui_state(
@@ -1021,6 +1101,26 @@ mod tests {
             );
         harness.run();
         harness
+    }
+
+    /// An input whose tile rests says so on its picture; the others do not.
+    #[test]
+    fn a_tile_that_rests_says_so_on_its_picture() {
+        let with = |resting: Option<usize>| {
+            let mut data = main_mode_fixture();
+            data.channel_render_stats = (0..data.channels.len())
+                .map(|at| crate::usecases::ui::ChannelRenderStats {
+                    name: String::new(),
+                    fps: 0.0,
+                    active_deck_count: 1,
+                    render_time_ms: 1.0,
+                    tile_rests: resting == Some(at),
+                })
+                .collect();
+            harness(data)
+        };
+        assert!(with(None).query_by_label("⏸").is_none(), "none rests");
+        assert_eq!(with(Some(1)).query_all_by_label("⏸").count(), 1, "the one that rests");
     }
 
     #[test]
@@ -1444,6 +1544,209 @@ mod tests {
             ),
             "{:?}",
             harness.state().commands
+        );
+    }
+
+    /// The texts drawn whose whole text is `text`: what shows of each — its
+    /// glyphs — and where, within what it is clipped to.
+    fn drawn<S>(
+        harness: &egui_kittest::Harness<'static, S>,
+        text: &str,
+    ) -> Vec<(String, egui::Rect)> {
+        harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == text => Some((
+                    shape
+                        .galley
+                        .rows
+                        .iter()
+                        .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
+                        .collect(),
+                    shape.visual_bounding_rect().intersect(clipped.clip_rect),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const LONG: &str = "dynamic-fluid-nebula-background-with-shi";
+
+    /// The second of three inputs, named `LONG`.
+    fn a_long_named_input() -> (UIData, String) {
+        let mut data = three_channels();
+        data.channels[1].name = LONG.into();
+        data.channels[1].unnamed = false;
+        let title = data.channels[1].numbered();
+        (data, title)
+    }
+
+    /// A name too long for its bar is cut short with "…" before the × — and,
+    /// on the input in Preview, before its PREVIEW badge: it ran on under
+    /// both, and its end hid the ×. Its beginning shows. A name that fits is
+    /// whole.
+    #[test]
+    fn a_long_name_is_cut_short_before_the_badge_and_the_cross() {
+        let (data, title) = a_long_named_input();
+        let seen = |data: UIData| {
+            let harness = harness(data);
+            let cross = harness.get_by_label(&format!("Delete {LONG}")).rect();
+            let names = drawn(&harness, &title);
+            let [(shown, at)] = names.as_slice() else {
+                panic!("the name drawn once: {names:?}");
+            };
+            let whole = drawn(&harness, "3  Ch C");
+            assert!(
+                matches!(whole.as_slice(), [(shown, _)] if shown == "3  Ch C"),
+                "a name that fits is whole: {whole:?}"
+            );
+            (shown.clone(), *at, cross, drawn(&harness, "PREVIEW"))
+        };
+        let cut_short = |shown: &str| {
+            let beginning = shown.trim_end_matches('…');
+            assert!(shown.ends_with('…'), "cut short: {shown:?}");
+            assert!(
+                title.starts_with(beginning) && beginning.starts_with("2  dynamic"),
+                "its beginning: {shown:?}"
+            );
+            beginning.chars().count()
+        };
+
+        // No input in Preview: no badge, and the name ends before the ×.
+        let (shown, at, cross, badge) = seen(data);
+        assert!(badge.is_empty(), "no badge: {badge:?}");
+        let without_a_badge = cut_short(&shown);
+        assert!(at.right() <= cross.left(), "{at:?} before the × at {cross:?}");
+
+        // In Preview: the name ends before the badge, the badge before the ×.
+        let (mut data, _) = a_long_named_input();
+        data.selected_channel = Some(1);
+        let (shown, at, cross, badge) = seen(data);
+        let [(_, badge)] = badge.as_slice() else {
+            panic!("one PREVIEW badge: {badge:?}");
+        };
+        assert!(cut_short(&shown) < without_a_badge, "shorter by the badge");
+        // (The badge's fill begins 4 points left of its lettering.)
+        assert!(
+            at.right() <= badge.left() - 4.0,
+            "{at:?} before the badge, lettered at {badge:?}"
+        );
+        assert!(badge.right() <= cross.left(), "{badge:?} before the × at {cross:?}");
+    }
+
+    /// The narrowest tile there is, 120 wide, of the long-named input given
+    /// the number `number`, in Preview — or, an overlay input switched on,
+    /// with the widest badge.
+    fn the_narrowest_tile(
+        number: usize,
+        overlay_on: bool,
+    ) -> (egui_kittest::Harness<'static>, String) {
+        let (mut data, _) = a_long_named_input();
+        data.channels[1].ch_idx = number - 1;
+        if overlay_on {
+            data.channels[1].overlay = true;
+            data.main.overlays_on.push(data.channels[1].uuid.clone());
+        } else {
+            data.selected_channel = Some(1);
+        }
+        let title = data.channels[1].numbered();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(300.0, 400.0))
+            .build_ui(move |ui| {
+                let mut actions = UIActions::new();
+                render_tile(ui, &data.channels[1], 120.0, &data, &mut actions);
+            });
+        harness.run();
+        (harness, title)
+    }
+
+    /// The narrowest tile with the widest badge leaves the name no room:
+    /// neither the name nor its number is drawn — nothing over the badge.
+    #[test]
+    fn a_name_with_no_room_is_not_drawn() {
+        let (harness, title) = the_narrowest_tile(2, true);
+        assert_eq!(drawn(&harness, "OVERLAY ON").len(), 1, "its badge");
+        assert!(drawn(&harness, &title).is_empty(), "not the name");
+        assert!(drawn(&harness, "2").is_empty(), "nor its number");
+        // (Its room is none, not less than none, where it would have to
+        // end before it starts.)
+        let bar = egui::Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(112.0, 22.0));
+        assert_eq!(name_room(bar, 60.0), (16.0, 44.0));
+        assert_eq!(name_room(bar, 3.0), (16.0, 0.0));
+    }
+
+    /// The narrowest tile of input 31 in Preview: room for little more than
+    /// its number. The number shows whole, before the badge — not a "…"
+    /// alone, nor a digit of it.
+    #[test]
+    fn a_name_with_room_for_little_keeps_its_number() {
+        let (harness, title) = the_narrowest_tile(31, false);
+        let [(_, badge)] = drawn(&harness, "PREVIEW")[..] else {
+            panic!("one PREVIEW badge");
+        };
+        assert!(drawn(&harness, &title).is_empty(), "not the name cut to nothing");
+        let numbers = drawn(&harness, "31");
+        let [(shown, at)] = numbers.as_slice() else {
+            panic!("the number drawn alone, once: {numbers:?}");
+        };
+        assert_eq!(shown, "31");
+        // (All of it: the bar it is clipped to is wider than its room. The
+        // badge's fill begins 4 points left of its lettering.)
+        assert!(
+            at.width() > 0.0 && at.right() <= badge.left() - 4.0,
+            "{at:?} before the badge, lettered at {badge:?}"
+        );
+    }
+
+    /// A number that does not fit whole in that room is not drawn in part:
+    /// "10" of input 1000 would be another input's number.
+    #[test]
+    fn a_number_that_does_not_fit_is_not_drawn_in_part() {
+        let (harness, title) = the_narrowest_tile(1000, false);
+        assert_eq!(drawn(&harness, "PREVIEW").len(), 1, "its badge");
+        assert!(drawn(&harness, &title).is_empty(), "not the name");
+        assert!(drawn(&harness, "1000").is_empty(), "nor part of its number");
+    }
+
+    /// A name cut short in its bar is read whole in the bar's hover text; a
+    /// name that fits is not said twice.
+    #[test]
+    fn a_name_cut_short_is_read_whole_over_its_bar() {
+        let (data, title) = a_long_named_input();
+        let mut harness = harness(data);
+        harness
+            .ctx
+            .all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let over = |harness: &mut egui_kittest::Harness<'static, Seen>, name: &str| {
+            let at = harness
+                .get_by_label(&format!("{name} name bar"))
+                .rect()
+                .left_center()
+                + egui::vec2(30.0, 0.0);
+            harness.hover_at(at);
+            for _ in 0..4 {
+                harness.run();
+            }
+        };
+        over(&mut harness, LONG);
+        assert!(
+            harness.query_by_label_contains("double-click to rename").is_some(),
+            "the bar's hover text shows"
+        );
+        assert!(
+            harness.query_by_label_contains(&title).is_some(),
+            "with the whole name"
+        );
+        over(&mut harness, "Ch C");
+        assert!(
+            harness.query_by_label_contains("double-click to rename").is_some(),
+            "the bar's hover text shows"
+        );
+        assert!(
+            harness.query_by_label_contains("3  Ch C").is_none(),
+            "a name that fits is not said again"
         );
     }
 }

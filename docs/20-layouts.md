@@ -149,7 +149,25 @@ can be paused there and its time left seen (none in a layered mix):
 
 In a panel too narrow for the whole row — a Preview / Program window on a
 small screen, say — the transport keeps the bar, ⏮ ⏪ ▶ ⏩ and the times; In,
-Out and Loop are then in the clip's settings.
+Out and Loop are then in the clip's settings. Narrower still, it shows the
+time left alone.
+
+At the right under each picture is a camera button, **📷**: it saves that
+picture — Preview, or Main — as a JPG in **Downloads**, at the show's size,
+named `Nida Preview <date> <time>.jpg` or `Nida Main <date> <time>.jpg`. The
+picture is the show's next frame after the press: a frame or two newer than
+the one the monitor was showing. A second one in the same second gets a
+number; no file is ever written over. A notice says where the file is, or
+why there is none. The show does not wait for it: one copy of the picture is
+taken when the frame is drawn, and the file is written beside the show. Two
+may be on their way at once; a third press meanwhile is refused with a
+notice. The first time, macOS may ask whether Nida may use the Downloads
+folder — press the button once before a show, not first during one. With no
+channel in Preview, its camera is off; in a panel so narrow that a clip's
+buttons and time left would run under it, the camera is left out. Over the
+API: `{"SaveStill": {}}` to `POST /api/command` saves Main,
+`{"SaveStill": {"channel_uuid": "…"}}` a channel's picture as it was last
+drawn (a channel nothing shows is not drawn for it).
 
 Along the foot of each tile are the decks layered in the channel: click one
 for its settings, double-click to adjust it, right-click to take it to Main on

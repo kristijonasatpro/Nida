@@ -25,6 +25,10 @@ use anyhow::{Context as _, Result};
 /// Effects every new deck starts with, in chain order. See `add_default_effects`.
 const DEFAULT_DECK_EFFECTS: [&str; 2] = ["crop", "transform"];
 
+/// The most shaders compiled ahead as Nida starts: a library of thousands
+/// is compiled as it is used.
+const MOST_WARMED: usize = 400;
+
 /// Whether a setting `value`, taken from one frame, goes on another whose
 /// own is `now`: of the same kind — or a number for a choice or a switch,
 /// which is kept as one (`ShaderParams::set`). A frame whose shader is
@@ -153,7 +157,14 @@ impl VardaApp {
                 if had.is_empty() {
                     for (name, value) in &effect.params.values {
                         let as_it_came = effect.params.definitions.get(name).map(ParamValue::from_isf_input);
-                        if !as_it_came.is_some_and(|came| same_setting(&came, value)) {
+                        // Changed on this frame — or brought to it from the
+                        // one before, where it was: as this frame comes or
+                        // not, it is the operator's. (Picture inside, set on
+                        // one frame, was lost at the frame after a frame
+                        // that comes with it.)
+                        let set = effect.carried.contains(name)
+                            || !as_it_came.is_some_and(|came| same_setting(&came, value));
+                        if set {
                             changed.push((name.clone(), *value));
                         }
                     }
@@ -194,6 +205,7 @@ impl VardaApp {
                 let kept = effect.params.values.get(&name).is_some_and(|now| goes_on(now, &value));
                 if kept {
                     effect.params.set(&name, value);
+                    effect.carried.insert(name);
                 }
             }
         }
@@ -239,6 +251,52 @@ impl VardaApp {
     /// duplicate keeps exactly the chain it was saved with. Best effort — a
     /// shader library without one of these leaves it out rather than failing
     /// the deck.
+    /// Compile ahead, on a thread of their own, the pipelines of the
+    /// library's shaders (see `deck::warm`): an input or an effect added
+    /// while the show runs then finds its pipeline there, where compiling
+    /// it held the show for a few frames. What every layer has goes
+    /// first, then the frames, then the rest by name. `NIDA_WARM=0` in the
+    /// environment leaves it out.
+    pub fn warm_pipelines(&self) {
+        if std::env::var_os("NIDA_WARM").is_some_and(|set| set == "0") {
+            log::info!("NIDA_WARM=0: no shaders compiled ahead");
+            return;
+        }
+        let (filters, generators) = self.shaders_to_warm();
+        crate::deck::warm::warm_in_background(self.context.clone(), filters, generators);
+    }
+
+    /// The library's filters and generators in the order they are compiled
+    /// ahead in, no more in all than [`MOST_WARMED`] — the filters first.
+    fn shaders_to_warm(&self) -> (Vec<crate::isf::ISFShader>, Vec<crate::isf::ISFShader>) {
+        use crate::isf::ISFShader;
+        let ordered = |shaders: Vec<&ISFShader>, first: &dyn Fn(&str) -> u8| {
+            let mut shaders: Vec<ISFShader> = shaders.into_iter().cloned().collect();
+            shaders.sort_by_cached_key(|shader| {
+                let name = shader.name();
+                (first(&name), name)
+            });
+            shaders.truncate(MOST_WARMED);
+            shaders
+        };
+        let filters = ordered(self.registry.filters(), &|name| {
+            if DEFAULT_DECK_EFFECTS.contains(&name) {
+                0
+            } else if crate::engine::value::frame::is_frame(name) {
+                1
+            } else {
+                2
+            }
+        });
+        let mut generators = ordered(self.registry.generators(), &|name| {
+            u8::from(!name.starts_with("broadcast_"))
+        });
+        // A compute shader is made another way, and not compiled ahead.
+        generators.retain(|shader| !shader.metadata.is_compute());
+        generators.truncate(MOST_WARMED.saturating_sub(filters.len()));
+        (filters, generators)
+    }
+
     pub(crate) fn add_default_effects(&self, deck: &mut Deck) {
         let filters = self.registry.filters();
         for name in DEFAULT_DECK_EFFECTS {
@@ -554,8 +612,23 @@ impl MixerCommands for VardaApp {
         source: &crate::scene::TapSourceConfig,
     ) -> Result<String> {
         let channel_idx = self.resolve_channel(channel_uuid)?;
-        let tap_source = crate::deck::TapSource::from(source);
-        let label = tap_source.label(&self.channel_labels());
+        let tap_source = self.tap_source_meant(source);
+        // A bus that is not there is no source to add a layer of: said, as
+        // any UUID that names nothing is. (A layer of one that goes later
+        // stays, and shows nothing till it is given another source.)
+        let bus_size = match &tap_source {
+            crate::deck::TapSource::Bus(bus) => {
+                let size = self
+                    .production_buses
+                    .picture_sizes((self.render_width, self.render_height))
+                    .get(bus)
+                    .copied()
+                    .with_context(|| format!("No bus with UUID '{bus}'"))?;
+                Some(size)
+            }
+            _ => None,
+        };
+        let label = tap_source.label(&self.channel_labels(), &self.bus_labels());
         let mut deck = Deck::new_from_tap(
             &self.context,
             tap_source,
@@ -563,11 +636,24 @@ impl MixerCommands for VardaApp {
             self.render_width,
             self.render_height,
         )?;
+        // A bus's picture is its region of the master, at that region's
+        // size (kept so every frame: `Mixer::prepare_taps`).
+        if let Some((width, height)) = bus_size {
+            deck.set_external_source_size(width, height);
+            // A bus's region is seldom the show's shape: all of it is
+            // shown, as a picture or a clip is, till the operator crops it.
+            deck.set_scaling_mode(crate::deck::ScalingMode::Fit);
+        }
         let uuid = deck.uuid().to_string();
         self.add_default_effects(&mut deck);
         // Another input as a layer shows what is under it wherever that input
-        // is clear, as the input does on air.
-        if matches!(source, crate::scene::TapSourceConfig::Channel { .. }) {
+        // is clear, as the input does on air. A bus's picture is whole — but
+        // shown at its own shape, the layer is clear round it, and what is
+        // under shows there: a bus placed over a background.
+        if matches!(
+            source,
+            crate::scene::TapSourceConfig::Channel { .. } | crate::scene::TapSourceConfig::Bus { .. }
+        ) {
             deck.set_transparent(true);
         }
         let ch = self
@@ -586,14 +672,29 @@ impl MixerCommands for VardaApp {
     ) -> Result<()> {
         let (ch, dk) = self.resolve_deck(deck_uuid)?;
         let labels = self.channel_labels();
+        let buses = self.bus_labels();
+        let new_source = self.tap_source_meant(source);
+        if let crate::deck::TapSource::Bus(bus) = &new_source {
+            if !self.production_buses.contains(bus) {
+                anyhow::bail!("No bus with UUID '{bus}'");
+            }
+        }
+        // A channel's or the master's picture is as large as the show's; a
+        // bus's as its region, set as its picture comes.
+        let (width, height) = (self.render_width, self.render_height);
         let deck = &mut self.mixer.channels_mut()[ch].decks[dk].deck;
         let state = deck
             .tap
             .as_mut()
             .context("Deck is not a tap and has no source to repoint")?;
-        state.source = crate::deck::TapSource::from(source);
-        let label = state.source.label(&labels);
+        let was_a_bus = matches!(state.source, crate::deck::TapSource::Bus(_));
+        state.source = new_source;
+        let label = state.source.label(&labels, &buses);
+        let is_a_bus = matches!(state.source, crate::deck::TapSource::Bus(_));
         deck.set_source_name(format!("🔁 {label}"));
+        if was_a_bus && !is_a_bus {
+            deck.set_external_source_size(width, height);
+        }
         Ok(())
     }
 
@@ -2257,6 +2358,46 @@ mod tests {
         }
         assert_eq!(deck(&app), Some(id), "shows its camera once it runs");
         assert!(app.camera_manager.is_active(id));
+    }
+
+    /// A camera's layer draws its picture from the code values the camera
+    /// sent (see `CameraManager::coded_view`), as a captured screen's does:
+    /// what it is drawn bigger or smaller from, made light after — beside
+    /// its picture read as light, which everything else reads.
+    #[test]
+    fn a_cameras_layer_draws_its_picture_as_coded() {
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        app.camera_manager =
+            crate::camera::CameraManager::with_devices(&[("a", "USB Capture HDMI")], slow_to_start);
+        let id = app.camera_manager.devices()[0].id;
+        let channel = channel_uuid(&app, 0);
+        let uuid = app.add_camera_deck(&channel, id, None).expect("added");
+        let views = |app: &super::super::VardaApp| {
+            let (ch, dk) = app.mixer.find_deck_by_uuid(&uuid).expect("the input");
+            let deck = &app.mixer.channels()[ch].decks[dk].deck;
+            (
+                deck.external_source_view.clone(),
+                deck.external_source_coded_view.clone(),
+            )
+        };
+        app.render_mixer_frame();
+        assert_eq!(views(&app), (None, None), "waiting for its camera: nothing yet");
+        let start = std::time::Instant::now();
+        while !app.camera_manager.is_active(id)
+            && start.elapsed() < std::time::Duration::from_secs(3)
+        {
+            app.reconcile_cameras();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.reconcile_cameras();
+        app.render_mixer_frame();
+        let (light, coded) = views(&app);
+        assert!(light.is_some(), "its picture");
+        assert!(coded.is_some(), "and its code values");
+        assert_eq!(coded.as_ref(), app.camera_manager.coded_view(id));
+        assert_ne!(coded, light, "another view of it");
     }
 
     /// A camera started for a new layer opens at the format its other

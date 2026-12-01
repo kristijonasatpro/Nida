@@ -137,6 +137,14 @@ void main() {
     float _keep = (audio_level + audio_bass + audio_mid + audio_treble + audio_bpm + audio_beat_phase
                  + TIMEDELTA + float(FRAMEINDEX) + DATE.x + DATE.y + DATE.z + DATE.w
                  + PHASE_TIME_0 + PHASE_TIME_2 + PHASE_TIME_3) * 1e-7;
+    // Kept in a branch never taken, so that none is stripped from the block
+    // the engine fills by position — and nowhere in the picture: added to
+    // it, however small its share, the frame count and the time of day made
+    // the picture brighter by the hour.
+    if (uv.x < -1.0) {
+        fragColor = vec4(_keep);
+        return;
+    }
 
     int numNodes = clamp(int(node_count), 3, MAX_NODES);
 
@@ -372,7 +380,7 @@ void main() {
             col += nodeCol * (core + glow);
         }
 
-        col = max(col + _keep, 0.0);
+        col = max(col, 0.0);
         fragColor = vec4(col, 1.0);
     }
 }

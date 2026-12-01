@@ -114,6 +114,72 @@ fn light_of_coded(c: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(select(high, low, v < vec3<f32>(0.04045)), c.a);
 }
 
+// A picture as a screen shows it — its colours as they are held, whatever
+// it says of how solid it is: a screen shows no transparency — as code
+// values, for a screen that draws it scaled to filter (see
+// `app/screen_copies.rs`) and make light again with
+// `light_of_coded_as_shown`. The curve on past white and mirrored below
+// black, nothing cut off: what comes after the filter — an edge blend's
+// gain, a hole's soft edge, the output's own white — is to find what it
+// found before, and a picture all of one colour stays that colour.
+fn coded_as_shown(c: vec4<f32>) -> vec4<f32> {
+    let v = abs(c.rgb);
+    let low = v * 12.92;
+    let high = 1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return vec4<f32>(sign(c.rgb) * select(high, low, v < vec3<f32>(0.0031308)), c.a);
+}
+
+// (No more than a half-float holds: a copy rounds its code values to
+// half-floats, and the brightest that fits, rounded up, came back as one
+// that does not.)
+fn light_of_coded_as_shown(c: vec4<f32>) -> vec4<f32> {
+    let v = abs(c.rgb);
+    let low = v / 12.92;
+    let high = min(pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), vec3<f32>(65504.0));
+    return vec4<f32>(sign(c.rgb) * select(high, low, v < vec3<f32>(0.04045)), c.a);
+}
+
+// One of Nida's own pictures — another input's — is held as light, its
+// colour weighted by how solid it is, and can be brighter than white. To
+// be filtered as its code values it is copied so first (`coded_weighted`,
+// one sample a pixel, once for however many layers show it), the copy
+// filtered by the taps above — the GPU mixes code values then, each
+// colour still counting by how solid it is — and what comes of it made
+// light (`light_of_coded_weighted`). The curve of `light_of_coded` both
+// ways, on past white and mirrored below black: a picture all of one
+// colour stays that colour.
+fn coded_weighted(c: vec4<f32>) -> vec4<f32> {
+    if (c.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let straight = c.rgb / c.a;
+    let v = abs(straight);
+    let low = v * 12.92;
+    let high = 1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return vec4<f32>(sign(straight) * select(high, low, v < vec3<f32>(0.0031308)) * c.a, c.a);
+}
+
+// The same of a picture whose colour is NOT weighted by how solid it is —
+// a layer's own, among its effects (see `Effect::copy_input_as_coded`):
+// its code values, weighted.
+fn coded_weighted_of_straight(c: vec4<f32>) -> vec4<f32> {
+    let v = abs(c.rgb);
+    let low = v * 12.92;
+    let high = 1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return vec4<f32>(sign(c.rgb) * select(high, low, v < vec3<f32>(0.0031308)) * c.a, c.a);
+}
+
+fn light_of_coded_weighted(c: vec4<f32>) -> vec4<f32> {
+    if (c.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let straight = c.rgb / c.a;
+    let v = abs(straight);
+    let low = v / 12.92;
+    let high = pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return vec4<f32>(sign(straight) * select(high, low, v < vec3<f32>(0.04045)) * c.a, c.a);
+}
+
 // The texels each pixel covers, averaged: n × n bilinear taps, n the whole
 // texels it covers across and down, four at most — each tap the average of
 // its share of them exactly (see below).

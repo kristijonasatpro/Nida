@@ -131,6 +131,14 @@ void main() {
         + DATE.x + DATE.y + DATE.z + DATE.w
         + PHASE_TIME_1 + PHASE_TIME_2 + PHASE_TIME_3;
     float keep = (audioSum + timeSum) * 1e-8;
+    // Kept in a branch never taken, so that none is stripped from the block
+    // the engine fills by position — and nowhere in the picture: added to
+    // it, however small its share, the frame count and the time of day made
+    // the picture brighter by the hour.
+    if (uv.x < -1.0) {
+        fragColor = vec4(keep);
+        return;
+    }
 
     // ── Pass 0: flow field — diffuse + decay the charge, inject new motion ──
     if (PASSINDEX == 0) {
@@ -150,14 +158,14 @@ void main() {
         float inject = smoothstep(motion_sens * 0.5, motion_sens, motion);
 
         float newCharge = max(diffused * clamp(decay, 0.0, 1.0), inject);
-        fragColor = vec4(newCharge + keep, 0.0, 0.0, 1.0);
+        fragColor = vec4(newCharge, 0.0, 0.0, 1.0);
         return;
     }
 
     // ── Pass 1: store current input for next frame's motion diff ───────────
     if (PASSINDEX == 1) {
         vec3 cur = texture(sampler2D(inputImage, texSampler), uv).rgb;
-        fragColor = vec4(cur + keep, 1.0);
+        fragColor = vec4(cur, 1.0);
         return;
     }
 
@@ -245,5 +253,5 @@ void main() {
     col += glowAccum;
     col *= brightness;
 
-    fragColor = vec4(max(col + keep, 0.0), 1.0);
+    fragColor = vec4(max(col, 0.0), 1.0);
 }

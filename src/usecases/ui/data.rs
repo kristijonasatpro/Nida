@@ -248,9 +248,11 @@ pub struct ScreenCaptureUI {
 /// Tap controls for the deck detail panel. See spec/program-tap.md.
 #[derive(Clone)]
 pub struct TapUI {
-    /// `"master_program"` or `"channel"`.
+    /// `"master_program"`, `"channel"` or `"bus"`.
     pub kind: String,
     pub channel_uuid: Option<String>,
+    /// The bus it shows, when `kind` is `"bus"`.
+    pub bus_uuid: Option<String>,
     pub label: String,
     pub bound: bool,
 }
@@ -433,6 +435,9 @@ pub struct ChannelRenderStats {
     pub active_deck_count: u32,
     /// Total channel render time in milliseconds
     pub render_time_ms: f32,
+    /// Off air, and its tile left undrawn for now: its draw made frames
+    /// start late (see `Mixer::frame_started_late`).
+    pub tile_rests: bool,
 }
 
 /// SRT source entry for the library panel config card
@@ -606,6 +611,9 @@ pub struct UIData {
     pub show_folder: std::path::PathBuf,
     /// Shows opened lately, the latest first, for the Show menu.
     pub recent_shows: std::sync::Arc<Vec<std::path::PathBuf>>,
+    /// The copies kept of this show as it was opened, the newest first, for
+    /// the Show menu's Backups.
+    pub show_copies: std::sync::Arc<Vec<crate::persistence::backups::ShowCopy>>,
     /// Choices made in windows, kept for every show (see `window_choices`).
     pub window_choices: crate::usecases::ui::window_choices::WindowChoices,
     /// Why another show cannot be opened now (the stream or recording is
@@ -637,6 +645,9 @@ pub struct UIData {
     pub midi_devices: Vec<MidiDeviceUI>,
     /// Current MIDI mappings (for display)
     pub midi_mappings: Vec<MidiMappingUI>,
+    /// The show's mappings of controllers that are not connected: each
+    /// controller's name, and how many wait for it.
+    pub midi_waiting: Vec<(String, usize)>,
     /// Available camera devices (name, id)
     pub cameras: Vec<(String, crate::camera::CameraId)>,
     /// The OS refuses this app the cameras (Camera access off on a Mac).
@@ -709,9 +720,10 @@ pub struct UIData {
     /// Whether `gpu_utilization` is the OS's own figure for how busy the GPU
     /// is (macOS), rather than Nida's estimate from the layers' costs.
     pub gpu_utilization_measured: bool,
-    /// Frames of the last five seconds started more than half a frame late
-    /// (the rule of the API's `pacing.late_frames`, over five seconds
-    /// whatever the rate); none uncapped.
+    /// Late frames of the last five seconds: the refreshes that showed no
+    /// new frame — missed by frames started more than half a frame late, or
+    /// the show short of its rate by them (`app::late_frames`, the API's
+    /// `pacing.late_frames`); none uncapped.
     pub late_frames: u32,
     /// Nida's own share of the GPU (0–100), as Activity Monitor shows it.
     pub nida_gpu: Option<f32>,

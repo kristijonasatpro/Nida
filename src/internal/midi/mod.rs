@@ -269,6 +269,9 @@ pub struct MidiDeviceManager {
     output_connections: HashMap<DeviceId, Mutex<midir::MidiOutputConnection>>,
     /// Controller profile registry for device detection.
     pub profile_registry: ProfileRegistry,
+    /// What a scan finds, for tests (see `find_for_test`).
+    #[cfg(test)]
+    found_for_test: Option<Result<Vec<String>, String>>,
 }
 
 /// Strip common directional suffixes from a MIDI port name to get its logical stem.
@@ -307,6 +310,8 @@ impl MidiDeviceManager {
             input_connections: Vec::new(),
             output_connections: HashMap::new(),
             profile_registry: ProfileRegistry::new(),
+            #[cfg(test)]
+            found_for_test: None,
         };
         mgr.scan_devices()?;
         Ok(mgr)
@@ -326,7 +331,40 @@ impl MidiDeviceManager {
             input_connections: Vec::new(),
             output_connections: HashMap::new(),
             profile_registry: ProfileRegistry::new(),
+            #[cfg(test)]
+            found_for_test: None,
         }
+    }
+
+    /// The next scans find controllers of these names, in this order, and
+    /// connect to none — or fail, saying `Err`: a rescan without this
+    /// computer's controllers in it.
+    #[cfg(test)]
+    pub(crate) fn find_for_test(&mut self, found: Result<&[&str], &str>) {
+        self.found_for_test = Some(match found {
+            Ok(names) => Ok(names.iter().map(|name| (*name).to_string()).collect()),
+            Err(why) => Err(why.to_string()),
+        });
+    }
+
+    #[cfg(test)]
+    fn scan_as_found(&mut self, found: Result<Vec<String>, String>) -> anyhow::Result<()> {
+        for name in found.map_err(|why| anyhow::anyhow!(why))? {
+            let id = self.next_device_id;
+            self.next_device_id += 1;
+            let profile = self.profile_registry.detect(&name);
+            self.devices.insert(
+                id,
+                MidiDeviceInfo {
+                    id,
+                    name,
+                    enabled: true,
+                    has_output: false,
+                    profile,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Queue a message as if a device had sent it, registering that device so
@@ -362,6 +400,15 @@ impl MidiDeviceManager {
         self.output_connections.clear();
         self.devices.clear();
         self.next_device_id = 0;
+        // What a controller sent under the number it had is not taken for
+        // another's: the numbers are given anew below.
+        while self.receiver.try_recv().is_ok() {}
+        #[cfg(test)]
+        {
+            if let Some(found) = self.found_for_test.clone() {
+                return self.scan_as_found(found);
+            }
+        }
 
         // Snapshot output port names (throwaway MidiOutput, collect names, drop)
         let output_port_names: Vec<String> = {
@@ -623,6 +670,13 @@ impl MidiDeviceManager {
 pub struct MidiMappingStore {
     /// `MidiKey` → parameter path
     pub mappings: HashMap<MidiKey, String>,
+    /// Mappings of controllers that are not there now, as the show's file
+    /// has them. They are the show's still: saved with it again
+    /// ([`Self::to_config`]) and bound once their controller is found
+    /// ([`Self::rebind`]). Left out, they were gone from the show with its
+    /// next save: a show opened with its controller not plugged in — and
+    /// Nida saves as it quits.
+    pub waiting: Vec<MidiMappingEntry>,
     /// Whether learn mode is active
     pub learn_mode: bool,
     /// The parameter path waiting for the next MIDI input (learn target)
@@ -639,6 +693,7 @@ impl MidiMappingStore {
     pub fn new() -> Self {
         Self {
             mappings: HashMap::new(),
+            waiting: Vec::new(),
             learn_mode: false,
             learn_target: None,
         }
@@ -705,10 +760,106 @@ impl MidiMappingStore {
         }
     }
 
-    /// Remove all mappings.
+    /// Remove all mappings, those waiting for their controller too.
     pub fn clear_all(&mut self) {
         self.mappings.clear();
+        self.waiting.clear();
         log::info!("MIDI mappings cleared");
+    }
+
+    /// How many mappings wait for each controller that is not there, by
+    /// its name.
+    pub fn waiting_for(&self) -> Vec<(String, usize)> {
+        let mut by_name = std::collections::BTreeMap::<&str, usize>::new();
+        for entry in &self.waiting {
+            *by_name.entry(entry.device_name.as_str()).or_default() += 1;
+        }
+        by_name
+            .into_iter()
+            .map(|(name, count)| (name.to_string(), count))
+            .collect()
+    }
+
+    /// Bind `entry` to its controller in `ids`, in place of what its control
+    /// was mapped to. Whether it is bound: its controller is not there
+    /// otherwise.
+    fn bind(&mut self, entry: &MidiMappingEntry, ids: &ControllerIds<'_>) -> bool {
+        let Some(&device_id) = ids.get(&(entry.device_name.as_str(), entry.device_nth)) else {
+            return false;
+        };
+        let key = match entry.msg_type.as_str() {
+            "cc" => MidiKey::CC(device_id, entry.channel, entry.number),
+            "note" => MidiKey::Note(device_id, entry.channel, entry.number),
+            _ => {
+                log::warn!("Unknown MIDI message type '{}', skipping", entry.msg_type);
+                return true;
+            }
+        };
+        self.waiting.retain(|waiting| !waiting.same_control(entry));
+        self.set(key, entry.param_path.clone());
+        true
+    }
+
+    /// Keep `entry` until its controller is found, in place of one that
+    /// waited for the same control.
+    fn wait(&mut self, entry: MidiMappingEntry) {
+        log::info!(
+            "MIDI mapping waits for '{}', not connected: {} → {}",
+            entry.device_name,
+            entry.msg_type,
+            entry.param_path
+        );
+        self.waiting.retain(|waiting| !waiting.same_control(&entry));
+        self.waiting.push(entry);
+    }
+
+    /// The controllers have been looked for again and numbered anew
+    /// ([`MidiDeviceManager::scan_devices`]): each mapping goes with its
+    /// controller — by its name, and which of that name it is. `before`
+    /// has the names by the numbers the mappings were made under. Those of
+    /// a controller no longer there wait for it; those that waited for one
+    /// now there are bound. Kept under their old numbers, they went to
+    /// whichever controller got the number, and were saved under its name.
+    ///
+    /// `not_saved` says which mappings the save leaves out (those a
+    /// controller's auto-map takes, see [`Self::to_config`]): one of them
+    /// whose controller is gone is let go, not kept waiting — waiting, it
+    /// would be saved.
+    pub fn rebind(
+        &mut self,
+        before: &HashMap<DeviceId, String>,
+        now: &HashMap<DeviceId, MidiDeviceInfo>,
+        not_saved: impl Fn(&MidiKey) -> bool,
+    ) {
+        let were = which_of_their_name(before.iter().map(|(id, name)| (*id, name.as_str())));
+        let are = which_of_their_name(now.iter().map(|(id, info)| (*id, info.name.as_str())));
+        let ids: ControllerIds<'_> = are.iter().map(|(id, name)| (*name, *id)).collect();
+        // Those that waited first: what a control is mapped to now wins.
+        let mut entries: Vec<(MidiMappingEntry, bool)> = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .map(|entry| (entry, true))
+            .collect();
+        let mut unnamed = HashMap::new();
+        for (key, path) in std::mem::take(&mut self.mappings) {
+            match were.get(&key.device_id()) {
+                Some((name, nth)) => {
+                    let saved = !not_saved(&key);
+                    entries.push((MidiMappingEntry::of((*name).to_string(), *nth, &key, path), saved));
+                }
+                // Never seen: no controller had its number. As it was.
+                None => {
+                    unnamed.insert(key, path);
+                }
+            }
+        }
+        for (entry, saved) in entries {
+            if !self.bind(&entry, &ids) && saved {
+                self.wait(entry);
+            }
+        }
+        for (key, path) in unnamed {
+            self.mappings.entry(key).or_insert(path);
+        }
     }
 
     /// Get all mappings sorted by device ID for display.
@@ -726,67 +877,49 @@ impl MidiMappingStore {
         devices: &HashMap<DeviceId, MidiDeviceInfo>,
         auto_map: &AutoMapEngine,
     ) -> MidiConfig {
-        let mappings = self
+        let named = which_of_their_name(devices.iter().map(|(id, d)| (*id, d.name.as_str())));
+        let mut mappings: Vec<MidiMappingEntry> = self
             .mappings
             .iter()
             .filter(|(key, _)| !auto_map.handles_key(key.device_id(), key))
             .map(|(key, path)| {
-                let device_name = devices.get(&key.device_id()).map_or_else(
-                    || format!("unknown_{}", key.device_id()),
-                    |d| d.name.clone(),
+                let (device_name, nth) = named.get(&key.device_id()).map_or_else(
+                    || (format!("unknown_{}", key.device_id()), 0),
+                    |(name, nth)| ((*name).to_string(), *nth),
                 );
-                let (msg_type, channel, number) = match key {
-                    MidiKey::CC(_, ch, cc) => ("cc".to_string(), *ch, *cc),
-                    MidiKey::Note(_, ch, note) => ("note".to_string(), *ch, *note),
-                };
-                MidiMappingEntry {
-                    device_name,
-                    msg_type,
-                    channel,
-                    number,
-                    param_path: path.clone(),
-                }
+                MidiMappingEntry::of(device_name, nth, key, path.clone())
             })
             .collect();
+        // Those of controllers not there now are the show's as much — but
+        // for a control mapped since.
+        for entry in &self.waiting {
+            if !mappings.iter().any(|mapped| mapped.same_control(entry)) {
+                mappings.push(entry.clone());
+            }
+        }
+        // In one order, not the map's, which is another each time: a show
+        // saved again unchanged is the same file.
+        mappings.sort_by(|a, b| a.control().cmp(&b.control()));
         MidiConfig {
             version: 1,
             mappings,
         }
     }
 
-    /// Import mappings from config, resolving device names to current device IDs.
+    /// Import mappings from config, resolving device names to current device
+    /// IDs. Those of a controller that is not there wait for it
+    /// ([`Self::waiting`]): they are not left out.
     pub fn load_from_config(
         &mut self,
         config: &MidiConfig,
         devices: &HashMap<DeviceId, MidiDeviceInfo>,
     ) {
-        // Build name -> device_id lookup
-        let name_to_id: HashMap<&str, DeviceId> = devices
-            .iter()
-            .map(|(id, info)| (info.name.as_str(), *id))
-            .collect();
-
+        let named = which_of_their_name(devices.iter().map(|(id, d)| (*id, d.name.as_str())));
+        let ids: ControllerIds<'_> = named.iter().map(|(id, name)| (*name, *id)).collect();
         for entry in &config.mappings {
-            let device_id = if let Some(id) = name_to_id.get(entry.device_name.as_str()) {
-                *id
-            } else {
-                log::warn!(
-                    "MIDI mapping references unknown device '{}', skipping: {} -> {}",
-                    entry.device_name,
-                    entry.device_name,
-                    entry.param_path
-                );
-                continue;
-            };
-            let key = match entry.msg_type.as_str() {
-                "cc" => MidiKey::CC(device_id, entry.channel, entry.number),
-                "note" => MidiKey::Note(device_id, entry.channel, entry.number),
-                _ => {
-                    log::warn!("Unknown MIDI message type '{}', skipping", entry.msg_type);
-                    continue;
-                }
-            };
-            self.set(key, entry.param_path.clone());
+            if !self.bind(entry, &ids) {
+                self.wait(entry.clone());
+            }
         }
     }
 }
@@ -808,16 +941,83 @@ fn default_midi_version() -> u32 {
 }
 
 /// A single MIDI mapping entry (device name + CC/Note -> parameter path).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MidiMappingEntry {
     pub device_name: String,
+    /// Which of the controllers of that name, in the order they are found:
+    /// 0, which is not written, for the first — or the only one. Two
+    /// controllers alike keep each their own mappings by it.
+    #[serde(default, skip_serializing_if = "is_first")]
+    pub device_nth: u32,
     pub msg_type: String, // "cc" or "note"
     pub channel: u8,
     pub number: u8,
     pub param_path: String,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_first(nth: &u32) -> bool {
+    *nth == 0
+}
+
+/// Each controller's number, by its name and which of that name it is.
+type ControllerIds<'a> = HashMap<(&'a str, u32), DeviceId>;
+
+/// Each controller's name, and which of the controllers of that name it is
+/// — in the order of their numbers, the order they were found in — by its
+/// number.
+fn which_of_their_name<'a>(
+    controllers: impl Iterator<Item = (DeviceId, &'a str)>,
+) -> HashMap<DeviceId, (&'a str, u32)> {
+    let mut controllers: Vec<(DeviceId, &str)> = controllers.collect();
+    controllers.sort_unstable_by_key(|(id, _)| *id);
+    let mut seen: HashMap<&str, u32> = HashMap::new();
+    controllers
+        .into_iter()
+        .map(|(id, name)| {
+            let nth = seen.entry(name).or_default();
+            let this = *nth;
+            *nth += 1;
+            (id, (name, this))
+        })
+        .collect()
+}
+
 impl MidiMappingEntry {
+    /// The mapping of `key` on the `device_nth` controller named
+    /// `device_name`.
+    pub fn of(device_name: String, device_nth: u32, key: &MidiKey, param_path: String) -> Self {
+        let (msg_type, channel, number) = match key {
+            MidiKey::CC(_, ch, cc) => ("cc".to_string(), *ch, *cc),
+            MidiKey::Note(_, ch, note) => ("note".to_string(), *ch, *note),
+        };
+        Self {
+            device_name,
+            device_nth,
+            msg_type,
+            channel,
+            number,
+            param_path,
+        }
+    }
+
+    /// The control it maps: the controller, the kind of message, its
+    /// channel and number.
+    fn control(&self) -> (&str, u32, &str, u8, u8) {
+        (
+            &self.device_name,
+            self.device_nth,
+            &self.msg_type,
+            self.channel,
+            self.number,
+        )
+    }
+
+    /// Whether `other` maps the same control of the same controller.
+    pub fn same_control(&self, other: &Self) -> bool {
+        self.control() == other.control()
+    }
+
     /// Validate a single mapping entry. Returns a list of errors (empty = valid).
     pub fn validate(&self, prefix: &str) -> Vec<String> {
         let mut errors = Vec::new();
@@ -925,6 +1125,219 @@ mod tests {
             }
             _ => panic!("Expected NoteOn"),
         }
+    }
+
+    fn controllers(names: &[&str]) -> HashMap<DeviceId, MidiDeviceInfo> {
+        (0..)
+            .zip(names)
+            .map(|(id, name)| {
+                let info = MidiDeviceInfo {
+                    id,
+                    name: (*name).to_string(),
+                    enabled: true,
+                    has_output: false,
+                    profile: None,
+                };
+                (id, info)
+            })
+            .collect()
+    }
+
+    fn names(devices: &HashMap<DeviceId, MidiDeviceInfo>) -> HashMap<DeviceId, String> {
+        devices
+            .iter()
+            .map(|(id, device)| (*id, device.name.clone()))
+            .collect()
+    }
+
+    fn knob(device: &str, number: u8, path: &str) -> MidiMappingEntry {
+        MidiMappingEntry {
+            device_name: device.into(),
+            device_nth: 0,
+            msg_type: "cc".into(),
+            channel: 0,
+            number,
+            param_path: path.into(),
+        }
+    }
+
+    /// A controller not there as the show's mappings are read: they are not
+    /// left out — they wait for it, and are written with the show again.
+    /// Left out, the next save took them out of the show.
+    #[test]
+    fn mappings_of_a_controller_not_there_wait_for_it_and_are_saved() {
+        let config = MidiConfig {
+            version: 1,
+            mappings: vec![
+                knob("nanoKONTROL", 1, "ch/b/opacity"),
+                knob("APC mini", 8, "ch/c/opacity"),
+                knob("APC mini", 7, "ch/a/opacity"),
+            ],
+        };
+        let here = controllers(&["nanoKONTROL"]);
+        let mut store = MidiMappingStore::new();
+        store.load_from_config(&config, &here);
+        assert_eq!(store.mappings.len(), 1);
+        let bound = store.get(&MidiKey::CC(0, 0, 1)).map(String::as_str);
+        assert_eq!(bound, Some("ch/b/opacity"));
+        assert_eq!(store.waiting_for(), [("APC mini".to_string(), 2)]);
+
+        let saved = store.to_config(&here, &AutoMapEngine::new());
+        assert_eq!(
+            saved.mappings,
+            [
+                knob("APC mini", 7, "ch/a/opacity"),
+                knob("APC mini", 8, "ch/c/opacity"),
+                knob("nanoKONTROL", 1, "ch/b/opacity"),
+            ]
+        );
+        // Read again — the show opened again: they wait once.
+        store.load_from_config(&config, &here);
+        assert_eq!(store.waiting.len(), 2);
+        assert_eq!(store.to_config(&here, &AutoMapEngine::new()).mappings.len(), 3);
+        // The show opened with its controller plugged in: bound, none
+        // waiting any more.
+        let both = controllers(&["nanoKONTROL", "APC mini"]);
+        let mut plugged = store.clone();
+        plugged.load_from_config(&config, &both);
+        assert!(plugged.waiting.is_empty(), "{:?}", plugged.waiting);
+        assert_eq!(plugged.mappings.len(), 3);
+        let bound = plugged.get(&MidiKey::CC(1, 0, 7)).map(String::as_str);
+        assert_eq!(bound, Some("ch/a/opacity"));
+        // Cleared by the operator, they are gone, the waiting ones too.
+        store.clear_all();
+        assert!(store.to_config(&here, &AutoMapEngine::new()).mappings.is_empty());
+    }
+
+    /// A rescan numbers the controllers anew: each keeps its own mappings,
+    /// by name; one unplugged has its mappings wait, saved under its name,
+    /// and takes them again when it is found.
+    #[test]
+    fn a_rescan_gives_each_controller_its_own_mappings() {
+        let mut store = MidiMappingStore::new();
+        let first = controllers(&["APC mini", "nanoKONTROL"]);
+        store.set(MidiKey::CC(0, 0, 7), "apc".into());
+        store.set(MidiKey::Note(1, 2, 60), "nano".into());
+        let bound = |store: &MidiMappingStore, key: MidiKey| store.get(&key).cloned();
+
+        // Numbered the other way round.
+        let second = controllers(&["nanoKONTROL", "APC mini"]);
+        store.rebind(&names(&first), &second, |_| false);
+        assert_eq!(bound(&store, MidiKey::CC(1, 0, 7)).as_deref(), Some("apc"));
+        assert_eq!(bound(&store, MidiKey::Note(0, 2, 60)).as_deref(), Some("nano"));
+        assert_eq!(store.mappings.len(), 2);
+        assert!(store.waiting.is_empty());
+
+        // The APC unplugged: its mapping waits, and is saved under its name.
+        let third = controllers(&["nanoKONTROL"]);
+        store.rebind(&names(&second), &third, |_| false);
+        assert_eq!(store.mappings.len(), 1);
+        assert_eq!(bound(&store, MidiKey::Note(0, 2, 60)).as_deref(), Some("nano"));
+        assert_eq!(store.waiting, [knob("APC mini", 7, "apc")]);
+        let saved = store.to_config(&third, &AutoMapEngine::new());
+        let saved_names: Vec<&str> = saved.mappings.iter().map(|m| m.device_name.as_str()).collect();
+        assert_eq!(saved_names, ["APC mini", "nanoKONTROL"]);
+
+        // Plugged in again, and found: its mapping is its own again.
+        let fourth = controllers(&["APC mini", "nanoKONTROL"]);
+        store.rebind(&names(&third), &fourth, |_| false);
+        assert!(store.waiting.is_empty());
+        assert_eq!(bound(&store, MidiKey::CC(0, 0, 7)).as_deref(), Some("apc"));
+        assert_eq!(bound(&store, MidiKey::Note(1, 2, 60)).as_deref(), Some("nano"));
+    }
+
+    /// Two controllers alike keep each their own mappings: through a
+    /// rescan, and in the show's file — where the second says which of the
+    /// two it is, and the first, as ever, does not.
+    #[test]
+    fn two_controllers_alike_keep_each_their_own_mappings() {
+        let both = controllers(&["APC mini", "APC mini"]);
+        let mut store = MidiMappingStore::new();
+        store.set(MidiKey::CC(0, 0, 7), "first".into());
+        store.set(MidiKey::CC(1, 0, 7), "second".into());
+        let bound = |store: &MidiMappingStore, device| store.get(&MidiKey::CC(device, 0, 7)).cloned();
+        store.rebind(&names(&both), &both, |_| false);
+        assert_eq!(bound(&store, 0).as_deref(), Some("first"));
+        assert_eq!(bound(&store, 1).as_deref(), Some("second"));
+
+        let second = MidiMappingEntry {
+            device_nth: 1,
+            ..knob("APC mini", 7, "second")
+        };
+        let saved = store.to_config(&both, &AutoMapEngine::new());
+        assert_eq!(saved.mappings, [knob("APC mini", 7, "first"), second.clone()]);
+        let text = serde_json::to_string(&saved).unwrap();
+        assert_eq!(text.matches("device_nth").count(), 1, "{text}");
+        let read: MidiConfig = serde_json::from_str(&text).unwrap();
+        let mut again = MidiMappingStore::new();
+        again.load_from_config(&read, &both);
+        assert_eq!(bound(&again, 0).as_deref(), Some("first"));
+        assert_eq!(bound(&again, 1).as_deref(), Some("second"));
+
+        // One of the two unplugged: the second's mapping waits for it.
+        let one = controllers(&["APC mini"]);
+        store.rebind(&names(&both), &one, |_| false);
+        assert_eq!(bound(&store, 0).as_deref(), Some("first"));
+        assert_eq!(store.mappings.len(), 1);
+        assert_eq!(store.waiting, [second]);
+        assert_eq!(store.to_config(&one, &AutoMapEngine::new()).mappings, saved.mappings);
+    }
+
+    /// A mapping the save leaves out — a control its controller's auto-map
+    /// takes — goes with its controller through a rescan, and is let go
+    /// when the controller is gone: kept waiting, it would be saved.
+    #[test]
+    fn a_mapping_the_save_leaves_out_does_not_wait() {
+        let both = controllers(&["APC mini", "nanoKONTROL"]);
+        let the_apcs = |key: &MidiKey| key.device_id() == 0;
+        let mut store = MidiMappingStore::new();
+        store.set(MidiKey::CC(0, 0, 48), "left out".into());
+        store.set(MidiKey::CC(1, 0, 48), "by hand".into());
+        let turned = controllers(&["nanoKONTROL", "APC mini"]);
+        store.rebind(&names(&both), &turned, the_apcs);
+        assert_eq!(store.get(&MidiKey::CC(1, 0, 48)).map(String::as_str), Some("left out"));
+        assert_eq!(store.get(&MidiKey::CC(0, 0, 48)).map(String::as_str), Some("by hand"));
+
+        let the_apcs = |key: &MidiKey| key.device_id() == 1;
+        store.rebind(&names(&turned), &controllers(&["nanoKONTROL"]), the_apcs);
+        assert_eq!(store.mappings.len(), 1);
+        assert_eq!(store.get(&MidiKey::CC(0, 0, 48)).map(String::as_str), Some("by hand"));
+        assert!(store.waiting.is_empty(), "{:?}", store.waiting);
+    }
+
+    /// A control mapped while its old mapping waited is written once, as it
+    /// is mapped now.
+    #[test]
+    fn a_control_mapped_since_is_saved_as_it_is_mapped_now() {
+        let mut store = MidiMappingStore::new();
+        store.waiting = vec![knob("APC mini", 7, "old")];
+        let here = controllers(&["APC mini"]);
+        store.set(MidiKey::CC(0, 0, 7), "new".into());
+        let saved = store.to_config(&here, &AutoMapEngine::new());
+        assert_eq!(saved.mappings, [knob("APC mini", 7, "new")]);
+        store.rebind(&names(&here), &here, |_| false);
+        assert_eq!(store.get(&MidiKey::CC(0, 0, 7)).map(String::as_str), Some("new"));
+        assert!(store.waiting.is_empty());
+    }
+
+    /// The mappings are saved in one order, not the map's, which is another
+    /// each time: a show saved again unchanged is the same file.
+    #[test]
+    fn mappings_are_saved_in_one_order() {
+        let here = controllers(&["B", "A"]);
+        let saved: Vec<Vec<MidiMappingEntry>> = (0..4)
+            .map(|_| {
+                let mut store = MidiMappingStore::new();
+                for n in 0..40_u8 {
+                    store.set(MidiKey::CC(u32::from(n % 2), n % 3, n), format!("p{n}"));
+                }
+                store.to_config(&here, &AutoMapEngine::new()).mappings
+            })
+            .collect();
+        assert_eq!(saved[0].len(), 40);
+        assert!(saved.iter().all(|mappings| *mappings == saved[0]));
+        assert_eq!(saved[0][0].device_name, "A");
+        assert_eq!(saved[0][39].device_name, "B");
     }
 
     #[test]
@@ -1134,6 +1547,7 @@ mod tests {
             version: 1,
             mappings: vec![MidiMappingEntry {
                 device_name: "APC Mini".into(),
+                device_nth: 0,
                 msg_type: "cc".into(),
                 channel: 0,
                 number: 48,
@@ -1147,6 +1561,7 @@ mod tests {
     fn test_midi_config_validate_empty_device() {
         let entry = MidiMappingEntry {
             device_name: String::new(),
+            device_nth: 0,
             msg_type: "cc".into(),
             channel: 0,
             number: 0,
@@ -1162,6 +1577,7 @@ mod tests {
     fn test_midi_config_validate_bad_msg_type() {
         let entry = MidiMappingEntry {
             device_name: "dev".into(),
+            device_nth: 0,
             msg_type: "sysex".into(),
             channel: 0,
             number: 0,
@@ -1177,6 +1593,7 @@ mod tests {
     fn test_midi_config_validate_channel_out_of_range() {
         let entry = MidiMappingEntry {
             device_name: "dev".into(),
+            device_nth: 0,
             msg_type: "note".into(),
             channel: 16,
             number: 60,
@@ -1189,6 +1606,7 @@ mod tests {
     fn test_midi_config_validate_empty_param_path() {
         let entry = MidiMappingEntry {
             device_name: "dev".into(),
+            device_nth: 0,
             msg_type: "cc".into(),
             channel: 0,
             number: 0,

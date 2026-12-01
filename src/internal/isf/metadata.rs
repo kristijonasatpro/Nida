@@ -208,6 +208,28 @@ pub struct ISFPass {
     /// Float flag (use floating-point texture)
     #[serde(rename = "FLOAT")]
     pub float: Option<bool>,
+
+    /// Nida's own, for a filter on a layer: the target is not drawn by the
+    /// shader. It is the effect's input as its code values (sRGB), each
+    /// colour weighted by how solid it is, the input's own size — made by
+    /// the engine (see `copy_input_as_coded`, deck/effect.rs) for the shader
+    /// to filter with the GPU's own samples; what comes of the filter is to
+    /// be made light and its colour un-weighted again, as a layer holds it.
+    /// `WIDTH` and `HEIGHT` are not read. On an input or on Main, whose
+    /// pictures hold colour weighted already, the target is never made (a
+    /// single clear texel, as when skipped). With a `PERSISTENT` target
+    /// among the passes the copy, like every pass then, is of the input as
+    /// the frame before left it.
+    #[serde(rename = "CODED_INPUT", default, skip_serializing_if = "Option::is_none")]
+    pub coded_input: Option<bool>,
+
+    /// Nida's own, with `CODED_INPUT`: the settings at which the target is
+    /// not wanted — each a parameter's name and the value it has then (a
+    /// switch off 0, on 1). At all of them at once, and nothing modulating
+    /// the effect, the target is a single clear texel and nothing is drawn
+    /// for it. Not given, it is always wanted.
+    #[serde(rename = "SKIPPED_AT", default, skip_serializing_if = "Option::is_none")]
+    pub skipped_at: Option<std::collections::BTreeMap<String, f64>>,
 }
 
 /// Phase input mapping: which user parameter drives which phase accumulator

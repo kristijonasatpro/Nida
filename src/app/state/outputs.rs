@@ -17,6 +17,31 @@ const LOOK_FOR_DEVICE: std::time::Duration = std::time::Duration::from_secs(1);
 const DEVICE_MISSING_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl VardaApp {
+    /// For tests: an output of a size of its own — as the recording's, the
+    /// stream's and a Blackmagic output's are, where every other follows
+    /// the show's — that sends `source` to `target`, drawn each frame as a
+    /// running one is, with nothing behind it to take its frames. Its uuid.
+    #[doc(hidden)]
+    pub fn add_sized_output_for_test(
+        &mut self,
+        target: OutputTarget,
+        source: OutputSource,
+        (width, height): (u32, u32),
+    ) -> String {
+        let mut output = HeadlessOutput::new(
+            &self.context.device,
+            "Sized".into(),
+            source,
+            target,
+            width,
+            height,
+        );
+        output.active = true;
+        let uuid = output.uuid.clone();
+        self.output.outputs.push(UnifiedOutput::Headless(output));
+        uuid
+    }
+
     /// Set the output target for a windowed or headless output.
     pub fn cmd_set_output_target(&mut self, idx: usize, mut target: OutputTarget) -> CommandResult {
         // A Blackmagic output set to follow the show: in the format for its

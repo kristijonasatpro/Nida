@@ -124,6 +124,12 @@ pub struct SourceChain {
 }
 
 impl SourceChain {
+    /// Its processing as last set.
+    #[cfg(test)]
+    pub(super) fn settings(&self) -> SourceSettings {
+        self.settings
+    }
+
     pub fn configure(&mut self, settings: &SourceSettings) {
         let settings = SourceSettings {
             low_cut: settings.low_cut.sanitized(),

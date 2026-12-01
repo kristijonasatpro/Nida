@@ -142,6 +142,7 @@ mod tests {
             enabled: true,
             params: std::collections::HashMap::new(),
             mask: None,
+            carried: std::collections::BTreeSet::new(),
         }
     }
 

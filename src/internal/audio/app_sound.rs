@@ -53,6 +53,52 @@ pub fn owning_app(path: &str) -> Option<&str> {
     Some(&path[..end])
 }
 
+/// What a process's sound is listed under, given where its program is
+/// (`path`) and where the program of the process macOS holds responsible
+/// for it is (`responsible`, when that is another process).
+///
+/// A program in an app is that app's ([`owning_app`]). One outside any app
+/// that works for an app is the app's too: `WebKit` plays a page's sound in
+/// a helper of its own (`…/WebKit.framework/…/com.apple.WebKit.GPU`), one
+/// for each app that shows pages — Safari's, Mail's. Listed by itself it
+/// was "com.apple.WebKit.GPU", every app's together, under the name of
+/// whichever came first ("Nida Graphics and Media"), and Safari, picked as
+/// an input, was silent: its own process plays nothing (an operator's, 18
+/// November 2026). A tool run from a terminal is the terminal's, as macOS
+/// has it when it asks to use the microphone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListedUnder<'a> {
+    /// The app at this path.
+    App(&'a str),
+    /// A helper of this Nida's that is not a web talk's: Nida's own sound,
+    /// which is no input to it.
+    ThisNida,
+    /// No app: by the process's own bundle ID, as Core Audio has it.
+    Itself,
+}
+
+/// See [`ListedUnder`]. `this_nida_answers` says the process macOS holds
+/// responsible is this very Nida — by its number, not its app: another
+/// Nida started from the same app is another, and its pages' sound is its
+/// own (Codex).
+#[must_use]
+pub fn listed_under<'a>(
+    path: Option<&'a str>,
+    responsible: Option<&'a str>,
+    this_nida_answers: bool,
+) -> ListedUnder<'a> {
+    if let Some(app) = path.and_then(owning_app) {
+        return ListedUnder::App(app);
+    }
+    if this_nida_answers {
+        return ListedUnder::ThisNida;
+    }
+    match responsible.and_then(owning_app) {
+        Some(app) => ListedUnder::App(app),
+        None => ListedUnder::Itself,
+    }
+}
+
 /// The processes of this Nida's own web talks, by number, as its `WebKit`
 /// says them — each page's, and the one it plays their video and sound in:
 /// what is taken as web talks' sound, and nothing else (another app's
@@ -145,7 +191,7 @@ pub fn only_the_tap(channels: &[u32]) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{app_name, process_named, processes, Tap};
+pub use mac::{app_name, process_named, processes, responsible_process, Tap};
 
 #[cfg(not(target_os = "macos"))]
 pub use other::{app_name, process_named, processes, Tap};
@@ -334,16 +380,53 @@ mod mac {
         String::from_utf8(buffer).ok()
     }
 
+    /// `responsibility_get_pid_responsible_for_pid`: the process macOS
+    /// holds responsible for another — the app a helper works for; -1 when
+    /// it knows none. In libSystem, what the privacy prompts and Activity
+    /// Monitor go by — and no part of what Apple promises to keep, so it is
+    /// looked up as Nida runs, not linked: gone from some macOS to come,
+    /// Nida starts all the same and lists a helper by itself, as before.
+    fn who_answers() -> Option<unsafe extern "C" fn(libc::pid_t) -> libc::pid_t> {
+        static FOUND: std::sync::OnceLock<Option<unsafe extern "C" fn(libc::pid_t) -> libc::pid_t>> =
+            std::sync::OnceLock::new();
+        *FOUND.get_or_init(|| {
+            // SAFETY: looked up by name among what is loaded; a null answer
+            // is no function, and the symbol, where it is, has this shape.
+            unsafe {
+                let found = libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    c"responsibility_get_pid_responsible_for_pid".as_ptr(),
+                );
+                (!found.is_null()).then(|| {
+                    std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(libc::pid_t) -> libc::pid_t,
+                    >(found)
+                })
+            }
+        })
+    }
+
+    /// The process macOS holds responsible for `pid` — itself, when it
+    /// answers for itself; none when macOS knows none (a system service).
+    pub fn responsible_process(pid: i32) -> Option<i32> {
+        let ask = who_answers()?;
+        // SAFETY: takes a process's number and gives one, or -1.
+        let responsible = unsafe { ask(pid) };
+        (responsible > 0).then_some(responsible)
+    }
+
     /// The bundle ID of the app bundle at `path`.
     fn bundle_id_at(path: &str) -> Option<String> {
         let bundle = NSBundle::bundleWithPath(&NSString::from_str(path))?;
         bundle.bundleIdentifier().map(|id| id.to_string())
     }
 
-    /// Every process Core Audio knows — Nida itself left out — as (its audio
-    /// object, the bundle ID of the app it belongs to, making sound now). A
-    /// helper is its app's (see [`owning_app`]); a process outside any app
-    /// goes by its own bundle ID.
+    /// Every process Core Audio knows — Nida itself left out, and its
+    /// helpers that are no web talk's — as (its audio object, the bundle ID
+    /// of the app it belongs to, making sound now). A helper is its app's,
+    /// in the app or working for it (see [`super::listed_under`]); a process
+    /// of no app goes by its own bundle ID.
     pub fn processes() -> Vec<(AudioObjectID, String, bool)> {
         autoreleasepool(|_| {
             let own = i32::try_from(std::process::id()).unwrap_or(-1);
@@ -368,10 +451,23 @@ mod mac {
                 let app = if super::is_web_talks(pid, path.as_deref(), super::process_birth(pid)) {
                     super::WEB_TALKS.to_string()
                 } else {
-                    path.as_deref()
-                        .and_then(owning_app)
-                        .and_then(bundle_id_at)
-                        .unwrap_or(own_id)
+                    // Asked of macOS only for a program outside any app.
+                    let responsible = if path.as_deref().and_then(owning_app).is_none() {
+                        responsible_process(pid).filter(|responsible| *responsible != pid)
+                    } else {
+                        None
+                    };
+                    let this_nida_answers = responsible == Some(own);
+                    let responsible = responsible.and_then(executable);
+                    match super::listed_under(
+                        path.as_deref(),
+                        responsible.as_deref(),
+                        this_nida_answers,
+                    ) {
+                        super::ListedUnder::App(app) => bundle_id_at(app).unwrap_or(own_id),
+                        super::ListedUnder::ThisNida => return None,
+                        super::ListedUnder::Itself => own_id,
+                    }
                 };
                 let playing = read(
                     process,
@@ -435,7 +531,21 @@ mod mac {
         autoreleasepool(|_| {
             let id = NSString::from_str(bundle_id);
             let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
-            apps.firstObject()
+            // Named by one that is an app. A helper in no app — what is
+            // still listed by itself — calls itself after the app it works
+            // for ("Nida Graphics and Media", of every app's WebKit): its
+            // bundle ID says what it is.
+            apps.iter()
+                .find(|app| {
+                    // By its program, or its bundle where macOS gives no
+                    // program for it (Codex).
+                    let program = app.executableURL().and_then(|at| at.path());
+                    let bundle = app.bundleURL().and_then(|at| at.path());
+                    [program, bundle]
+                        .into_iter()
+                        .flatten()
+                        .any(|at| owning_app(&at.to_string()).is_some())
+                })
                 .and_then(|app| app.localizedName())
                 .map_or_else(|| bundle_id.to_string(), |name| name.to_string())
         })
@@ -708,9 +818,76 @@ mod tests {
         assert!(!super::process_named("no-such-program-nida"));
     }
     use super::{
-        apps_of, device_name, is_web_talks, is_webkit_helper, only_the_tap, owning_app,
-        process_birth, set_web_talk_pids,
+        apps_of, device_name, is_web_talks, is_webkit_helper, listed_under, only_the_tap,
+        owning_app, process_birth, set_web_talk_pids, ListedUnder,
     };
+
+    /// A program outside any app that works for an app is listed under that
+    /// app: `WebKit`'s helper that plays Safari's pages' sound is Safari's.
+    /// Listed by itself it was every app's `WebKit` together, and Safari,
+    /// picked as an input, was silent.
+    #[test]
+    fn a_helper_outside_any_app_is_the_app_it_works_for() {
+        let gpu = "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU";
+        let safari = "/Applications/Safari.app/Contents/MacOS/Safari";
+        assert_eq!(
+            listed_under(Some(gpu), Some(safari), false),
+            ListedUnder::App("/Applications/Safari.app")
+        );
+        // A program in an app is that app's, whoever answers for it — this
+        // Nida included.
+        let helper = "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper";
+        for this_nida_answers in [false, true] {
+            assert_eq!(
+                listed_under(Some(helper), Some(safari), this_nida_answers),
+                ListedUnder::App("/Applications/Google Chrome.app")
+            );
+        }
+        // A helper this very Nida answers for, and no web talk's, is Nida's
+        // own sound: no input to it — whether Nida runs from an app or not.
+        let nida = "/Applications/Nida.app/Contents/MacOS/nida";
+        assert_eq!(listed_under(Some(gpu), Some(nida), true), ListedUnder::ThisNida);
+        let built = "/Users/kj/varda/target/release/varda";
+        assert_eq!(listed_under(Some(gpu), Some(built), true), ListedUnder::ThisNida);
+        // Another Nida's is that Nida's — started from the same app too:
+        // told apart by which process answers, not by the app (Codex).
+        assert_eq!(
+            listed_under(Some(gpu), Some(nida), false),
+            ListedUnder::App("/Applications/Nida.app")
+        );
+        // A tool run from a terminal is the terminal's.
+        let terminal = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal";
+        assert_eq!(
+            listed_under(Some("/usr/bin/afplay"), Some(terminal), false),
+            ListedUnder::App("/System/Applications/Utilities/Terminal.app")
+        );
+        // No app answers for it — a service of the system's, another
+        // Nida run from no app and its helper, a process macOS cannot name:
+        // by its own bundle ID, as before.
+        assert_eq!(listed_under(Some("/usr/sbin/coreaudiod"), None, false), ListedUnder::Itself);
+        assert_eq!(listed_under(Some(gpu), Some(built), false), ListedUnder::Itself);
+        assert_eq!(listed_under(Some(gpu), None, false), ListedUnder::Itself);
+        assert_eq!(listed_under(None, None, false), ListedUnder::Itself);
+    }
+
+    /// macOS says which process answers for another: a program this test
+    /// starts is answered for by whoever answers for the test.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_says_who_answers_for_a_process() {
+        let me = i32::try_from(std::process::id()).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("sleep starts");
+        let childs = super::responsible_process(i32::try_from(child.id()).unwrap());
+        let mine = super::responsible_process(me);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(mine.is_some(), "this test has one, itself if no other");
+        assert_eq!(childs, mine);
+        assert_eq!(super::responsible_process(-5), None);
+    }
 
     /// A process's start is told, and is its own: this test's process has
     /// one, and it stays the same.

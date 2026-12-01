@@ -506,6 +506,13 @@ impl ControllerLedManager {
         }
     }
 
+    /// Forget every device: after a scan, which numbers the controllers
+    /// anew, a number is another controller's. [`Self::sync_devices`]
+    /// tracks them again.
+    pub fn forget_devices(&mut self) {
+        self.device_leds.clear();
+    }
+
     /// Sync tracked devices with the device manager. Call after rescan.
     pub fn sync_devices(&mut self, mgr: &MidiDeviceManager) {
         // Add new devices that have profiles

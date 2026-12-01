@@ -148,7 +148,52 @@ streams.
   sound…**); it has nothing to see, so it can sit on any channel as a layer.
 - **NDI sources** — an NDI input's sound appears by itself, named after the
   source, with Audio Auto on like a clip's. It is held about 60 ms deep, since
-  NDI sends sound a video frame at a time.
+  NDI sends sound a video frame at a time. A stream input's sound (SRT, RTMP,
+  HLS) and a capture card's own arrive the same way.
+  - **One source, one strip**, as in vMix, however many inputs show it:
+    duplicate an input, or add the same source again, and no second strip
+    appears — the strip's name says on hover which other inputs show it — and
+    with Audio Auto its sound is on while any of them is on air where its
+    **On air on** looks, whole through a fade from one to another. The strip
+    appears when the source's sound first arrives, and is the source's (an
+    NDI source's by its name, a stream's by its address): remove an input
+    and it stays as it was set — level, sends, Audio Auto — while another
+    shows the source. Its level, sends and Audio Auto are found again when
+    the source is added anew in the show — switched **Off**:
+    a source added to a show is never heard the moment it is added (Audio
+    Auto switches it on as it goes on air; without it, you do). Each show
+    keeps its own strip for a source: open another show and the source is
+    as that show saved it — or, if that show never had its sound, new
+    sound there, as the show starts new live sound. Till the new show's
+    picture is up, it goes on sounding as it was. An input
+    brought back by Undo is On or Off as it was, and so is a show's own
+    source when its sound first comes after the show is opened. Opening a
+    show saved when every input had a strip of its own, the first input's
+    becomes the source's — once. Where its inputs' strips were not set
+    alike — a level, a send, the balance, Audio Auto, On, a gate, anything
+    that changes what is heard — the source's strip starts **Off and
+    without Audio Auto**, and Nida says which sources: one input's setting
+    must not speak for another's. Set each as you want it, once, and save.
+    (A stream on several inputs likewise where one of them had no strip
+    yet: that Nida played a stream through one of its inputs, and the show
+    does not say which.)
+    Over the API such a strip is
+    `audio_mix.sources[].uuid` (`live-…`); a UUID of an input showing the
+    source finds it too. A command for the strip that arrives in the same
+    instant as one that adds, removes or brings back an input of its
+    source, or opens a show — before the mixer has looked at the inputs
+    again, a frame later — is refused (`unavailable`): send it again. A capture card's own sound
+    is its first input's strip, as before.
+  - **+ Input → Audio Auto for new NDI, stream and capture sound** (in such
+    a strip's ⚙ too) is the show's choice for sound that arrives with a live
+    input.
+    Ticked, it starts with Audio Auto. Unticked, it starts off and without
+    Audio Auto, yours to switch on: for a show that has that sound another
+    way already — a Teams or Zoom call taken with **App sound**, whose
+    people also arrive one by one over NDI. Each one's NDI sound beside the
+    app's would be heard twice, a moment apart. It is saved with the show;
+    strips already there — a source's from an earlier show too — keep
+    their setting: turn Audio Auto off on those once, and it stays off.
 - **Inputs** — a microphone, a line input, a USB mixer's return. Click
   **+ Input**, pick the device, then **Stereo 1-2** or **Mono N** (a lectern
   mic on input 2 of a USB interface is **Mono 2**), or use **Add Input →
@@ -202,7 +247,8 @@ releases it as the clip leaves. During a fade the sound fades with the
 picture. The button can still be pressed by hand in between: turn a clip off
 while it is on air and it stays off until it next leaves and comes back.
 
-Audio Auto is on for every new clip. In a clip's ⚙ (or its Input Settings),
+Audio Auto is on for every new clip — and for sound that arrives with a live
+input, unless the show has that start off (see [Inputs](#inputs)). In a clip's ⚙ (or its Input Settings),
 **On air on** says where it looks: **Main or any bus** (the default), **Main**
 only, or one bus. Turn Audio Auto off and the **On** button is yours alone.
 
@@ -225,7 +271,9 @@ rename is not undone by Undo — rename it back. Each bus strip has its fader, m
   outputs 1-2 on a two-output interface — rather than on one side; hover
   the **⚠** to see where it plays. A device that is unplugged shows **⚠** and
   is reconnected automatically (hover: why it would not open). After
-  plugging a device in, click **Rescan** to see it in the list.
+  plugging a device in, click **Rescan** to see it in the list. A bus stays
+  on the device chosen here whatever the Mac's own output (System Settings →
+  Sound) is set to or changed to — also when that is the same device.
 - **Live** — for the room's speakers and stage monitors (see
   [Live: the room's speakers](#live-the-rooms-speakers) below). Offered once
   the bus plays on a device.

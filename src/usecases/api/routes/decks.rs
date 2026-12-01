@@ -340,13 +340,17 @@ pub struct AddScreenCaptureDeckBody {
 pub enum TapSourceBody {
     MasterProgram,
     Channel { uuid: String },
+    /// A bus's program as it is shown — a fade in flight and what is drawn
+    /// over the bus included — at the bus's own region size, a frame late.
+    Bus { uuid: String },
 }
 
 impl From<TapSourceBody> for crate::scene::TapSourceConfig {
     fn from(b: TapSourceBody) -> Self {
         match b {
             TapSourceBody::MasterProgram => Self::MasterProgram,
-            TapSourceBody::Channel { uuid } => Self::Channel { uuid },
+            TapSourceBody::Channel { uuid } => Self::of_a_channel_as_written(uuid),
+            TapSourceBody::Bus { uuid } => Self::Bus { uuid },
         }
     }
 }
@@ -1386,5 +1390,39 @@ pub async fn release_analyzer(
     {
         Ok(r) => command_response(r),
         Err(msg) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tap_source_tests {
+    use super::TapSourceRequestBody;
+    use crate::scene::TapSourceConfig;
+
+    /// What the API takes for a layer's tap source, each kind as it is
+    /// sent: the master, a channel, a bus — and a bus as a show's file has
+    /// it (a channel's UUID that says `bus:`), which no channel is.
+    #[test]
+    fn a_tap_source_is_taken_as_the_api_names_it() {
+        let taken = |json: &str| -> TapSourceConfig {
+            let body: TapSourceRequestBody = serde_json::from_str(json).expect("a tap source");
+            body.source.into()
+        };
+        assert_eq!(
+            taken(r#"{"source": {"kind": "master_program"}}"#),
+            TapSourceConfig::MasterProgram
+        );
+        assert_eq!(
+            taken(r#"{"source": {"kind": "channel", "uuid": "c1"}}"#),
+            TapSourceConfig::Channel { uuid: "c1".into() }
+        );
+        assert_eq!(
+            taken(r#"{"source": {"kind": "bus", "uuid": "b1"}}"#),
+            TapSourceConfig::Bus { uuid: "b1".into() }
+        );
+        assert_eq!(
+            taken(r#"{"source": {"kind": "channel", "uuid": "bus:b1"}}"#),
+            TapSourceConfig::Bus { uuid: "b1".into() }
+        );
+        assert!(serde_json::from_str::<TapSourceRequestBody>(r#"{"source": {"kind": "bus"}}"#).is_err());
     }
 }

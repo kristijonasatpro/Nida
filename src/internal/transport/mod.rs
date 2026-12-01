@@ -423,6 +423,24 @@ impl Transport {
         }
     }
 
+    /// As before it ever ran: stopped at zero, the arrangement with no say
+    /// — for a show put in the place of the one before, whose place and
+    /// whose having run are not its own. What it follows, how it counts
+    /// frames and where it loops stay; a timecode master it follows says
+    /// where it is again with its next frame.
+    ///
+    /// Its clock starts with the next frame: the time the show took to open
+    /// is not played, should Play be asked before that frame (Codex).
+    pub fn start_over(&mut self) {
+        self.position = 0.0;
+        self.running = false;
+        self.has_run = false;
+        self.rate = 1.0;
+        self.freewheeling = false;
+        self.pending_discontinuity = true;
+        self.last_update = None;
+    }
+
     /// Jump to an absolute position.
     ///
     /// # Errors
@@ -567,6 +585,80 @@ mod tests {
         assert!((t.position() - 1.0).abs() < 1e-9);
         assert!(t.has_run());
         assert_eq!(t.status(), TransportStatus::Running);
+    }
+
+    /// Started over, it is as it was before it ran — and says it jumped —
+    /// with what it was set up as: its loop, its frame rate, its source.
+    #[test]
+    fn started_over_it_is_as_before_it_ran() {
+        let mut t = Transport::new();
+        t.set_loop_region(Some(loop_region(10.0, 20.0)));
+        t.set_timecode_rate(TimecodeRate::Fps25);
+        t.play().expect("internal play");
+        for _ in 0..90 {
+            t.tick(FRAME);
+        }
+        assert!(t.has_run() && t.position() > 1.0);
+
+        t.start_over();
+        assert_eq!(t.position(), 0.0);
+        assert!(!t.running());
+        assert!(!t.has_run());
+        assert_eq!(t.status(), TransportStatus::Idle);
+        assert!(t.sample().is_none(), "nothing follows it until it runs");
+        assert!(t.discontinuity(), "a jump, to whatever reads the place");
+        assert_eq!(t.loop_region(), Some(loop_region(10.0, 20.0)));
+        assert_eq!(t.timecode_rate(), TimecodeRate::Fps25);
+        for _ in 0..60 {
+            t.tick(FRAME);
+        }
+        assert_eq!(t.position(), 0.0, "it does not run by itself");
+
+        // Following a master that coasts at half speed: it waits for the
+        // master again, at its own speed until the master says another.
+        t.set_source(TransportSource::Timecode);
+        t.chase(Chase {
+            position: 3600.0,
+            running: true,
+            discontinuity: false,
+            freewheeling: true,
+            speed: 0.5,
+        });
+        assert_eq!(t.status(), TransportStatus::Freewheeling);
+        t.start_over();
+        assert_eq!(t.status(), TransportStatus::WaitingForSignal);
+        assert_eq!(t.source(), TransportSource::Timecode, "what it follows stays");
+        assert_eq!(t.rate(), 1.0);
+        t.chase(Chase {
+            position: 3601.0,
+            running: true,
+            discontinuity: false,
+            freewheeling: false,
+            speed: 1.0,
+        });
+        assert_eq!(t.status(), TransportStatus::Running, "not coasting still");
+        assert_eq!(t.position(), 3601.0, "where the master says");
+    }
+
+    /// Played as soon as it is started over — before a frame has been drawn
+    /// — it plays from zero: the seconds the show took to open are not
+    /// played in one step, past whatever the show begins with.
+    #[test]
+    fn the_time_a_show_took_to_open_is_not_played() {
+        let second = std::time::Duration::from_secs(1);
+        let begun = std::time::Instant::now();
+        let mut t = Transport::new();
+        t.update_at(begun);
+        t.play().expect("internal play");
+        t.update_at(begun + second);
+        assert!((t.position() - 1.0).abs() < 1e-9);
+
+        t.start_over();
+        t.play().expect("internal play");
+        t.update_at(begun + 6 * second);
+        assert_eq!(t.position(), 0.0, "five seconds opening the show");
+        t.update_at(begun + 7 * second);
+        assert!((t.position() - 1.0).abs() < 1e-9, "then it plays");
     }
 
     #[test]

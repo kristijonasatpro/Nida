@@ -84,9 +84,20 @@ pub struct PlaybackState {
     pub duration: f64,
     /// Video frame rate.
     pub frame_rate: f64,
-    /// Set to true for one frame when playback reaches the out-point/EOF.
-    /// Used by auto-transition `ClipEnd` trigger. Cleared each frame before advance.
+    /// Set to true for one tick when playback reaches the out-point/EOF.
+    /// Cleared each tick before advance: a reader that must not miss an end
+    /// counts [`Self::ends`] instead.
     pub reached_end: bool,
+    /// How far past its out-point the playhead had run, seconds, at the
+    /// tick a loop last went round (see [`VideoPlayer::round_begun_ahead`]).
+    overshot: f64,
+    /// How many ticks the playhead has reached its end at — the out-point,
+    /// the end of the file: one a loop, one for a clip that stops there,
+    /// one a tick for one held there. A reader waiting for the clip's end
+    /// knows it has come once this has moved on, whenever it looks:
+    /// `reached_end` stands for the one tick, and a look a moment after it
+    /// — the next tick called by the very frame that looks — found nothing.
+    pub ends: u64,
     /// How many times the playhead has been sent somewhere — a seek asked
     /// for (done or failed), or a loop going round: a reader that asked for
     /// one knows it has been dealt with once this has moved on.
@@ -119,6 +130,11 @@ pub struct PlaybackState {
     /// opens paused shows nothing until it is played. Set by whoever opens it
     /// paused or seeks it.
     pub show_frame: bool,
+    /// The time between the ticks that move the playhead on, seconds, as
+    /// whoever ticks it says: the show's frames, when they call the decode
+    /// thread, or the thread's own clock. Zero while nobody has said: a
+    /// frame of the clip's own.
+    pub ticks_every: f64,
 }
 
 impl PlaybackState {
@@ -136,6 +152,8 @@ impl PlaybackState {
             duration,
             frame_rate,
             reached_end: false,
+            overshot: 0.0,
+            ends: 0,
             seeks: 0,
             last_advance: std::time::Instant::now(),
             frame_accumulator: 0.0,
@@ -146,6 +164,29 @@ impl PlaybackState {
             modulation: modulation::PlaybackModulation::default(),
             applied_position_offset: 0.0,
             show_frame: false,
+            ticks_every: 0.0,
+        }
+    }
+
+    /// Whether the playhead moves on by the clock alone: playing, no
+    /// transport chased, no modulator placing it, not held at its
+    /// out-point. One that something else places, or that stands, is shown
+    /// the frame nearest it (see `VideoPlayer::due`).
+    fn runs_by_itself(&self) -> bool {
+        let out = self.effective_out();
+        self.playing
+            && !self.chasing
+            && self.modulation.position == modulation::PositionTarget::Free
+            && !(out > 0.0 && self.position >= out)
+    }
+
+    /// How far a tick moves the playhead, in the clip's frames; a frame at
+    /// the most.
+    fn tick_step(&self) -> f64 {
+        if self.ticks_every > 0.0 {
+            (self.ticks_every * self.effective_speed().abs() * self.frame_rate).min(1.0)
+        } else {
+            1.0
         }
     }
 
@@ -178,9 +219,14 @@ impl PlaybackState {
     /// Advance playback position using real wall-clock time.
     /// Returns how many video frames to decode and whether a seek is needed.
     pub fn advance_frame(&mut self) -> AdvanceResult {
+        self.advance_at(std::time::Instant::now())
+    }
+
+    /// [`Self::advance_frame`], the time being `now`.
+    fn advance_at(&mut self, now: std::time::Instant) -> AdvanceResult {
         self.reached_end = false;
         if !self.playing {
-            self.last_advance = std::time::Instant::now();
+            self.last_advance = now;
             self.chasing = false;
             if std::mem::take(&mut self.show_frame) {
                 return AdvanceResult {
@@ -201,7 +247,6 @@ impl PlaybackState {
         self.chasing = false;
         self.last_transport_position = None;
 
-        let now = std::time::Instant::now();
         let wall_dt = now.duration_since(self.last_advance).as_secs_f64();
         self.last_advance = now;
         // Clamp dt to avoid huge jumps after pauses/stalls
@@ -246,9 +291,11 @@ impl PlaybackState {
 
         if self.position >= out_pt {
             self.reached_end = true;
+            self.ends = self.ends.wrapping_add(1);
             self.frame_accumulator = 0.0;
             match self.loop_mode {
                 LoopMode::Loop => {
+                    self.overshot = (self.position - out_pt).max(0.0);
                     self.position = in_pt;
                     return AdvanceResult {
                         needs_seek: true,
@@ -448,6 +495,9 @@ impl PlaybackState {
         self.position = step.position;
         let out_pt = self.effective_out();
         self.reached_end = self.position >= out_pt - (0.5 / self.frame_rate);
+        if self.reached_end {
+            self.ends = self.ends.wrapping_add(1);
+        }
 
         if step.needs_seek || going_back {
             self.frame_accumulator = 0.0;
@@ -552,6 +602,9 @@ pub enum VideoCommand {
     SetOutPoint(f64),
     ClearInOutPoints,
     SetTransportSync(DeckTransportSync),
+    /// The show has drawn a frame with this clip in it: the decode thread
+    /// works now, for the show's next one (see [`VideoDecodeHandle::drawn`]).
+    Drawn,
     Stop,
 }
 
@@ -587,6 +640,8 @@ pub struct PlaybackSnapshot {
     pub out_point: f64,
     pub reverse: bool,
     pub reached_end: bool,
+    /// See [`PlaybackState::ends`].
+    pub ends: u64,
     /// See [`PlaybackState::seeks`].
     pub seeks: u64,
     pub frame_rate: f64,
@@ -621,6 +676,7 @@ impl PlaybackSnapshot {
             out_point: 0.0,
             reverse: false,
             reached_end: false,
+            ends: 0,
             seeks: 0,
             frame_rate: 30.0,
             pingpong_cache_truncated: false,
@@ -655,6 +711,7 @@ impl PlaybackSnapshot {
             out_point: ps.out_point,
             reverse: ps.reverse,
             reached_end: ps.reached_end,
+            ends: ps.ends,
             seeks: ps.seeks,
             frame_rate: ps.frame_rate,
             pingpong_cache_truncated: false,
@@ -687,6 +744,27 @@ impl PlaybackSnapshot {
 pub struct DecodeInboxes {
     pub chase: ChaseInbox,
     pub modulation: modulation::PlaybackModulationInbox,
+    /// A [`VideoCommand::Drawn`] is on its way to the thread: no second one
+    /// is sent behind it (see [`VideoDecodeHandle::drawn`]).
+    pub drawn: AtomicBool,
+    /// The time between the last two draws, microseconds; zero before the
+    /// second. As the show made them, not as the thread got round to them.
+    draws_apart: std::sync::atomic::AtomicU64,
+    /// When the show last drew a frame with the clip in it, for the above.
+    last_drawn: Mutex<Option<std::time::Instant>>,
+    /// How many draws have called (tests).
+    #[cfg(test)]
+    calls: std::sync::atomic::AtomicU64,
+}
+
+impl DecodeInboxes {
+    /// The time between the last two draws, once there were two.
+    fn draws_apart(&self) -> Option<std::time::Duration> {
+        match self.draws_apart.load(Ordering::Relaxed) {
+            0 => None,
+            micros => Some(std::time::Duration::from_micros(micros)),
+        }
+    }
 }
 
 /// What a decode thread drives: a playhead that hands out RGBA frames — a
@@ -717,6 +795,16 @@ pub trait FramePlayer: Send {
     fn hardware_decode(&self) -> bool {
         false
     }
+    /// Get a frame after the one shown ready, once that one is handed over
+    /// (see [`VideoPlayer::look_ahead`]): whether there is another to get
+    /// ready after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if decoding fails.
+    fn look_ahead(&mut self) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 impl FramePlayer for VideoPlayer {
@@ -743,6 +831,9 @@ impl FramePlayer for VideoPlayer {
     }
     fn hardware_decode(&self) -> bool {
         VideoPlayer::hardware_decode(self)
+    }
+    fn look_ahead(&mut self) -> Result<bool> {
+        VideoPlayer::look_ahead(self)
     }
 }
 
@@ -941,6 +1032,42 @@ impl VideoDecodeHandle {
         }
     }
 
+    /// The show has drawn a frame with this clip in it, and taken what frame
+    /// was there: the decode thread makes the clip's next frame now, so that
+    /// it is there, whole, as the show's next frame is drawn. (Not for a
+    /// HAP clip: its thread keeps a clock of its own, as it did.)
+    ///
+    /// Left to a clock of its own, the thread handed its frames over at any
+    /// moment of the show's frame — and where that fell near the moment the
+    /// show takes one, some came just before it and some just after: one
+    /// draw found nothing new and showed the frame before again, and the
+    /// next found a frame already replaced by the one after it. The two
+    /// clocks drift past each other over an hour or two: a 60 fps clip on a
+    /// 60 fps show had up to three frames in ten shown twice, and as many
+    /// never, for twenty minutes at a time, and none at all in between
+    /// (a two-hour recording, 2026-11-30).
+    ///
+    /// Says whether it called: not while a call before it still waits for
+    /// the thread — one held up reading its file is left one call, not one
+    /// for every frame the show drew meanwhile.
+    pub fn drawn(&self) -> bool {
+        #[cfg(test)]
+        self.inboxes.calls.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::Instant::now();
+        if let Ok(mut last) = self.inboxes.last_drawn.lock() {
+            if let Some(before) = last.replace(now) {
+                let apart = now.duration_since(before).as_micros().max(1);
+                let apart = u64::try_from(apart).unwrap_or(u64::MAX);
+                self.inboxes.draws_apart.store(apart, Ordering::Relaxed);
+            }
+        }
+        let calls = !self.inboxes.drawn.swap(true, Ordering::AcqRel);
+        if calls {
+            self.send(VideoCommand::Drawn);
+        }
+        calls
+    }
+
     /// Whether decoding is currently suspended.
     pub fn is_suspended(&self) -> bool {
         self.suspended.load(Ordering::Relaxed)
@@ -951,6 +1078,18 @@ impl VideoDecodeHandle {
     /// so its buffer is reused instead of freed.
     pub fn take_frame(&self) -> Option<DecodedFrame> {
         self.frame_data.lock().ok()?.take()
+    }
+
+    /// How many draws have called the decoder (tests).
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> u64 {
+        self.inboxes.calls.load(Ordering::Relaxed)
+    }
+
+    /// Whether a frame waits to be taken (tests).
+    #[cfg(test)]
+    fn waiting(&self) -> bool {
+        self.frame_data.lock().is_ok_and(|slot| slot.is_some())
     }
 
     /// Return a consumed frame's buffers to the pool for reuse by the decode
@@ -1074,7 +1213,8 @@ fn apply_command(ps: &mut PlaybackState, cmd: &VideoCommand) {
             ps.suspended = *s;
         }
         // Seek is handled specially by the thread loop (calls seek_and_reset / seek)
-        VideoCommand::Seek(_) | VideoCommand::Stop => {}
+        // A draw calls the thread to work, and changes nothing of the clip's.
+        VideoCommand::Seek(_) | VideoCommand::Stop | VideoCommand::Drawn => {}
         VideoCommand::SetSpeed(s) => ps.speed = *s,
         VideoCommand::SetLoopMode(m) => ps.loop_mode = *m,
         VideoCommand::SetInPoint(s) => {
@@ -1128,6 +1268,84 @@ fn pool_return(pool: &Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) {
 /// If a decode overruns its slot the schedule restarts from now rather than
 /// accumulating a backlog of already-late deadlines, which would burn through
 /// several frames at full speed to "catch up".
+/// The time between the show's frames, as the renderer says it presents
+/// them; a clip's own `interval` while it has not said.
+fn show_period(interval: std::time::Duration, output_fps: &AtomicU32) -> std::time::Duration {
+    match output_fps.load(Ordering::Relaxed) {
+        0 => interval,
+        fps => std::time::Duration::from_secs_f64(1.0 / f64::from(fps)),
+    }
+}
+
+/// How many of the show's frames a decode thread's own clock stands back
+/// after a draw has called it (see [`called_by_a_draw`]).
+const STANDS_BACK: u32 = 2;
+
+/// The longest a decode thread goes between two ticks of a clip that is not
+/// suspended: a little under the tenth of a second that
+/// `PlaybackState::advance_frame` counts a tick as at the most — past it the
+/// playhead loses the rest, and the clip runs slow against its sound. So its
+/// own clock stands back no longer than this for a show that draws slowly,
+/// and ticks no slower than this for a clip of few frames a second (one of
+/// five, ticked five times a second, ran at half its speed).
+const TICKS_APART_AT_MOST: std::time::Duration = std::time::Duration::from_millis(90);
+
+/// [`wake_interval`] for a thread whose player's playhead moves by the ticks:
+/// never longer than [`TICKS_APART_AT_MOST`] while it runs.
+fn tick_interval(suspended: bool, video_fps: f64, output_fps: &AtomicU32) -> std::time::Duration {
+    let interval = wake_interval(suspended, video_fps, output_fps);
+    if suspended {
+        interval
+    } else {
+        interval.min(TICKS_APART_AT_MOST)
+    }
+}
+
+/// How long a thread whose player's playhead moves by the ticks waits for
+/// its next: to its clock's next tick, and while it runs never to later
+/// than [`TICKS_APART_AT_MOST`] from where the last tick began, `since` ago
+/// — a command that woke it between two ticks has the clock's next one a
+/// tick further off, and the tick's own work is time gone as well.
+fn wait_for_a_tick(
+    next_frame_at: &mut std::time::Instant,
+    interval: std::time::Duration,
+    suspended: bool,
+    since: std::time::Duration,
+) -> std::time::Duration {
+    let wait = wait_for_next_frame(next_frame_at, interval);
+    if suspended {
+        wait
+    } else {
+        wait.min(TICKS_APART_AT_MOST.saturating_sub(since))
+    }
+}
+
+/// The show drew a frame and calls the thread to work at `now` (see
+/// [`VideoDecodeHandle::drawn`]): its own clock stands back, to work again
+/// only if the show's next frames do not call — a clip nothing draws for a
+/// while still keeps its place by it. Two of the show's frames, as far
+/// apart as they come: `period` as the renderer says it, or `since_last`,
+/// the time between this draw and the one before, where the show draws
+/// slower than it says (a show at 25 that says 60 had the clock tick 7 ms
+/// before each draw, its frame handed over as the draw took one) — and no
+/// longer than [`TICKS_APART_AT_MOST`]: a show slower than that is not
+/// waited for, the clock ticks between its draws.
+///
+/// Gives back the time between the thread's ticks while the show calls
+/// them: the show's `period`.
+fn called_by_a_draw(
+    next_frame_at: &mut std::time::Instant,
+    now: std::time::Instant,
+    period: std::time::Duration,
+    since_last: Option<std::time::Duration>,
+    inboxes: &DecodeInboxes,
+) -> std::time::Duration {
+    inboxes.drawn.store(false, Ordering::Release);
+    let apart = since_last.map_or(period, |apart| apart.max(period));
+    *next_frame_at = now + (apart * STANDS_BACK).min(TICKS_APART_AT_MOST);
+    period
+}
+
 /// The interval a decode thread should run at: the source's own rate, bounded
 /// by the rate the renderer can present (0 = uncapped).
 ///
@@ -1189,9 +1407,14 @@ fn video_decode_thread<P: FramePlayer>(
     output_fps: &AtomicU32,
     inboxes: &DecodeInboxes,
 ) {
-    let mut interval = decode_interval(fps, output_fps);
+    let mut interval = tick_interval(false, fps, output_fps);
     let mut next_frame_at = std::time::Instant::now() + interval;
     let mut was_suspended = false;
+    // The time between ticks: the thread's own, until the show's frames
+    // call it (see `called_by_a_draw`).
+    let mut every = interval;
+    // A draw has called (see `VideoDecodeHandle::drawn`): this tick is its.
+    let mut called = false;
 
     while !stop_flag.load(Ordering::Acquire) {
         // Drain all pending commands
@@ -1203,7 +1426,22 @@ fn video_decode_thread<P: FramePlayer>(
             if let VideoCommand::Seek(t) = &cmd {
                 had_seek = Some(*t);
             }
+            if let VideoCommand::Drawn = &cmd {
+                called = true;
+            }
             apply_command(player.playback(), &cmd);
+        }
+        let by_a_draw = std::mem::take(&mut called);
+        if by_a_draw {
+            // (The clip's own, should the renderer not have said its rate:
+            // `interval` may still be a suspended thread's.)
+            every = called_by_a_draw(
+                &mut next_frame_at,
+                std::time::Instant::now(),
+                show_period(tick_interval(false, fps, output_fps), output_fps),
+                inboxes.draws_apart(),
+                inboxes,
+            );
         }
 
         // Process seek if any
@@ -1215,8 +1453,8 @@ fn video_decode_thread<P: FramePlayer>(
 
         // Waking from suspension restarts the frame schedule, so the first
         // frames after a resume are not paced against a deadline set while the
-        // thread was idling.
-        if was_suspended && !player.playback().suspended {
+        // thread was idling — unless a draw calls this tick, and has set it.
+        if was_suspended && !player.playback().suspended && !by_a_draw {
             next_frame_at = std::time::Instant::now();
         }
         let woke = was_suspended && !player.playback().suspended;
@@ -1225,8 +1463,10 @@ fn video_decode_thread<P: FramePlayer>(
             .playback()
             .set_chase_transport(inboxes.chase.take(woke));
         player.playback().set_modulation(inboxes.modulation.take());
+        player.playback().ticks_every = every.as_secs_f64();
 
         // Decode next frame
+        let ticked = std::time::Instant::now();
         match player.next_frame() {
             Ok(Some(data)) => {
                 let mut buf = pool_take(frame_pool);
@@ -1265,14 +1505,37 @@ fn video_decode_thread<P: FramePlayer>(
             *ss = snap;
         }
 
+        // The frames after this one, got ready now that this one is handed
+        // over (see `VideoPlayer::look_ahead`), one at a time — until a draw
+        // calls: its tick comes first, and decodes what it needs.
+        // (And no more at a go than are kept ahead: a command waits no
+        // longer than that for the thread.)
+        for _ in 0..AHEAD {
+            if inboxes.drawn.load(Ordering::Acquire) {
+                break;
+            }
+            match player.look_ahead() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    log::warn!("Video decode error: {e}");
+                    break;
+                }
+            }
+        }
+
         // Sleep until the next frame falls due, or wake early on a command.
-        interval = wake_interval(player.playback().suspended, fps, output_fps);
-        match cmd_rx.recv_timeout(wait_for_next_frame(&mut next_frame_at, interval)) {
+        let suspended = player.playback().suspended;
+        interval = tick_interval(suspended, fps, output_fps);
+        let wait = wait_for_a_tick(&mut next_frame_at, interval, suspended, ticked.elapsed());
+        match cmd_rx.recv_timeout(wait) {
             Ok(cmd) => {
                 if let VideoCommand::Stop = &cmd {
                     return;
                 }
-                if let VideoCommand::Seek(t) = &cmd {
+                if let VideoCommand::Drawn = &cmd {
+                    called = true;
+                } else if let VideoCommand::Seek(t) = &cmd {
                     if let Err(e) = player.seek_and_reset(*t) {
                         log::warn!("Video seek error: {e}");
                     }
@@ -1280,7 +1543,8 @@ fn video_decode_thread<P: FramePlayer>(
                     apply_command(player.playback(), &cmd);
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // Nothing called: by its own clock.
+            Err(mpsc::RecvTimeoutError::Timeout) => every = interval,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
@@ -1592,6 +1856,146 @@ pub(crate) fn clip_start(ictx: &ffmpeg::format::context::Input) -> f64 {
     }
 }
 
+/// A loop of fewer frames than this is not decoded a round ahead (see
+/// [`NextRound`]): a decoder can hold more frames back than the loop has —
+/// one thread a core, in software — and they would not come out.
+const FEWEST_FRAMES_AHEAD: f64 = 64.0;
+
+/// A loop's next round, begun by its decoder before its playhead gets there.
+///
+/// At a loop's end the file was sought back to its start and the decoder
+/// emptied and begun again — at the tick the playhead went round, with the
+/// show waiting: a 3840 by 1024 clip at 45 Mb/s held its last frame six
+/// draws longer and never showed the next round's first seven (117 ms on
+/// the media engine, 133 in software, whose every thread starts empty). Now
+/// the file is sent back as soon as the decoder has read this round's last
+/// packet, and the decoder is not told: it goes on, the frames it still
+/// held of this round come out as it is fed the next one's, and the next
+/// round's first frames wait among those decoded ahead for the playhead to
+/// go round.
+///
+/// Only where a decoder fed so hands every frame over, in order: H.264 and
+/// `ProRes` (see [`VideoPlayer::splices`]) — an HEVC decoder may drop the
+/// pictures it still held when the next round's first arrives — and only
+/// while the loop stays the loop it was when the file went back (see
+/// [`VideoPlayer::round_stands`]). Any other goes round by a seek, as before.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct NextRound {
+    /// Where the file was sent back to, the loop's in-point then; `None`
+    /// while it has not been.
+    file_at: Option<f64>,
+    /// The loop's out-point then.
+    out: f64,
+    /// The timestamp of the first packet read since, as the file has it,
+    /// once it has been looked at and begins a round cleanly (see
+    /// [`VideoPlayer::begins_cleanly`]): the next round's first frame is
+    /// the one that comes out with it.
+    landed: Option<i64>,
+    /// A frame has come out of the decoder since.
+    fed: bool,
+    /// The frames coming out of the decoder are the next round's.
+    decoding: bool,
+    /// One of them has been shown: its time came, a round on, before the
+    /// playhead had gone round (see [`VideoPlayer::on_the_line`]).
+    shown: bool,
+}
+
+/// How many bytes say how long each part of an H.264 packet is, from the
+/// stream's `extradata` (an MP4's or MOV's); `None` for a stream whose parts
+/// are set apart by start codes (a transport stream's).
+fn h264_nal_length(extradata: &[u8]) -> Option<usize> {
+    (extradata.len() >= 7 && extradata[0] == 1).then(|| usize::from(extradata[4] & 3) + 1)
+}
+
+/// Whether an H.264 packet is an IDR picture: one that begins a round of
+/// the stream by itself, the decoder putting out all it held before it and
+/// nothing after it leaning on what came before. A keyframe that is not
+/// (an open GOP's) is followed by pictures that lean on the ones before it:
+/// fed after a loop's last frames they come out damaged, or others are lost.
+fn h264_idr(packet: &[u8], nal_length: Option<usize>) -> bool {
+    // The first slice decides: 5 an IDR's, 1 to 4 any other picture's. (A
+    // part of a header alone, or with the bit set that must not be, is no
+    // picture's.)
+    let decides = |nal: &[u8]| match nal {
+        [header, _, ..] if header & 0x80 == 0 => match header & 0x1f {
+            5 => Some(true),
+            1..=4 => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(length) = nal_length {
+        let mut rest = packet;
+        while rest.len() > length {
+            let size = rest[..length].iter().fold(0_usize, |size, byte| (size << 8) | usize::from(*byte));
+            let Some(nal) = rest.get(length..length + size) else {
+                return false;
+            };
+            if let Some(idr) = decides(nal) {
+                return idr;
+            }
+            rest = &rest[length + size..];
+        }
+        return false;
+    }
+    let starts: Vec<usize> = packet
+        .windows(3)
+        .enumerate()
+        .filter_map(|(at, code)| (code == [0, 0, 1]).then_some(at + 3))
+        .collect();
+    for (nth, start) in starts.iter().enumerate() {
+        // To the next start code, or the packet's end; the zeros before a
+        // start code are its, not the part's.
+        let end = starts.get(nth + 1).map_or(packet.len(), |next| next - 3);
+        let mut nal = &packet[*start..end.max(*start)];
+        while let [rest @ .., 0] = nal {
+            nal = rest;
+        }
+        if let Some(idr) = decides(nal) {
+            return idr;
+        }
+    }
+    false
+}
+
+/// Whether a round's frames all came out of the decoder before the next
+/// round's first: the last of them, at `last`, no more than a frame and a
+/// half before the round's end at `out`.
+fn tail_whole(last: f64, out: f64, frame: f64) -> bool {
+    last + 1.5 * frame >= out
+}
+
+/// How many frames a clip's decoder keeps decoded ahead of the one shown
+/// (see [`VideoPlayer::look_ahead`]): what one frame dearer than the rest —
+/// the first of a loop's round, of a scene — may take longer than a frame's
+/// time without the show waiting for it.
+const AHEAD: usize = 4;
+
+/// A frame decoded ahead of its time.
+struct Ahead {
+    frame: Video,
+    /// Its clip time.
+    at: f64,
+    /// It is the loop's next round's (see [`NextRound`]): due a round on,
+    /// its first as the playhead comes to the out-point (see
+    /// [`VideoPlayer::on_the_line`]).
+    next_round: bool,
+}
+
+/// How long before its time a clip's frame may be shown, in frames, until
+/// the first is: half a frame, each shown from nearer its time than not.
+const EARLY_AT_FIRST: f64 = 0.5;
+
+/// The least and the most a frame may be shown before its time, in frames
+/// (see [`VideoPlayer::settle`]).
+const EARLY: (f64, f64) = (0.25, 0.75);
+
+/// How soon after a frame the next one can come, in frames of the clip's
+/// rate, for it to be looked for at the same tick: nine tenths — a clip of a
+/// steady rate has it a whole frame on, and one whose rate varies is asked
+/// again at the next tick (see `VideoPlayer::next_frame`).
+const SOONEST_NEXT: f64 = 0.9;
+
 /// A video player that decodes frames from a video file using ffmpeg — on
 /// the Mac's media engine where it can (see [`hwdecode`]), else on the CPU.
 ///
@@ -1661,12 +2065,29 @@ pub struct VideoPlayer {
     /// Reused decoder output frame (avoids a per-frame ffmpeg frame allocation).
     /// Holds the frame being shown.
     decoded: Video,
-    /// The next frame, decoded but not yet due; its clip time in
-    /// `lookahead_at`.
-    lookahead: Video,
-    lookahead_at: Option<f64>,
+    /// The frames after the one shown, decoded but not yet due, in the
+    /// order they come.
+    ahead: std::collections::VecDeque<Ahead>,
+    /// Where the decoder puts the frame it hands over next.
+    incoming: Video,
     /// The clip time of the last frame decoded, for a frame without one.
     last_at: f64,
+    /// How long before its time the next frame may be shown, in frames
+    /// (see [`Self::due`]).
+    early: f64,
+    /// The loop's next round, as far as the decoder is into it.
+    next: NextRound,
+    /// This clip's decoder did not hand over every frame of a round when it
+    /// was fed the next without being emptied: it is not asked to again.
+    splices_badly: bool,
+    /// A frame came without a time of its own: this clip's rounds cannot be
+    /// told apart by their frames' times.
+    untimed: bool,
+    /// How an H.264 stream's packets are divided (see [`h264_nal_length`]).
+    nal_length: Option<usize>,
+    /// How often the file was sought and the decoder emptied (tests).
+    #[cfg(test)]
+    file_seeks: u32,
     /// The decoder has been told the file ended (it then hands over the
     /// frames it held back, and says when it has none left).
     eof_sent: bool,
@@ -1711,6 +2132,20 @@ impl VideoPlayer {
             .best(Type::Video)
             .context("No video stream found")?;
         let video_stream_index = video_stream.index();
+        let nal_length = {
+            let parameters = video_stream.parameters();
+            // SAFETY: the parameters' extradata is theirs for as long as
+            // they live, `extradata_size` bytes of it; read here and not kept.
+            let extradata = unsafe {
+                let raw = *parameters.as_ptr();
+                if raw.extradata.is_null() || raw.extradata_size <= 0 {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(raw.extradata, raw.extradata_size as usize)
+                }
+            };
+            h264_nal_length(extradata)
+        };
         let (decoder, hardware) = match hwdecode::open(video_stream.parameters(), hardware) {
             Ok(decoder) => (decoder, hardware),
             Err(e) if hardware => {
@@ -1769,9 +2204,16 @@ impl VideoPlayer {
             cache_overflow_warned: false,
             frame_byte_size,
             decoded: Video::empty(),
-            lookahead: Video::empty(),
-            lookahead_at: None,
+            ahead: std::collections::VecDeque::with_capacity(AHEAD),
+            incoming: Video::empty(),
             last_at: 0.0,
+            early: EARLY_AT_FIRST,
+            next: NextRound::default(),
+            splices_badly: false,
+            untimed: false,
+            nal_length,
+            #[cfg(test)]
+            file_seeks: 0,
             eof_sent: false,
             sought: None,
             time_base,
@@ -1790,6 +2232,11 @@ impl VideoPlayer {
     /// Returns an error if seeking, packet demuxing, decoding, or colour-space
     /// conversion fails.
     pub fn next_frame(&mut self) -> Result<Option<&[u8]>> {
+        self.next_frame_at(std::time::Instant::now())
+    }
+
+    /// [`Self::next_frame`], the time being `now`.
+    fn next_frame_at(&mut self, now: std::time::Instant) -> Result<Option<&[u8]>> {
         // Suspension freezes position as well as decode: a clip nobody can see
         // must not drift on wall-clock time, or the same show position shows a
         // different frame depending on when the app was launched. Pause is not a
@@ -1800,7 +2247,16 @@ impl VideoPlayer {
             return Ok(None);
         }
         let was_reverse = self.playback.reverse;
-        let result = self.playback.advance_frame();
+        let result = self.playback.advance_at(now);
+        // A round begun ahead for a loop that is no longer that loop — its
+        // in- or out-point moved, its mode changed, its playhead placed from
+        // outside — is undone: from the playhead again, as it stands. (Its
+        // first frames would wait for a wrap that comes elsewhere, or never,
+        // and nothing else be shown meanwhile.)
+        let undone = self.next.file_at.is_some() && !self.round_stands();
+        if undone {
+            self.seek(self.playback.position)?;
+        }
 
         // No frames to decode this tick — hold current frame.
         // Return None so the caller skips the GPU texture upload;
@@ -1810,9 +2266,19 @@ impl VideoPlayer {
         let next_due = self.playback.playing
             && !self.playback.reverse
             && self
-                .lookahead_at
-                .map_or(!self.eof_sent, |at| at <= self.due());
-        if result.frames_to_decode == 0 && !result.needs_seek && !next_due {
+                .ahead
+                .front()
+                .map_or(!self.eof_sent, |next| self.on_the_line(next) <= self.due());
+        // Nor is a tick the playhead turned at left out (ping-pong): the turn
+        // below sets up the way back, and a tick with no frame due — more
+        // ticks than frames, a 25 fps clip called by a 60 fps show — left it
+        // unset, the clip sent to its in-point instead of running back.
+        let turned = was_reverse != self.playback.reverse;
+        // Nor the tick it reached its end at: stopped or held there, it shows
+        // the frame nearest (see `due`), which the line may have held back
+        // on its way.
+        let ended = self.playback.reached_end;
+        if result.frames_to_decode == 0 && !result.needs_seek && !next_due && !turned && !ended {
             return Ok(None);
         }
 
@@ -1862,23 +2328,59 @@ impl VideoPlayer {
             self.frame_cache.clear();
             self.cache_overflowed = false;
             self.caching_enabled = true;
-            self.seek(self.playback.position)?;
+            // (A loop's round the decoder has begun already needs none; nor
+            // one just undone, sought from where the playhead now is.)
+            if !undone && !self.round_begun_ahead() {
+                self.seek(self.playback.position)?;
+            }
         }
 
         // Forward playback: the latest frame due at the playhead, by the
         // frames' own timestamps — a seek lands on its frame, not the
         // keyframe before it, and a clip whose rate varies keeps time.
-        let due = self.due();
+        //
+        // The line a frame must have crossed moves with each frame shown
+        // (see `settle`) — at once, within the tick: a frame held back a
+        // tick is not followed, at the next, by the one after it as well.
+        // Not on the way to a time sought: the frames passed on the way are
+        // not shown, and the one shown is the nearest to that time — the
+        // line stays where the seek put it till that one is found.
+        let after_a_seek = self.sought.is_some();
+        let sought_due = self.due();
         let mut current = false;
         let mut converted = false;
         loop {
-            let at = match self.lookahead_at {
-                Some(at) => at,
+            let due = if after_a_seek { sought_due } else { self.due() };
+            let at = match self.ahead.front() {
+                // The next round's first frame waits for its time, a round
+                // on (see `on_the_line`) — not taken before it as the frame
+                // nearest a time sought is.
+                Some(next) if next.next_round && self.on_the_line(next) > due => break,
+                // One from before the in-point — the file lands on the
+                // keyframe before it, and the last such is kept, the frame
+                // there should none be nearer — is no frame of this round's
+                // end: passed, once the playhead is where it would be.
+                Some(next) if next.next_round && self.before_the_round(next) => {
+                    self.ahead.pop_front();
+                    continue;
+                }
+                Some(next) => self.on_the_line(next),
+                // The frame after the one to show is decoded once this one
+                // is handed over (see `look_ahead`) — now only if the
+                // playhead is so far on that it may be due as well; or on
+                // the way to a time sought, or for a clip that does not run
+                // by itself — paused on a frame, say: a clip whose frames
+                // come closer than its rate has more than one near that
+                // time, and nothing will ask again.
+                None if current
+                    && !after_a_seek
+                    && self.playback.runs_by_itself()
+                    && self.last_on_the_line() + SOONEST_NEXT / self.playback.frame_rate > due =>
+                {
+                    break
+                }
                 None => match self.decode_ahead()? {
-                    Some(at) => {
-                        self.lookahead_at = Some(at);
-                        at
-                    }
+                    Some(_) => continue,
                     None => break,
                 },
             };
@@ -1906,11 +2408,14 @@ impl VideoPlayer {
                 }
             }
             // Due: the frame to show, unless a later one is due too.
-            std::mem::swap(&mut self.decoded, &mut self.lookahead);
-            self.lookahead_at = None;
+            if let Some(next) = self.ahead.pop_front() {
+                self.next.shown |= next.next_round;
+                self.decoded = next.frame;
+            }
             self.sought = None;
             current = true;
             converted = false;
+            self.settle(at);
             // Every frame passed, kept for ping-pong's way back.
             if self.caching_enabled && self.playback.loop_mode == LoopMode::PingPong {
                 self.convert_current()?;
@@ -1935,7 +2440,7 @@ impl VideoPlayer {
             }
             return Ok(Some(&self.frame_data));
         }
-        if self.lookahead_at.is_some() {
+        if !self.ahead.is_empty() {
             // The next frame is not due yet.
             return Ok(None);
         }
@@ -1967,26 +2472,323 @@ impl VideoPlayer {
     }
 
     /// The latest clip time a frame can have and be shown now: the playhead,
-    /// and half a frame, so each frame shows from nearer its time than not.
+    /// and half a frame to begin with, so each frame shows from nearer its
+    /// time than not — then as [`Self::settle`] leaves it.
+    ///
+    /// Half a frame, as it always was, whenever the playhead does not run
+    /// by itself (see [`PlaybackState::runs_by_itself`]): the frame nearest
+    /// where something else put it — a modulator may put it past the
+    /// out-point — or where it is held. Running, it reaches no further past
+    /// the out-point than it will once held there.
     fn due(&self) -> f64 {
-        self.playback.position + 0.5 / self.playback.frame_rate
+        let playback = &self.playback;
+        let frame = 1.0 / playback.frame_rate;
+        if !playback.runs_by_itself() {
+            return playback.position + EARLY_AT_FIRST * frame;
+        }
+        let line = playback.position + self.early * frame;
+        // (A file that does not say how long it is has no out-point.)
+        match playback.effective_out() {
+            out if out > 0.0 => line.min(out + EARLY_AT_FIRST * frame),
+            _ => line,
+        }
     }
 
-    /// Decode the next frame into `lookahead`: its clip time, or `None` once
-    /// the file has no more — the decoder drained of the frames it held back
-    /// (the last few, in a file with B-frames), or the file unreadable.
+    /// The frame of clip time `at` is shown at this tick: from here on, a
+    /// frame may be shown half a tick's step earlier than this one was.
+    ///
+    /// The playhead is read off the clock at each tick, and ticks come a
+    /// little early or late. Held at half a frame, the line a frame must
+    /// have crossed to be shown lay — for a clip whose frames happened to
+    /// fall near it — now this side of a tick and now that: no frame at one
+    /// tick, two at the next, a frame shown twice and one never, for as long
+    /// as the clip ran (a 60 fps clip called by a 60 fps show: three takes in
+    /// ten, where its frames fell within a tenth of a frame of the line;
+    /// 2026-11-30). Kept half a step past where the frames shown fall, the
+    /// same ticks find the line half a step away on either side — a clip at
+    /// the show's rate a frame each, one at half its rate a frame every
+    /// second — and only a rate that truly differs shows, a frame held or
+    /// left out as it drifts across (ticks that come up to a quarter of a
+    /// frame early or late; one later than that is a frame late, and shows
+    /// as one). Between [`EARLY`]'s two ends: no frame is shown more than
+    /// three quarters of a frame before its time, and none waits past a
+    /// quarter before it. A playhead something else places — a transport, a
+    /// modulator, a pause — keeps the half frame.
+    fn settle(&mut self, at: f64) {
+        if !self.playback.runs_by_itself() {
+            self.early = EARLY_AT_FIRST;
+            return;
+        }
+        let early = (at - self.playback.position) * self.playback.frame_rate;
+        self.early = (early + self.playback.tick_step() / 2.0).clamp(EARLY.0, EARLY.1);
+    }
+
+    /// Decode one more of the frames after the one shown, up to [`AHEAD`] of
+    /// them: called once a frame has been handed over, so the wait for the
+    /// media engine falls in time nothing is waited for. Whether there is
+    /// another to decode after it.
+    ///
+    /// Done as part of finding the frame to show — to know no later one was
+    /// due — it stood between the tick and the frame's hand-over: of a
+    /// 3840 by 1024 clip at 60 fps and 45 Mb/s, on an M5 Max drawing a 4K
+    /// show, two fifths of the fourteen milliseconds a frame took of its
+    /// sixteen (2026-11-30). And with only the next one decoded, a frame
+    /// that took longer than a frame's time held the show: the first frames
+    /// of a loop's round take 25 ms each on the media engine, three or four
+    /// on end.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if decoding fails.
+    pub fn look_ahead(&mut self) -> Result<bool> {
+        let playback = &self.playback;
+        if playback.suspended
+            || !playback.playing
+            || playback.reverse
+            || playback.chasing
+            || self.ahead.len() >= AHEAD
+        {
+            return Ok(false);
+        }
+        Ok(self.decode_ahead()?.is_some() && self.ahead.len() < AHEAD)
+    }
+
+    /// Whether a loop's next round is decoded ahead of its playhead (see
+    /// [`NextRound`]): a clip that loops, running forward by itself, of a
+    /// known length and long enough.
+    fn loops_ahead(&self) -> bool {
+        let playback = &self.playback;
+        let frames = (playback.effective_out() - playback.in_point) * playback.frame_rate;
+        playback.loop_mode == LoopMode::Loop
+            && playback.runs_by_itself()
+            && !playback.reverse
+            && playback.effective_speed() > 0.0
+            && playback.duration > 0.0
+            && frames >= FEWEST_FRAMES_AHEAD
+            && self.splices()
+            && !self.splices_badly
+            && !self.untimed
+    }
+
+    /// Whether this clip's decoder, fed a round's first packets after the
+    /// last of the round before without being emptied, hands over every
+    /// frame of both in order: H.264 where the round begins at an IDR
+    /// picture, which puts out all that came before (see
+    /// [`Self::begins_cleanly`]), and `ProRes` (every frame by itself). Not
+    /// HEVC, whose IDR may tell the decoder to drop what it holds; the rest
+    /// are not tried.
+    fn splices(&self) -> bool {
+        matches!(self.decoder.id(), ffmpeg::codec::Id::H264 | ffmpeg::codec::Id::PRORES)
+    }
+
+    /// Whether a packet begins a round of the stream cleanly, for a decoder
+    /// that still holds the round before: an H.264 IDR picture (see
+    /// [`h264_idr`]); any `ProRes` frame.
+    fn begins_cleanly(&self, packet: Option<&[u8]>) -> bool {
+        match self.decoder.id() {
+            ffmpeg::codec::Id::PRORES => true,
+            ffmpeg::codec::Id::H264 => packet.is_some_and(|data| h264_idr(data, self.nal_length)),
+            _ => false,
+        }
+    }
+
+    /// Whether the round begun ahead is still the one the loop goes to: the
+    /// loop as it was when the file went back, its playhead its own. (A
+    /// clip paused or suspended meanwhile keeps it.)
+    fn round_stands(&self) -> bool {
+        let playback = &self.playback;
+        self.next.file_at == Some(playback.in_point)
+            && (self.next.out - playback.effective_out()).abs() < f64::EPSILON
+            && playback.loop_mode == LoopMode::Loop
+            && !playback.reverse
+            && !playback.chasing
+            && playback.modulation.position == modulation::PositionTarget::Free
+            && playback.effective_speed() > 0.0
+    }
+
+    /// Send the file back to the loop's in-point for the next round, the
+    /// decoder not told (see [`NextRound`]). Whether it went.
+    fn send_the_file_back(&mut self) -> bool {
+        let to = self.playback.in_point;
+        let timestamp = ((to.max(0.0) + self.start) * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
+        if self.ictx.seek(timestamp, ..timestamp).is_err() {
+            return false;
+        }
+        self.next = NextRound {
+            file_at: Some(to),
+            out: self.playback.effective_out(),
+            ..NextRound::default()
+        };
+        true
+    }
+
+    /// The clip time of a frame decoded ahead on the line the playhead runs
+    /// along: its own — or, for one of the loop's next round while the
+    /// playhead has not gone round, a round on, as far past the out-point
+    /// as it is past the in-point.
+    ///
+    /// The next round's first frame is due when the playhead comes to
+    /// where the out-point's frame would be, which it does a tick before it
+    /// is past the out-point whenever frames are shown a little before
+    /// their times. Kept waiting for the playhead to have gone round, that
+    /// tick had nothing to show: the loop's last frame held.
+    ///
+    /// A round the wrap will not take — its clip found to splice badly —
+    /// is not on the line at all: none of it is shown, and the wrap seeks.
+    fn on_the_line(&self, next: &Ahead) -> f64 {
+        match self.next.file_at {
+            Some(_) if next.next_round && self.splices_badly => f64::INFINITY,
+            Some(from) if next.next_round => self.next.out + (next.at - from),
+            _ => next.at,
+        }
+    }
+
+    /// The clip time of the frame last decoded, on the line the playhead
+    /// runs along (see [`Self::on_the_line`]).
+    fn last_on_the_line(&self) -> f64 {
+        match self.next.file_at {
+            Some(from) if self.next.decoding => self.next.out + (self.last_at - from),
+            _ => self.last_at,
+        }
+    }
+
+    /// Whether a frame of the loop's next round lies before the round: more
+    /// than half a frame before the in-point the file was sent back for.
+    fn before_the_round(&self, next: &Ahead) -> bool {
+        self.next.file_at.is_some_and(|from| {
+            next.at < from - EARLY_AT_FIRST / self.playback.frame_rate
+        })
+    }
+
+    /// The playhead has gone round a loop: whether the decoder has begun
+    /// that round already, its first frame waiting or shown — from where
+    /// the loop begins now — so that nothing is sought and nothing emptied.
+    ///
+    /// The playhead then keeps what it had run past the out-point: put on
+    /// the in-point, it lost that much at every round — and stood, from
+    /// then on, on the frames' very times, where a tick a little early
+    /// shows the frame after and one a little late does not. The line the
+    /// frames must cross stays where it was: the round goes on in step.
+    /// Unless a frame of the round has been shown already, the frames from
+    /// where the file landed to the in-point are passed as after a seek,
+    /// and the one nearest it shown.
+    fn round_begun_ahead(&mut self) -> bool {
+        let playback = &self.playback;
+        let gone_round = playback.reached_end
+            && playback.loop_mode == LoopMode::Loop
+            && (playback.position - playback.in_point).abs() < f64::EPSILON;
+        // (The round's first frame: not one from before it — see
+        // `before_the_round` — which alone, the decoder late, begins none.)
+        let first = self
+            .ahead
+            .iter()
+            .position(|next| next.next_round && !self.before_the_round(next));
+        let begun = !self.splices_badly
+            && self.next.file_at == Some(playback.in_point)
+            && (self.next.shown
+                || first.is_some_and(|first| {
+                    self.ahead[first].at <= playback.in_point + EARLY_AT_FIRST / playback.frame_rate
+                }));
+        if !(gone_round && begun) {
+            return false;
+        }
+        // (What was left of the round before is past, and what lies before
+        // this one: not shown.)
+        self.ahead.drain(..first.unwrap_or_default());
+        for next in &mut self.ahead {
+            next.next_round = false;
+        }
+        let round = self.next.out - self.playback.in_point;
+        if round > 0.0 {
+            self.playback.position += self.playback.overshot % round;
+        }
+        self.playback.seeks = self.playback.seeks.wrapping_add(1);
+        if !self.next.shown {
+            // (Sought, and no further back to seek: the frame there is taken.)
+            self.sought = Some((self.playback.in_point, f64::INFINITY));
+        }
+        self.next = NextRound::default();
+        true
+    }
+
+    /// Decode the next frame, to the end of those decoded ahead: its clip
+    /// time, or `None` once the file has no more — the decoder drained of
+    /// the frames it held back (the last few, in a file with B-frames), or
+    /// the file unreadable.
     fn decode_ahead(&mut self) -> Result<Option<f64>> {
         loop {
-            match self.decoder.receive_frame(&mut self.lookahead) {
+            match self.decoder.receive_frame(&mut self.incoming) {
                 Ok(()) => {
                     let at = self
-                        .lookahead
+                        .incoming
                         .timestamp()
-                        .or_else(|| self.lookahead.pts())
-                        .map_or(self.last_at + 1.0 / self.playback.frame_rate, |t| {
-                            t as f64 * self.time_base - self.start
-                        });
+                        .or_else(|| self.incoming.pts())
+                        .map_or_else(
+                            || {
+                                self.untimed = true;
+                                self.last_at + 1.0 / self.playback.frame_rate
+                            },
+                            |t| t as f64 * self.time_base - self.start,
+                        );
+                    // The file sent back for the next round: the frames the
+                    // decoder still held of this one come first; the next
+                    // begins with the picture of the packet the file landed
+                    // on, known by its timestamp.
+                    let frame = 1.0 / self.playback.frame_rate;
+                    if self.next.file_at.is_some() {
+                        self.next.fed = true;
+                        let landing =
+                            self.next.landed.is_some() && self.incoming.pts() == self.next.landed;
+                        if !self.next.decoding && !landing && at + 0.5 * frame < self.last_at {
+                            // A frame's time went back, and it is not the
+                            // one the file landed on: what comes from here is
+                            // not known for either round. It waits, the wrap
+                            // seeks, and this clip is not fed on so again.
+                            log::warn!(
+                                "This clip's frames came out of turn at its loop's end \
+                                 ({at:.3} s after {:.3}): its loop goes round by a seek from now on",
+                                self.last_at
+                            );
+                            self.splices_badly = true;
+                            self.next.decoding = true;
+                        } else if !self.next.decoding && landing {
+                            self.next.decoding = true;
+                            // All of the round before must have come out
+                            // first: its last frame, a frame before its end.
+                            if !tail_whole(self.last_at, self.next.out, frame) {
+                                log::warn!(
+                                    "This clip's decoder dropped frames at its loop's end \
+                                     ({:.3} s of {:.3}): its loop goes round by a seek from now on",
+                                    self.last_at,
+                                    self.next.out
+                                );
+                                self.splices_badly = true;
+                            }
+                        }
+                    }
                     self.last_at = at;
+                    // A frame at or past a loop's out-point is none of the
+                    // loop's: it is left out, and the file goes back.
+                    if !self.next.decoding
+                        && self.loops_ahead()
+                        && at > self.playback.effective_out() - 1e-6
+                        && (self.next.file_at.is_some() || self.send_the_file_back())
+                    {
+                        continue;
+                    }
+                    // Of the next round's frames before its in-point — from
+                    // the keyframe the file went back to — only the last is
+                    // kept: the one nearest it, or one to pass on the way.
+                    if let (Some(to), Some(before)) = (self.next.file_at, self.ahead.back()) {
+                        if self.next.decoding && before.next_round && at <= to + 0.5 * frame {
+                            self.ahead.pop_back();
+                        }
+                    }
+                    self.ahead.push_back(Ahead {
+                        frame: std::mem::replace(&mut self.incoming, Video::empty()),
+                        at,
+                        next_round: self.next.decoding,
+                    });
                     return Ok(Some(at));
                 }
                 Err(ffmpeg::Error::Eof) => return Ok(None),
@@ -2006,6 +2808,33 @@ impl VideoPlayer {
             // reading it (skipping a corrupt packet): either way, no more.
             if let Some((stream, packet)) = self.ictx.packets().next() {
                 if stream.index() == self.video_stream_index {
+                    // The first packet of a round the file went back for
+                    // must begin one cleanly. If it does not, this round
+                    // ends as rounds did — the decoder told its stream
+                    // ended, the wrap seeking — and so do the rest.
+                    if self.next.file_at.is_some() && self.next.landed.is_none() {
+                        if let (true, Some(pts)) = (self.begins_cleanly(packet.data()), packet.pts())
+                        {
+                            self.next.landed = Some(pts);
+                        } else {
+                            // (Where the file went stays noted: should the
+                            // loop change before the wrap, it is undone as
+                            // any round begun ahead.)
+                            self.splices_badly = true;
+                            let _ = self.decoder.send_eof();
+                            self.eof_sent = true;
+                            continue;
+                        }
+                    }
+                    // A file whose stream changes its description part-way
+                    // (a new `extradata` with a packet) is not fed on from
+                    // its end to its start: the two may not be one stream.
+                    if packet
+                        .side_data()
+                        .any(|data| data.kind() == ffmpeg::codec::packet::side_data::Type::NewExtraData)
+                    {
+                        self.splices_badly = true;
+                    }
                     if let Err(e) = self.decoder.send_packet(&packet) {
                         if self.hardware {
                             self.fall_back_to_software(&e.to_string())?;
@@ -2015,6 +2844,13 @@ impl VideoPlayer {
                         log::debug!("Video packet refused: {e}");
                     }
                 }
+            } else if self.next.file_at.is_none() && self.loops_ahead() && self.send_the_file_back()
+            {
+                // A loop: its file back at its start for the next round.
+            } else if self.next.file_at.is_some() && self.next.fed {
+                // The next round's file read to its end as well, before the
+                // playhead has gone round once: no further ahead than that.
+                return Ok(None);
             } else {
                 let _ = self.decoder.send_eof();
                 self.eof_sent = true;
@@ -2075,6 +2911,13 @@ impl VideoPlayer {
             &self.decoded
         };
         let format = source.format();
+        // A frame with no picture in it is refused here: handed on, the
+        // scaler ends the whole program where an error costs one frame (a
+        // decode that failed after the decoder had emptied the frame it was
+        // to fill left such a one, in a test with a guard taken away).
+        if format == Pixel::None || source.width() == 0 || source.height() == 0 {
+            anyhow::bail!("A frame with no picture in it was to be shown");
+        }
         // An HDR frame converts to 16 bits a channel, in its transfer still,
         // for the tone map; any other to 8.
         let transfer = hdr::Transfer::of(source);
@@ -2143,6 +2986,7 @@ impl VideoPlayer {
         self.playback.seeks = self.playback.seeks.wrapping_add(1);
         self.seek_file(time_secs)?;
         self.sought = Some((time_secs, 0.0));
+        self.early = EARLY_AT_FIRST;
         self.playback.position = time_secs;
         // The playhead moves on from the time sought, not from the last
         // tick before it: the frame there shows, not the one after.
@@ -2167,7 +3011,8 @@ impl VideoPlayer {
             return self.seek_file(0.0);
         }
         self.decoder.flush();
-        self.lookahead_at = None;
+        self.ahead.clear();
+        self.next = NextRound::default();
         self.eof_sent = false;
         self.last_at = 0.0;
         Ok(())
@@ -2179,7 +3024,12 @@ impl VideoPlayer {
             ((time_secs.max(0.0) + self.start) * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
         self.ictx.seek(timestamp, ..timestamp)?;
         self.decoder.flush();
-        self.lookahead_at = None;
+        #[cfg(test)]
+        {
+            self.file_seeks += 1;
+        }
+        self.ahead.clear();
+        self.next = NextRound::default();
         self.eof_sent = false;
         self.last_at = time_secs;
         Ok(())
@@ -4122,5 +4972,1749 @@ mod tests {
         let result = ps.advance_frame();
         // Should trigger loop/clamp since position > out_point
         assert!(ps.reached_end || result.needs_seek || ps.position <= 1e15);
+    }
+
+    /// A clip of the size and rate given whose every frame says which it is:
+    /// the ffmpeg tool's moving test picture under a strip of sixteen blocks,
+    /// white where that bit of the frame's number is set; `after` is put
+    /// after the filters that make it (`,setpts=…`), and it is coded as
+    /// `codec` says. `None` without the tool or that coder.
+    fn numbered_clip(
+        dir: &Path,
+        (w, h): (u32, u32),
+        rate: u32,
+        seconds: u32,
+        after: &str,
+        codec: &[&str],
+    ) -> Option<std::path::PathBuf> {
+        let path = dir.join(format!("numbered-{w}x{h}-{rate}.mp4"));
+        let picture = format!("testsrc2=s={w}x{h}:r={rate}:d={seconds}");
+        let number = format!(
+            "color=c=black:s=64x1:r={rate}:d={seconds},format=gray,\
+             geq=lum='255*mod(floor(N/pow(2,floor(X/4))),2)',scale={w}:64:flags=neighbor"
+        );
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &number])
+            .args(["-filter_complex", &format!("[0][1]overlay=0:0,format=yuv420p{after}")])
+            .args(codec)
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        made.then_some(path)
+    }
+
+    /// Which frame of a [`numbered_clip`] an RGBA picture `w` wide is.
+    fn number_of(frame: &[u8], w: usize) -> usize {
+        (0..16)
+            .map(|bit| usize::from(frame[(32 * w + bit * w / 16 + w / 32) * 4] > 127) << bit)
+            .sum()
+    }
+
+    /// How the small numbered clips are coded: with B-frames, as most clips
+    /// are.
+    const SMALL: [&str; 10] = [
+        "-c:v", "libx264", "-preset", "veryfast", "-qp", "4", "-bf", "2", "-g", "50",
+    ];
+
+    /// A numbered clip small and long enough to count frames by: 320 by 180
+    /// at 25 frames a second.
+    fn small_numbered_clip(dir: &Path, seconds: u32) -> Option<std::path::PathBuf> {
+        numbered_clip(dir, (320, 180), 25, seconds, "", &SMALL)
+    }
+
+    /// Tick `player` as `frames` of its frames' time passing since its last
+    /// tick — by a clock of the test's own, so a machine that keeps the
+    /// test waiting changes nothing: the number of the frame it shows, if
+    /// it shows one.
+    fn shown_at_a_tick(player: &mut VideoPlayer, frames: f64) -> Option<usize> {
+        let passed = std::time::Duration::from_secs_f64(frames / player.playback.frame_rate);
+        let now = player.playback.last_advance + passed;
+        let w = player.width() as usize;
+        player
+            .next_frame_at(now)
+            .expect("decode")
+            .map(|frame| number_of(frame, w))
+    }
+
+    /// How late each of `n` ticks comes, in frames, up to `most`: the same
+    /// every time it is asked.
+    fn lateness(n: usize, most: f64) -> Vec<f64> {
+        let mut seed = 0x2545_f491_u32;
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                f64::from(seed >> 8) / f64::from(1_u32 << 24) * most
+            })
+            .collect()
+    }
+
+    /// A numbered clip opened, its first frame shown, and its frames' times
+    /// falling `between` of a frame after the ticks to come.
+    fn opened_between_ticks(path: &Path, between: f64) -> VideoPlayer {
+        let mut player = VideoPlayer::open(path, false).unwrap();
+        player.playback.loop_mode = LoopMode::HoldLast;
+        assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(0), "the first frame at once");
+        let _ = shown_at_a_tick(&mut player, between);
+        player
+    }
+
+    /// A clip ticked at its own rate shows each of its frames once, wherever
+    /// its frames' times fall between the ticks, and though the ticks come a
+    /// little early and late: held to half a frame, the line a frame must
+    /// have crossed lay — for a clip whose frames fell near it — now this
+    /// side of a tick and now that, one tick showing nothing and the next
+    /// leaving a frame out (see `VideoPlayer::settle`).
+    #[test]
+    fn a_clip_ticked_at_its_own_rate_shows_each_frame_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 8) else {
+            return;
+        };
+        let late = lateness(121, 0.08);
+        for sixteenth in 0..16 {
+            let mut player = opened_between_ticks(&path, f64::from(sixteenth) / 16.0 + late[0]);
+            let shown: Vec<Option<usize>> = (1..=120)
+                .map(|k| shown_at_a_tick(&mut player, 1.0 + late[k] - late[k - 1]))
+                .collect();
+            for pair in shown[3..].windows(2) {
+                let (Some(before), Some(now)) = (pair[0], pair[1]) else {
+                    panic!("{sixteenth} sixteenths between: a tick showed nothing: {shown:?}");
+                };
+                assert_eq!(
+                    now,
+                    before + 1,
+                    "{sixteenth} sixteenths between: each the one after the last: {shown:?}"
+                );
+            }
+        }
+    }
+
+    /// Ticked at twice its rate — a 30 fps clip on a 60 fps show — a clip
+    /// shows each frame at two ticks, the same two all along: the line kept
+    /// half a TICK's step from where its frames fall, not half a frame.
+    #[test]
+    fn a_clip_ticked_at_twice_its_rate_shows_each_frame_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 8) else {
+            return;
+        };
+        let late = lateness(241, 0.04);
+        for sixteenth in 0..16 {
+            let mut player = opened_between_ticks(&path, f64::from(sixteenth) / 32.0 + late[0]);
+            player.playback.ticks_every = 0.5 / player.playback.frame_rate;
+            let shown: Vec<Option<usize>> = (1..=240)
+                .map(|k| shown_at_a_tick(&mut player, 0.5 + late[k] - late[k - 1]))
+                .collect();
+            let mut last = None;
+            for pair in shown[6..].windows(2) {
+                assert_ne!(
+                    pair[0].is_some(),
+                    pair[1].is_some(),
+                    "{sixteenth} thirty-seconds between: a frame every second tick: {shown:?}"
+                );
+                if let Some(now) = pair[1] {
+                    if let Some(before) = last {
+                        assert_eq!(now, before + 1, "each the one after the last: {shown:?}");
+                    }
+                    last = Some(now);
+                }
+            }
+        }
+    }
+
+    /// A clip a little faster than its ticks leaves a frame out now and
+    /// then, and one a little slower holds one: one at a time, as its frames
+    /// drift across — never one held and one left out side by side, as the
+    /// ticks' coming early and late made of every crossing.
+    #[test]
+    fn a_clip_not_quite_at_its_ticks_rate_loses_or_holds_one_frame_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 62) else {
+            return;
+        };
+        let late = lateness(1501, 0.08);
+        for (step, holds, misses) in [(1.004, 0, 6), (0.996, 6, 0)] {
+            let mut player = opened_between_ticks(&path, late[0]);
+            let (mut held, mut missed, mut last) = (0_usize, 0_usize, None::<usize>);
+            // Where the playhead is, in frames; and how far before its time
+            // a frame was shown at the most, and how far after.
+            let mut playhead = late[0];
+            let (mut earliest, mut latest) = (0.0_f64, 0.0_f64);
+            for k in 1..=1500 {
+                let passed = step + late[k] - late[k - 1];
+                playhead += passed;
+                match shown_at_a_tick(&mut player, passed) {
+                    None => held += 1,
+                    Some(now) => {
+                        if let Some(before) = last {
+                            missed += now - before - 1;
+                        }
+                        last = Some(now);
+                        earliest = earliest.max(now as f64 - playhead);
+                        latest = latest.max(playhead - now as f64);
+                    }
+                }
+            }
+            // (The ticks come up to 0.08 of a frame late.)
+            assert!(
+                earliest < 0.75 + 0.09 && latest < 0.75 + 0.09,
+                "a tick of {step} frames: no frame more than three quarters of a frame \
+                 from its time: {earliest:.2} before, {latest:.2} after"
+            );
+            assert!(
+                earliest > 0.6 || latest > 0.6,
+                "a tick of {step} frames: and as far as that before one is held or left out: \
+                 {earliest:.2} before, {latest:.2} after"
+            );
+            assert!(
+                held.abs_diff(holds) <= 1 && missed.abs_diff(misses) <= 1,
+                "a tick of {step} frames: {held} held (about {holds}), {missed} left out (about {misses})"
+            );
+        }
+    }
+
+    /// A clip that fell behind — a tick a frame late — is brought up at
+    /// that tick: the frame it passed is decoded there and then with the
+    /// one to show, not one a tick. (Two frames: a tick of more than a
+    /// tenth of a second counts as that, see `advance_frame`.)
+    #[test]
+    fn a_clip_fallen_behind_is_brought_up_at_the_one_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 4) else {
+            return;
+        };
+        let mut player = opened_between_ticks(&path, 0.0);
+        for k in 1..=5 {
+            assert_eq!(shown_at_a_tick(&mut player, 1.0), Some(k));
+        }
+        assert_eq!(shown_at_a_tick(&mut player, 2.0), Some(7), "two frames on at once");
+        assert_eq!(shown_at_a_tick(&mut player, 1.0), Some(8), "and on from there");
+    }
+
+    /// A seek shows the frame nearest the time sought, wherever the line
+    /// stood for the frames before it.
+    #[test]
+    fn a_seek_shows_the_frame_nearest_its_time_whatever_went_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 4) else {
+            return;
+        };
+        let mut player = opened_between_ticks(&path, 0.0);
+        let rate = player.playback.frame_rate;
+        player.early = EARLY.0;
+        player.seek_and_reset(10.6 / rate).unwrap();
+        assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(11), "the later one is nearer");
+        player.early = EARLY.1;
+        player.seek_and_reset(20.4 / rate).unwrap();
+        assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(20), "the earlier one is nearer");
+    }
+
+    /// A seek to where a clip's frames come closer than its rate — a
+    /// phone's, a screen recording's — shows the last of them due there, as
+    /// it did: on the way to a time sought every frame is looked at, not
+    /// only the first that could be the one.
+    #[test]
+    fn a_seek_among_frames_closer_than_the_rate_shows_the_last_due() {
+        let dir = tempfile::tempdir().unwrap();
+        // A second of 25 frames, then frames 7 ms apart: a clip that says 25.
+        let closer = ",setpts='if(lt(N,25),N*40,1000+(N-25)*7)'";
+        let mut codec = SMALL.to_vec();
+        codec.extend(["-frames:v", "75", "-fps_mode", "vfr"]);
+        let Some(path) = numbered_clip(dir.path(), (320, 180), 1000, 1, closer, &codec) else {
+            return;
+        };
+        let mut player = VideoPlayer::open(&path, false).unwrap();
+        player.playback.playing = false;
+        let rate = player.playback.frame_rate;
+        let time_of = |n: usize| 1.0 + (n as f64 - 25.0) * 0.007;
+        let sought = time_of(31);
+        let last_due = (25..75)
+            .take_while(|n| time_of(*n) <= sought + 0.5 / rate)
+            .last()
+            .unwrap();
+        assert!(
+            last_due > 31,
+            "frames closer than the clip's rate ({rate}): more than one due at the time"
+        );
+        player.seek_and_reset(sought).unwrap();
+        assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(last_due));
+        // And so of a clip that plays: a seek walks to the last frame due,
+        // though a playing clip otherwise leaves the frame after to the
+        // next tick.
+        let mut player = VideoPlayer::open(&path, false).unwrap();
+        player.seek_and_reset(sought).unwrap();
+        assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(last_due), "playing");
+    }
+
+    /// A clip opened paused whose first frames come closer than its rate
+    /// shows the last of them due at its start, as it did: nothing asks a
+    /// paused clip again for the ones a tick passed by.
+    #[test]
+    fn a_clip_paused_on_frames_closer_than_its_rate_shows_the_last_due() {
+        let dir = tempfile::tempdir().unwrap();
+        // 25 frames 7 ms apart, then a second of 25 a second: it says 25.
+        let closer = ",setpts='if(lt(N,25),N*7,175+(N-25)*40)'";
+        let mut codec = SMALL.to_vec();
+        codec.extend(["-frames:v", "50", "-fps_mode", "vfr"]);
+        let Some(path) = numbered_clip(dir.path(), (320, 180), 1000, 1, closer, &codec) else {
+            return;
+        };
+        let mut player = VideoPlayer::open(&path, false).unwrap();
+        let rate = player.playback.frame_rate;
+        let last_due = (0..25_usize)
+            .take_while(|n| *n as f64 * 0.007 <= 0.5 / rate)
+            .last()
+            .unwrap();
+        assert!(
+            last_due > 0,
+            "frames closer than the clip's rate ({rate}): more than one due at its start"
+        );
+        player.playback.playing = false;
+        player.playback.show_frame = true;
+        assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(last_due));
+    }
+
+    /// A clip in ping-pong ticked more often than its frames come — a 25 fps
+    /// clip called by a 60 fps show — runs back from its end, and on again
+    /// from its start: the tick the playhead turned at had no frame due,
+    /// was left out, and the way back never set up; the clip went to its
+    /// start instead.
+    #[test]
+    fn a_ping_pong_clip_ticked_faster_than_its_frames_runs_back_from_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 2) else {
+            return;
+        };
+        for fifth in 0..5 {
+            let mut player = VideoPlayer::open(&path, false).unwrap();
+            player.playback.loop_mode = LoopMode::PingPong;
+            player.playback.ticks_every = 0.4 / player.playback.frame_rate;
+            assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(0));
+            let _ = shown_at_a_tick(&mut player, f64::from(fifth) * 0.08);
+            let shown: Vec<usize> = (0..300)
+                .filter_map(|_| shown_at_a_tick(&mut player, 0.4))
+                .collect();
+            let top = shown.iter().max().copied().unwrap_or_default();
+            let at_top = shown.iter().position(|n| *n == top).unwrap_or_default();
+            let back: Vec<usize> = shown[at_top + 1..].iter().copied().take(6).collect();
+            assert!(
+                top >= 48 && back.len() == 6 && back[0] >= 40 && back.windows(2).all(|p| p[1] < p[0]),
+                "{fifth} fifths between: back from the end, a frame at a time: {shown:?}"
+            );
+            // And forward again from its start, the same.
+            let way_back = &shown[at_top + 1..];
+            let bottom = way_back.iter().min().copied().unwrap_or(usize::MAX);
+            let at_bottom = way_back.iter().position(|n| *n == bottom).unwrap_or_default();
+            let on: Vec<usize> = way_back[at_bottom + 1..].iter().copied().take(6).collect();
+            assert!(
+                bottom <= 2 && on.len() == 6 && on[5] <= 12 && on.windows(2).all(|p| p[1] > p[0]),
+                "{fifth} fifths between: on from the start, a frame at a time: {shown:?}"
+            );
+        }
+    }
+
+    /// A ping-pong clip whose playhead reaches its in-point while frames of
+    /// the way back are still kept — the two can drift apart — turns there
+    /// all the same, on a tick with no frame due, and runs forward again from
+    /// its in-point: that tick left out, the clip stood on one frame for a
+    /// whole pass.
+    #[test]
+    fn a_ping_pong_clip_turns_at_its_in_point_though_frames_of_the_way_back_remain() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 2) else {
+            return;
+        };
+        let mut player = VideoPlayer::open(&path, false).unwrap();
+        let rate = player.playback.frame_rate;
+        player.playback.loop_mode = LoopMode::PingPong;
+        assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(0));
+        // To its end, and ten frames of the way back.
+        let shown: Vec<usize> = (0..60)
+            .filter_map(|_| shown_at_a_tick(&mut player, 1.0))
+            .collect();
+        assert!(
+            player.playback.reverse && player.cache_read_idx > 10,
+            "on its way back, most of it still to come: {shown:?}"
+        );
+        // Its playhead a tenth of a frame from its in-point, and a tick of a
+        // fifth of a frame: past the in-point, and no frame due.
+        player.playback.position = 0.1 / rate;
+        player.playback.frame_accumulator = 0.0;
+        let _ = shown_at_a_tick(&mut player, 0.2);
+        assert!(!player.playback.reverse, "turned at its in-point");
+        let on: Vec<usize> = (0..6)
+            .filter_map(|_| shown_at_a_tick(&mut player, 1.0))
+            .collect();
+        assert!(
+            on.len() >= 5 && on[0] <= 3 && on.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "and forward again from there, a frame a tick: {on:?}"
+        );
+    }
+
+    /// A frame with no picture in it is refused with an error, not handed to
+    /// the scaler — which ends the whole program over one.
+    #[test]
+    fn a_frame_with_no_picture_in_it_is_refused_not_scaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 2) else {
+            return;
+        };
+        let mut player = opened_between_ticks(&path, 0.0);
+        player.decoded = Video::empty();
+        assert!(player.convert_decoded().is_err(), "an error, and the program goes on");
+        assert_eq!(shown_at_a_tick(&mut player, 1.0), Some(1), "as does the clip");
+    }
+
+    /// A clip held at its out-point shows the frame half a frame's reach
+    /// always showed there — the nearest — wherever the line stood as it
+    /// came, and on its way no frame that one will not be.
+    #[test]
+    fn a_clip_held_at_its_out_point_shows_the_frame_it_always_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 4) else {
+            return;
+        };
+        // Its frames falling early, the line at its furthest as it comes:
+        // not the frame past the out-point.
+        let mut player = opened_between_ticks(&path, 0.6);
+        player.playback.out_point = 10.3 / player.playback.frame_rate;
+        let mut last = None;
+        for _ in 0..9 {
+            last = shown_at_a_tick(&mut player, 1.0).or(last);
+        }
+        assert_eq!(last, Some(10), "on its way");
+        assert!((player.early - EARLY.1).abs() < 1e-9, "the line at its furthest");
+        for _ in 0..10 {
+            last = shown_at_a_tick(&mut player, 1.0).or(last);
+        }
+        assert_eq!(last, Some(10), "held: the frame nearest the out-point");
+        // Its frames falling late, the line at its nearest: held, the frame
+        // nearest the out-point all the same, the one after.
+        let mut player = opened_between_ticks(&path, 0.4);
+        player.playback.out_point = 10.6 / player.playback.frame_rate;
+        let mut last = None;
+        for _ in 0..10 {
+            last = shown_at_a_tick(&mut player, 1.0).or(last);
+        }
+        assert_eq!(last, Some(10), "on its way");
+        assert!((player.early - EARLY.0).abs() < 1e-9, "the line at its nearest");
+        for _ in 0..10 {
+            last = shown_at_a_tick(&mut player, 1.0).or(last);
+        }
+        assert_eq!(last, Some(11), "held: the frame nearest the out-point");
+    }
+
+    /// A clip that stops at its out-point shows the frame nearest it there,
+    /// though the line had held that frame back on its way and the tick it
+    /// stopped at had no whole frame's time to it.
+    #[test]
+    fn a_clip_stopped_at_its_out_point_shows_the_frame_nearest_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 4) else {
+            return;
+        };
+        let mut player = opened_between_ticks(&path, 0.0);
+        let rate = player.playback.frame_rate;
+        player.playback.loop_mode = LoopMode::OneShot;
+        player.playback.ticks_every = 0.2 / rate;
+        player.playback.out_point = 1.7 / rate;
+        let mut last = None;
+        for _ in 0..5 {
+            last = shown_at_a_tick(&mut player, 0.2).or(last);
+        }
+        assert_eq!(last, Some(1), "a frame's time in");
+        // Its frames falling late: the line at its nearest.
+        player.early = EARLY.0;
+        for _ in 0..3 {
+            assert_eq!(shown_at_a_tick(&mut player, 0.2), None, "held back on its way");
+        }
+        assert_eq!(shown_at_a_tick(&mut player, 0.2), Some(2), "stopped: the nearest");
+        assert!(!player.playback.playing);
+    }
+
+    /// A playhead something else places — a transport chased, a modulator,
+    /// a pause — is shown the frame nearest it: the line keeps to half a
+    /// frame, and is left there.
+    #[test]
+    fn a_playhead_something_else_places_keeps_the_half_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 4) else {
+            return;
+        };
+        let mut player = opened_between_ticks(&path, 0.0);
+        let rate = player.playback.frame_rate;
+        player.playback.position = 10.0 / rate;
+        let line = |player: &VideoPlayer| (player.due() - player.playback.position) * rate;
+        let placed = |player: &mut VideoPlayer, what: &str| {
+            player.early = EARLY.1;
+            assert!((line(player) - 0.5).abs() < 1e-9, "{what}: half a frame");
+            player.settle(10.4 / rate);
+            assert!((player.early - EARLY_AT_FIRST).abs() < 1e-9, "{what}: left there");
+            player.early = EARLY.1;
+        };
+        player.early = EARLY.1;
+        assert!((line(&player) - 0.75).abs() < 1e-9, "by itself: as settled");
+        player.playback.chasing = true;
+        placed(&mut player, "chasing a transport");
+        player.playback.chasing = false;
+        player.playback.playing = false;
+        placed(&mut player, "paused");
+        player.playback.playing = true;
+        player.playback.set_modulation(modulation::PlaybackModulation {
+            speed: None,
+            position: modulation::PositionTarget::Offset(0.1),
+        });
+        placed(&mut player, "moved by a modulator");
+        player.playback.set_modulation(modulation::PlaybackModulation {
+            speed: None,
+            position: modulation::PositionTarget::Absolute(0.4),
+        });
+        placed(&mut player, "placed by a modulator");
+        // (Which may place it past the out-point: the frame nearest it still.)
+        player.playback.out_point = 8.0 / rate;
+        placed(&mut player, "placed past the out-point");
+        player.playback.out_point = 0.0;
+        player.playback.set_modulation(modulation::PlaybackModulation {
+            speed: Some(2.0),
+            position: modulation::PositionTarget::Free,
+        });
+        assert!((line(&player) - 0.75).abs() < 1e-9, "its speed alone modulated: by itself");
+        // Running, no further past the out-point than half a frame reaches;
+        // and held at it, half a frame.
+        player.playback.out_point = 10.1 / rate;
+        assert!((line(&player) - 0.6).abs() < 1e-9, "at the out-point: {}", line(&player));
+        player.playback.out_point = 10.0 / rate;
+        placed(&mut player, "held at its out-point");
+        // (A file that does not say how long it is has none.)
+        player.playback.out_point = 0.0;
+        player.playback.duration = 0.0;
+        assert!((line(&player) - 0.75).abs() < 1e-9, "of no known length: {}", line(&player));
+    }
+
+    /// The frames a clip shows over `ticks` ticks of a frame's time each,
+    /// its decoder looking ahead after each as its thread has it do.
+    fn played(player: &mut VideoPlayer, ticks: usize) -> Vec<Option<usize>> {
+        (0..ticks)
+            .map(|_| {
+                let shown = shown_at_a_tick(player, 1.0);
+                while player.look_ahead().unwrap() {}
+                shown
+            })
+            .collect()
+    }
+
+    /// A loop goes round with nothing sought and nothing emptied: its
+    /// decoder, sent the file's start again as it read the end, has the next
+    /// round's first frame waiting when the playhead goes round — every frame
+    /// shown once, the first after the last, round after round.
+    #[test]
+    fn a_loop_goes_round_without_its_decoder_starting_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 4) else {
+            return;
+        };
+        let mut player = opened_between_ticks(&path, 0.0);
+        player.playback.loop_mode = LoopMode::Loop;
+        while player.look_ahead().unwrap() {}
+        let sought = player.file_seeks;
+        let shown = played(&mut player, 320);
+        let expected: Vec<Option<usize>> = (1..=320).map(|k| Some(k % 100)).collect();
+        assert_eq!(shown, expected, "each frame once, round after round");
+        assert_eq!(player.file_seeks, sought, "nothing sought, nothing emptied");
+        assert_eq!(player.playback.seeks, 3, "and each round counted, as a seek was");
+        assert!(player.ahead.len() <= AHEAD, "no more kept ahead than is");
+        assert!(!player.splices_badly);
+    }
+
+    /// A loop goes round in step: a frame at every tick through its end,
+    /// the first after the last, wherever its frames' times fall between the
+    /// ticks and though the ticks come a little early and late. The
+    /// playhead was put back ON the in-point at the loop's end, what it had
+    /// run past the out-point dropped: a last frame shown before its time
+    /// left a tick with the playhead short of the out-point and nothing to
+    /// show — the last frame held, the loop a tick longer — and once round,
+    /// the playhead stood on the frames' very times, the next wrap a toss
+    /// (KJ's ten-second wall loop: a frame held at every second loop point,
+    /// nothing left out after it; four loops begun together held together;
+    /// 2026-11-30).
+    #[test]
+    fn a_loop_goes_round_in_step_wherever_its_frames_fall() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 4) else {
+            return;
+        };
+        let late = lateness(331, 0.1);
+        for tenth in [0, 3, 6, 9] {
+            let mut player = opened_between_ticks(&path, f64::from(tenth) / 10.0 + late[0]);
+            player.playback.loop_mode = LoopMode::Loop;
+            while player.look_ahead().unwrap() {}
+            let sought = player.file_seeks;
+            let shown: Vec<Option<usize>> = (1..=330)
+                .map(|k| {
+                    let shown = shown_at_a_tick(&mut player, 1.0 + late[k] - late[k - 1]);
+                    // (A frame is the next round's only while a round is
+                    // begun ahead: once the wrap has taken it, none is —
+                    // or the round after would find them waiting as its.)
+                    assert!(
+                        player.next.file_at.is_some() || player.ahead.iter().all(|next| !next.next_round),
+                        "{tenth} tenths between, tick {k}: no frame left the next round's after the wrap"
+                    );
+                    while player.look_ahead().unwrap() {}
+                    shown
+                })
+                .collect();
+            let first = shown[3].expect("a frame a tick");
+            let expected: Vec<Option<usize>> = (0..327).map(|k| Some((first + k) % 100)).collect();
+            assert_eq!(
+                shown[3..],
+                expected,
+                "{tenth} tenths between: a frame a tick, the first after the last"
+            );
+            assert_eq!(player.file_seeks, sought, "nothing sought");
+        }
+    }
+
+    /// So does a loop ticked at twice its rate — a 30 fps loop on a 60 fps
+    /// show: each frame at two ticks, the same two all along and through
+    /// its end. (Half its ticks move the playhead by no whole frame, and
+    /// are left out unless a frame has fallen due at them: the next round's
+    /// first, its time come before the playhead has gone round, is such a
+    /// frame.)
+    #[test]
+    fn a_loop_ticked_at_twice_its_rate_goes_round_in_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 4) else {
+            return;
+        };
+        let late = lateness(661, 0.04);
+        for sixteenth in 0..16 {
+            let mut player = opened_between_ticks(&path, f64::from(sixteenth) / 32.0 + late[0]);
+            player.playback.loop_mode = LoopMode::Loop;
+            player.playback.ticks_every = 0.5 / player.playback.frame_rate;
+            while player.look_ahead().unwrap() {}
+            let sought = player.file_seeks;
+            let shown: Vec<Option<usize>> = (1..=660)
+                .map(|k| {
+                    let shown = shown_at_a_tick(&mut player, 0.5 + late[k] - late[k - 1]);
+                    while player.look_ahead().unwrap() {}
+                    shown
+                })
+                .collect();
+            let what = format!("{sixteenth} thirty-seconds between: {shown:?}");
+            let mut last: Option<usize> = None;
+            for pair in shown[6..].windows(2) {
+                assert_ne!(pair[0].is_some(), pair[1].is_some(), "a frame every second tick: {what}");
+                if let Some(now) = pair[1] {
+                    if let Some(before) = last {
+                        assert_eq!(now, (before + 1) % 100, "each the one after the last: {what}");
+                    }
+                    last = Some(now);
+                }
+            }
+            assert_eq!(player.file_seeks, sought, "nothing sought");
+        }
+    }
+
+    /// So does a loop between an in- and an out-point, on a frame's time
+    /// or between two: a frame at every tick, each the one after the last
+    /// or the round's first after its last — never the frame before the
+    /// in-point, which the decoder keeps should none be nearer.
+    #[test]
+    fn a_trimmed_loop_goes_round_in_step_wherever_its_frames_fall() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 8) else {
+            return;
+        };
+        let late = lateness(331, 0.1);
+        for (from, tenth) in [(60.0, 0), (60.0, 6), (60.4, 3), (60.4, 8), (60.7, 0), (60.7, 5)] {
+            let mut player = opened_between_ticks(&path, 0.0);
+            let rate = player.playback.frame_rate;
+            player.playback.loop_mode = LoopMode::Loop;
+            player.playback.in_point = from / rate;
+            player.playback.out_point = (from + 100.0) / rate;
+            player.seek_and_reset(from / rate).unwrap();
+            let _ = shown_at_a_tick(&mut player, 0.0);
+            let _ = shown_at_a_tick(&mut player, f64::from(tenth) / 10.0 + late[0]);
+            while player.look_ahead().unwrap() {}
+            let sought = player.file_seeks;
+            let shown: Vec<Option<usize>> = (1..=330)
+                .map(|k| {
+                    let shown = shown_at_a_tick(&mut player, 1.0 + late[k] - late[k - 1]);
+                    while player.look_ahead().unwrap() {}
+                    // (Of the next round's frames from the keyframe the
+                    // file went back to, ten before the in-point here, only
+                    // the last is kept: the others would fill the few
+                    // places there are for frames decoded ahead, and the
+                    // round's first not be there in time for a longer way.)
+                    let before = player.ahead.iter().filter(|next| player.before_the_round(next)).count();
+                    assert!(before <= 1, "from frame {from}, tick {k}: {before} kept from before the in-point");
+                    shown
+                })
+                .collect();
+            let what = format!("from frame {from}, {tenth} tenths between: {shown:?}");
+            let mut rounds = 0;
+            for pair in shown[3..].windows(2) {
+                let (Some(before), Some(now)) = (pair[0], pair[1]) else {
+                    panic!("a tick showed nothing: {what}");
+                };
+                if now < before {
+                    rounds += 1;
+                    assert!(now + 99 == before && now >= 60, "the round's first after its last: {what}");
+                } else {
+                    assert_eq!(now, before + 1, "each the one after the last: {what}");
+                }
+            }
+            assert_eq!(rounds, 3, "three times round: {what}");
+            assert_eq!(player.file_seeks, sought, "nothing sought");
+        }
+    }
+
+    /// A loop between an in- and an out-point goes round the same way: the
+    /// frames past its out-point are left out as the decoder comes to them,
+    /// of the frames from the keyframe to its in-point only the last is
+    /// kept, and the round begins at the frame nearest its in-point.
+    #[test]
+    fn a_trimmed_loop_goes_round_from_its_in_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 8) else {
+            return;
+        };
+        let mut player = opened_between_ticks(&path, 0.0);
+        let rate = player.playback.frame_rate;
+        player.playback.loop_mode = LoopMode::Loop;
+        player.playback.in_point = 60.0 / rate;
+        player.playback.out_point = 160.0 / rate;
+        player.seek_and_reset(60.0 / rate).unwrap();
+        assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(60));
+        while player.look_ahead().unwrap() {}
+        let sought = player.file_seeks;
+        // To its last frame: the next round's waits, from its in-point on.
+        let shown = played(&mut player, 99);
+        assert_eq!(shown[98], Some(159), "at its last frame");
+        let waiting: Vec<f64> = player.ahead.iter().map(|next| next.at * rate).collect();
+        assert!(
+            player.ahead.iter().all(|next| next.next_round)
+                && waiting.first().is_some_and(|at| (at - 60.0).abs() < 0.01),
+            "the next round's frames from its in-point on, none before it: {waiting:?}"
+        );
+        let shown = played(&mut player, 150);
+        let expected: Vec<Option<usize>> = (100..250).map(|k| Some(60 + k % 100)).collect();
+        assert_eq!(shown, expected, "frames 60 to 159, round after round");
+        assert_eq!(player.file_seeks, sought, "nothing sought, nothing emptied");
+    }
+
+    /// Where the decoder is not a round ahead, a loop goes round by a seek,
+    /// as it did, to the same frames: a decoder never asked to look ahead; a
+    /// loop of few frames; a clip whose decoder is not trusted to hand every
+    /// frame over when fed on (MPEG-4 here).
+    #[test]
+    fn a_loop_not_decoded_ahead_goes_round_by_a_seek() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 4) else {
+            return;
+        };
+        let rounds = |player: &mut VideoPlayer, ticks: usize, frames: usize, what: &str| {
+            let sought = player.file_seeks;
+            let shown = played(player, ticks);
+            let expected: Vec<Option<usize>> = (1..=ticks).map(|k| Some(k % frames)).collect();
+            assert_eq!(shown, expected, "{what}: the same frames");
+            assert_eq!(
+                (player.file_seeks - sought) as usize,
+                ticks / frames,
+                "{what}: by a seek each time round"
+            );
+        };
+        // Never asked to look ahead.
+        let mut player = opened_between_ticks(&path, 0.0);
+        player.playback.loop_mode = LoopMode::Loop;
+        let sought = player.file_seeks;
+        let shown: Vec<Option<usize>> = (1..=110).map(|_| shown_at_a_tick(&mut player, 1.0)).collect();
+        let expected: Vec<Option<usize>> = (1..=110).map(|k| Some(k % 100)).collect();
+        assert_eq!(shown, expected, "never asked to look ahead: the same frames");
+        assert_eq!(player.file_seeks, sought + 1, "by a seek");
+
+        // Of few frames: fewer than a decoder may hold back.
+        let mut player = opened_between_ticks(&path, 0.0);
+        player.playback.loop_mode = LoopMode::Loop;
+        player.playback.out_point = 40.0 / player.playback.frame_rate;
+        rounds(&mut player, 90, 40, "a loop of forty frames");
+
+        // A decoder not trusted with it.
+        let other = ["-c:v", "mpeg4", "-q:v", "2", "-g", "25"];
+        let Some(path) = numbered_clip(dir.path(), (320, 176), 25, 4, "", &other) else {
+            return;
+        };
+        let mut player = opened_between_ticks(&path, 0.0);
+        player.playback.loop_mode = LoopMode::Loop;
+        assert!(!player.splices());
+        rounds(&mut player, 210, 100, "an MPEG-4 clip");
+    }
+
+    /// A round begun ahead for a loop that then changes is undone, and the
+    /// clip plays on from where it is: its out-point moved further on (the
+    /// next round's first frames waited for a wrap a long way off, and
+    /// nothing was shown till then); its in-point moved; its mode changed to
+    /// one that holds its last frame.
+    #[test]
+    fn a_round_begun_ahead_is_undone_when_the_loop_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 8) else {
+            return;
+        };
+        // A loop of frames 0 to 99, played to its 98th: the file has gone
+        // back, the next round's first frame waits.
+        let near_its_end = || {
+            let mut player = opened_between_ticks(&path, 0.0);
+            player.playback.loop_mode = LoopMode::Loop;
+            player.playback.out_point = 100.0 / player.playback.frame_rate;
+            while player.look_ahead().unwrap() {}
+            let shown = played(&mut player, 98);
+            assert_eq!(shown[97], Some(98));
+            assert!(
+                player.ahead.iter().any(|next| next.next_round),
+                "the next round's first frame waits"
+            );
+            player
+        };
+        let rate = 25.0;
+
+        // Its out-point moved on: it plays on past where it was.
+        let mut player = near_its_end();
+        player.playback.out_point = 150.0 / rate;
+        let shown = played(&mut player, 6);
+        let expected: Vec<Option<usize>> = (99..105).map(Some).collect();
+        assert_eq!(shown, expected, "on past its old out-point");
+
+        // Its in-point moved: round to where it begins now.
+        let mut player = near_its_end();
+        player.playback.in_point = 20.0 / rate;
+        let shown = played(&mut player, 4);
+        assert_eq!(shown, [Some(99), Some(20), Some(21), Some(22)], "round to its new in-point");
+
+        // Found to splice badly meanwhile (its round not come out whole,
+        // say): the round begun ahead is not taken — round by a seek.
+        let mut player = near_its_end();
+        player.splices_badly = true;
+        let sought = player.file_seeks;
+        let shown = played(&mut player, 4);
+        assert_eq!(shown, [Some(99), Some(0), Some(1), Some(2)], "round all the same");
+        assert_eq!(player.file_seeks, sought + 1, "by a seek");
+        // Nor is any of that round shown before the seek: its first frame's
+        // time come, with frames shown a little before their times, it
+        // stays where it is — not shown, and then again after the seek.
+        let mut player = opened_between_ticks(&path, 0.7);
+        player.playback.loop_mode = LoopMode::Loop;
+        player.playback.out_point = 100.0 / player.playback.frame_rate;
+        while player.look_ahead().unwrap() {}
+        let shown = played(&mut player, 97);
+        assert_eq!(shown[96], Some(98));
+        player.splices_badly = true;
+        let shown: Vec<usize> = played(&mut player, 5).into_iter().flatten().collect();
+        assert_eq!(shown, [99, 0, 1, 2], "its first frame once, after the seek: {shown:?}");
+
+        // Held at its last frame instead: the frame nearest its out-point
+        // stays, and nothing of a next round is shown.
+        let mut player = near_its_end();
+        player.playback.loop_mode = LoopMode::HoldLast;
+        let shown = played(&mut player, 6);
+        let last = shown.iter().flatten().last().copied();
+        assert!(
+            shown.iter().flatten().all(|frame| (99..=100).contains(frame)) && last.is_some(),
+            "held at its out-point: {shown:?}"
+        );
+        assert!(player.ahead.iter().all(|next| !next.next_round));
+    }
+
+    /// An H.264 packet is a clean start of a round only if it is an IDR
+    /// picture: in an MP4's packets, each part led by its length, and in a
+    /// transport stream's, by a start code; whatever else comes before the
+    /// picture itself.
+    #[test]
+    fn an_h264_round_begins_cleanly_only_at_an_idr_picture() {
+        assert_eq!(h264_nal_length(&[1, 100, 0, 31, 0xff, 0xe1, 0]), Some(4));
+        assert_eq!(h264_nal_length(&[1, 100, 0, 31, 0xfd, 0xe1, 0]), Some(2));
+        assert_eq!(h264_nal_length(&[0, 0, 0, 1, 0x67, 0, 0]), None, "start codes");
+        assert_eq!(h264_nal_length(&[]), None);
+        let four = Some(4);
+        assert!(h264_idr(&[0, 0, 0, 2, 0x65, 0x88], four), "an IDR slice");
+        assert!(!h264_idr(&[0, 0, 0, 2, 0x41, 0x9a], four), "another picture's");
+        assert!(
+            h264_idr(&[0, 0, 0, 1, 0x06, 0, 0, 0, 1, 0x67, 0, 0, 0, 2, 0x65, 0x88], four),
+            "after its SEI and SPS"
+        );
+        assert!(
+            !h264_idr(&[0, 0, 0, 1, 0x06, 0, 0, 0, 2, 0x61, 0x88], four),
+            "a recovery point's picture is none"
+        );
+        assert!(!h264_idr(&[0, 0, 0, 9, 0x65], four), "cut short");
+        assert!(!h264_idr(&[0, 0, 0, 1, 0x65], four), "a header and no more");
+        assert!(!h264_idr(&[0, 0, 0, 2, 0xe5, 0x88], four), "the bit set that must not be");
+        assert!(!h264_idr(&[], four));
+        assert!(h264_idr(&[0, 2, 0x65, 0x88], Some(2)), "lengths of two bytes");
+        assert!(h264_idr(&[0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x65, 0x88], None), "by start codes");
+        assert!(!h264_idr(&[0, 0, 1, 0x41, 0x9a], None));
+        assert!(!h264_idr(&[0, 0, 1], None));
+        assert!(
+            !h264_idr(&[0, 0, 1, 0x65, 0, 0, 1, 0x41, 0x9a], None),
+            "a header and no more, before another picture's"
+        );
+        assert!(h264_idr(&[0, 0, 1, 0x06, 5, 0, 0, 0, 1, 0x65, 0x88], None), "a longer start code after");
+        assert!(
+            !h264_idr(&[0, 0, 1, 0x65, 0, 0, 0, 1, 0x41, 0x9a], None),
+            "a header alone before a longer start code"
+        );
+    }
+
+    /// A loop that begins at a keyframe which is no IDR picture — an open
+    /// GOP's — goes round by a seek, to the right frames, and is not fed on
+    /// without one again.
+    #[test]
+    fn a_loop_from_a_keyframe_that_is_no_idr_goes_round_by_a_seek() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = [
+            "-c:v", "libx264", "-preset", "veryfast", "-qp", "4", "-bf", "3", "-g", "25",
+            "-x264-params", "open-gop=1",
+        ];
+        let Some(path) = numbered_clip(dir.path(), (320, 180), 25, 8, "", &open) else {
+            return;
+        };
+        let mut player = opened_between_ticks(&path, 0.0);
+        let rate = player.playback.frame_rate;
+        player.playback.loop_mode = LoopMode::Loop;
+        player.playback.in_point = 75.0 / rate;
+        player.playback.out_point = 175.0 / rate;
+        player.seek_and_reset(75.0 / rate).unwrap();
+        assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(75));
+        while player.look_ahead().unwrap() {}
+        let sought = player.file_seeks;
+        let shown = played(&mut player, 250);
+        let expected: Vec<Option<usize>> = (1..=250).map(|k| Some(75 + k % 100)).collect();
+        assert_eq!(shown, expected, "frames 75 to 174, round after round");
+        assert!(player.splices_badly, "found at its first round's end");
+        assert_eq!(player.file_seeks, sought + 2, "by a seek each time round");
+
+        // And should its out-point move on once the file has gone back and
+        // found no clean start, it plays on all the same.
+        let mut player = opened_between_ticks(&path, 0.0);
+        player.playback.loop_mode = LoopMode::Loop;
+        player.playback.in_point = 75.0 / rate;
+        player.playback.out_point = 175.0 / rate;
+        player.seek_and_reset(75.0 / rate).unwrap();
+        assert_eq!(shown_at_a_tick(&mut player, 0.0), Some(75));
+        let shown = played(&mut player, 98);
+        assert_eq!(shown[97], Some(173));
+        assert!(player.splices_badly && player.eof_sent, "the file went back, to no clean start");
+        player.playback.out_point = 0.0;
+        let shown = played(&mut player, 6);
+        let expected: Vec<Option<usize>> = (174..180).map(Some).collect();
+        assert_eq!(shown, expected, "on past its old out-point");
+    }
+
+    /// A round's frames have all come out of the decoder if the last was no
+    /// more than a frame and a half before the round's end: fewer, and the
+    /// decoder dropped some when it was fed the next round — it is not fed
+    /// so again.
+    #[test]
+    fn a_rounds_tail_is_whole_to_within_a_frame_of_its_end() {
+        let frame = 1.0 / 25.0;
+        assert!(tail_whole(4.0 - frame, 4.0, frame), "its last frame");
+        assert!(tail_whole(4.0 - 1.4 * frame, 4.0, frame), "an out-point between two frames");
+        assert!(!tail_whole(4.0 - 3.0 * frame, 4.0, frame), "two frames short");
+    }
+
+    /// The frame after the one shown is decoded once that one is handed
+    /// over, not at the tick — and not for a clip nothing will show it of:
+    /// suspended, paused, running back or chasing a transport.
+    #[test]
+    fn the_frame_after_is_decoded_once_this_one_is_handed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = small_numbered_clip(dir.path(), 4) else {
+            return;
+        };
+        let mut player = opened_between_ticks(&path, 0.0);
+        let rate = player.playback.frame_rate;
+        for k in 1..=5 {
+            assert_eq!(shown_at_a_tick(&mut player, 1.0), Some(k));
+        }
+        assert!(player.ahead.is_empty(), "not decoded at the tick");
+        let nothing_ahead = |player: &mut VideoPlayer, what: &str| {
+            assert!(!player.look_ahead().unwrap());
+            assert!(player.ahead.is_empty(), "{what}: nothing decoded ahead");
+        };
+        player.playback.suspended = true;
+        nothing_ahead(&mut player, "suspended");
+        player.playback.suspended = false;
+        player.playback.playing = false;
+        nothing_ahead(&mut player, "paused");
+        player.playback.playing = true;
+        player.playback.reverse = true;
+        nothing_ahead(&mut player, "running back");
+        player.playback.reverse = false;
+        player.playback.chasing = true;
+        nothing_ahead(&mut player, "chasing a transport");
+        player.playback.chasing = false;
+        // One at a call, and as many as are kept ahead: no more.
+        for more in [true, true, true, false, false] {
+            assert_eq!(player.look_ahead().unwrap(), more);
+        }
+        let ahead: Vec<f64> = player.ahead.iter().map(|next| next.at * rate).collect();
+        assert_eq!(ahead.len(), AHEAD);
+        for (frame, at) in (6..).zip(&ahead) {
+            assert!((at - f64::from(frame)).abs() < 0.01, "the frames after it, in turn: {ahead:?}");
+        }
+        for frame in 6..=10 {
+            assert_eq!(shown_at_a_tick(&mut player, 1.0), Some(frame), "each shown at its tick");
+        }
+    }
+
+    /// A clip's ends are counted: one at each tick its playhead reaches its
+    /// end at — a loop's every time round, a clip that stops there once, one
+    /// held there at every tick.
+    #[test]
+    fn a_clips_ends_are_counted() {
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let ends_after = |mode: LoopMode| {
+            let mut playback = PlaybackState::new(0.2, 25.0);
+            playback.loop_mode = mode;
+            playback.last_advance = now;
+            for tick in 1..=10 {
+                playback.advance_at(now + ms(80) * tick);
+            }
+            playback.ends
+        };
+        assert_eq!(ends_after(LoopMode::Loop), 3, "a 0.2 s loop: every third tick of 80 ms");
+        assert_eq!(ends_after(LoopMode::OneShot), 1, "stopped there");
+        assert_eq!(ends_after(LoopMode::HoldLast), 8, "held there: every tick from the third");
+        let snapshot = {
+            let mut playback = PlaybackState::new(0.2, 25.0);
+            playback.ends = 7;
+            PlaybackSnapshot::from_state(&playback)
+        };
+        assert_eq!(snapshot.ends, 7, "and said to whoever reads the clip's state");
+        // A clip chasing a transport that stands past its end: one at every
+        // tick it is held there.
+        let mut chased = PlaybackState::new(10.0, 30.0);
+        chased.transport_sync.mode = TransportSyncMode::Always;
+        for _ in 0..3 {
+            chased.set_chase_transport(chase::ChaseTransport {
+                position: 50.0,
+                running: true,
+                discontinuity: false,
+                fps: 30.0,
+            });
+            chased.advance_frame();
+            assert!(chased.chasing && chased.reached_end);
+        }
+        assert_eq!(chased.ends, 3, "held at its end by the transport");
+    }
+
+    /// A tick moves the playhead as far as whoever ticks it says, in the
+    /// clip's frames — a whole frame when nobody has said, and at the most.
+    #[test]
+    fn a_tick_moves_the_playhead_a_frame_at_the_most() {
+        let mut playback = PlaybackState::new(10.0, 25.0);
+        assert!((playback.tick_step() - 1.0).abs() < 1e-12, "nobody has said");
+        playback.ticks_every = 1.0 / 50.0;
+        assert!((playback.tick_step() - 0.5).abs() < 1e-12, "a 50 fps show");
+        playback.speed = -1.0;
+        assert!((playback.tick_step() - 0.5).abs() < 1e-12, "backwards as far");
+        playback.speed = 0.5;
+        assert!((playback.tick_step() - 0.25).abs() < 1e-12, "at half speed half");
+        playback.speed = 4.0;
+        assert!((playback.tick_step() - 1.0).abs() < 1e-12, "a frame at the most");
+        playback.set_modulation(modulation::PlaybackModulation {
+            speed: Some(0.5),
+            position: modulation::PositionTarget::Free,
+        });
+        assert!((playback.tick_step() - 0.25).abs() < 1e-12, "the speed a modulator holds");
+    }
+
+    /// A draw stands the decode thread's own clock back two of the show's
+    /// frames — as far apart as they really come, where the show draws
+    /// slower than it says, and never as long as a tenth of a second — lets
+    /// the next draw call again, and says the time between the ticks it
+    /// brings: the show's, once the renderer has said its rate. And the
+    /// draws' spacing is the show's own: read as it calls.
+    #[test]
+    fn a_draw_stands_the_decoders_own_clock_back_two_of_the_shows_frames() {
+        let ms = std::time::Duration::from_millis;
+        let inboxes = DecodeInboxes::default();
+        inboxes.drawn.store(true, Ordering::Release);
+        let now = std::time::Instant::now();
+        let mut next_frame_at = now;
+        assert_eq!(called_by_a_draw(&mut next_frame_at, now, ms(20), None, &inboxes), ms(20));
+        assert_eq!(next_frame_at, now + ms(40), "the first draw: as the renderer says");
+        assert!(!inboxes.drawn.load(Ordering::Acquire), "the next draw calls again");
+        let stood_back = |since_last| {
+            let mut next_frame_at = now;
+            let every = called_by_a_draw(&mut next_frame_at, now, ms(20), Some(since_last), &inboxes);
+            assert_eq!(every, ms(20), "the ticks are told the show's own frame time");
+            next_frame_at - now
+        };
+        assert_eq!(stood_back(ms(30)), ms(60), "a show drawing slower than it says");
+        assert_eq!(stood_back(ms(5)), ms(40), "two draws close together: no less");
+        assert_eq!(stood_back(ms(60)), ms(90), "never longer than a tick may count");
+        assert_eq!(stood_back(ms(10_000)), ms(90), "nor after a long while undrawn");
+        assert_eq!(show_period(ms(40), &AtomicU32::new(0)), ms(40), "not said: the clip's");
+        assert_eq!(show_period(ms(40), &AtomicU32::new(50)), ms(20), "a 50 fps show");
+
+        // Its own clock ticks no slower than a tick may count for, nor waits
+        // longer — but for a suspended clip, whose playhead stands.
+        let none = AtomicU32::new(0);
+        assert_eq!(tick_interval(false, 25.0, &none), ms(40), "a clip's own rate");
+        assert_eq!(tick_interval(false, 5.0, &none), ms(90), "of few frames a second");
+        assert_eq!(tick_interval(true, 5.0, &none), SUSPENDED_WAKE, "suspended");
+        let waits = |from_now: u64, suspended, since: u64| {
+            let mut next_frame_at = std::time::Instant::now() + ms(from_now);
+            wait_for_a_tick(&mut next_frame_at, ms(40), suspended, ms(since))
+        };
+        let to_the_next = waits(30, false, 0);
+        assert!(to_the_next <= ms(30) && to_the_next > ms(20), "to its next tick");
+        assert_eq!(waits(170, false, 0), ms(90), "never longer than a tick may count for");
+        assert_eq!(waits(170, false, 30), ms(60), "from where the last tick began");
+        assert_eq!(waits(170, false, 120), ms(0), "a tick that took longer: at once");
+        assert!(waits(170, true, 30) > ms(160), "suspended: as long as it likes");
+
+        // The time between two draws is taken as the show calls, whenever
+        // the thread gets round to them: a thread held up reading its file.
+        let (reading, read) = std::sync::mpsc::channel();
+        let handle = VideoDecodeHandle::spawn_player(
+            SlowPlayer {
+                playback: PlaybackState::new(10.0, 30.0),
+                reading,
+                frame: vec![0; 16],
+            },
+            "slow-decode",
+        );
+        read.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the decoder is reading");
+        handle.drawn();
+        assert_eq!(handle.inboxes.draws_apart(), None, "one draw: not known yet");
+        std::thread::sleep(ms(30));
+        handle.drawn();
+        let apart = handle.inboxes.draws_apart().expect("two draws");
+        assert!(apart >= ms(30) && apart < ms(500), "as the show drew: {apart:?}");
+    }
+
+    /// What a [`Watched`] player was asked to do.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Did {
+        /// A tick, told this of the time between ticks.
+        Ticked(f64),
+        LookedAhead,
+    }
+
+    /// What a [`Watched`] player did, and when.
+    type Done = Arc<Mutex<Vec<(std::time::Instant, Did)>>>;
+
+    /// A player that keeps what it was asked to do, its playhead moving on
+    /// as a clip's does; each tick and each look ahead takes as long as it
+    /// is given, and a tick shows `frame` if it has one.
+    struct Watched {
+        playback: PlaybackState,
+        done: Done,
+        a_tick_takes: std::time::Duration,
+        a_look_takes: std::time::Duration,
+        frame: Option<Vec<u8>>,
+    }
+
+    impl FramePlayer for Watched {
+        fn playback(&mut self) -> &mut PlaybackState {
+            &mut self.playback
+        }
+        fn playback_state(&self) -> &PlaybackState {
+            &self.playback
+        }
+        fn next_frame(&mut self) -> Result<Option<&[u8]>> {
+            self.playback.advance_frame();
+            let told = Did::Ticked(self.playback.ticks_every);
+            self.done.lock().unwrap().push((std::time::Instant::now(), told));
+            std::thread::sleep(self.a_tick_takes);
+            Ok(self.frame.as_deref())
+        }
+        fn seek_and_reset(&mut self, _time_secs: f64) -> Result<()> {
+            Ok(())
+        }
+        fn width(&self) -> u32 {
+            2
+        }
+        fn height(&self) -> u32 {
+            2
+        }
+        fn look_ahead(&mut self) -> Result<bool> {
+            let now = std::time::Instant::now();
+            self.done.lock().unwrap().push((now, Did::LookedAhead));
+            std::thread::sleep(self.a_look_takes);
+            Ok(false)
+        }
+    }
+
+    /// The decode thread of a clip of `fps` frames a second with a
+    /// [`Watched`] player, `set` up first, and what that player does.
+    fn watched(fps: f64, set: impl FnOnce(&mut Watched)) -> (VideoDecodeHandle, Done) {
+        let done = Done::default();
+        let mut player = Watched {
+            playback: PlaybackState::new(60.0, fps),
+            done: done.clone(),
+            a_tick_takes: std::time::Duration::ZERO,
+            a_look_takes: std::time::Duration::ZERO,
+            frame: None,
+        };
+        set(&mut player);
+        (VideoDecodeHandle::spawn_player(player, "watched"), done)
+    }
+
+    /// When each tick from the `from`th thing done on came, and what it was
+    /// told of the time between ticks.
+    fn ticks(done: &Done, from: usize) -> Vec<(std::time::Instant, f64)> {
+        let done = done.lock().unwrap();
+        done[from..]
+            .iter()
+            .filter_map(|(at, did)| match did {
+                Did::Ticked(every) => Some((*at, *every)),
+                Did::LookedAhead => None,
+            })
+            .collect()
+    }
+
+    /// How many of `ticks` were told `every` of the time between ticks.
+    fn told(ticks: &[(std::time::Instant, f64)], every: f64) -> usize {
+        ticks.iter().filter(|(_, told)| (told - every).abs() < 1e-9).count()
+    }
+
+    /// A clip's decode thread works as each of the show's frames is drawn —
+    /// a 2 fps clip called ten times in a fifth of a second ticks at every
+    /// call, told the show's frame time — and by its own clock again, and
+    /// told so, once nothing draws it: every 90 ms, a clip of so few frames
+    /// (see `TICKS_APART_AT_MOST`). (One tick of its own is let through
+    /// among the calls: a machine that keeps this test waiting 90 ms
+    /// between two of them has the clock tick, rightly.)
+    #[test]
+    fn a_clips_decoder_works_as_the_shows_frames_are_drawn_and_by_itself_without_them() {
+        let ms = std::time::Duration::from_millis;
+        let (handle, done) = watched(2.0, |_| {});
+        handle.set_output_fps(10);
+        std::thread::sleep(ms(100));
+        let by_itself = done.lock().unwrap().len();
+        assert!(by_itself >= 1, "its first tick, by itself");
+        for _ in 0..10 {
+            handle.drawn();
+            std::thread::sleep(ms(20));
+        }
+        let drawn = done.lock().unwrap().len();
+        let called = ticks(&done, by_itself);
+        assert!(
+            told(&called, 0.1) >= 8 && called.len() - told(&called, 0.1) <= 1,
+            "a tick at each call, told the show's frame time, none of its own between: {called:?}"
+        );
+        // Nothing draws it: its own clock again.
+        std::thread::sleep(ms(900));
+        let alone = ticks(&done, drawn);
+        assert!(
+            (5..=11).contains(&alone.len()) && told(&alone, 0.09) == alone.len(),
+            "by its own clock again, told its own: {alone:?}"
+        );
+    }
+
+    /// A show that draws slower than it says it does — every 40 ms, saying
+    /// sixty frames a second — still calls every tick: the thread's own
+    /// clock stands back by the draws as they come, not as they were said
+    /// to, and does not tick between two of them. (One such tick is let
+    /// through, as above.)
+    #[test]
+    fn a_show_drawing_slower_than_it_says_still_calls_every_tick() {
+        let ms = std::time::Duration::from_millis;
+        let (handle, done) = watched(2.0, |_| {});
+        handle.set_output_fps(60);
+        std::thread::sleep(ms(50));
+        handle.drawn();
+        std::thread::sleep(ms(40));
+        handle.drawn();
+        std::thread::sleep(ms(40));
+        // From the third draw on, how far apart they come is known.
+        let third = done.lock().unwrap().len();
+        for _ in 0..8 {
+            handle.drawn();
+            std::thread::sleep(ms(40));
+        }
+        let since = ticks(&done, third);
+        assert!(
+            told(&since, 1.0 / 60.0) >= 6 && told(&since, 0.09) <= 1,
+            "a tick a draw, none of its own between: {since:?}"
+        );
+    }
+
+    /// A clip the show draws only now and then — every 150 ms — keeps time:
+    /// its thread's clock does not stand back so long that the playhead,
+    /// which counts no tick as more than a tenth of a second, loses the
+    /// rest at every draw (it ran at two thirds of its speed, against a
+    /// soundtrack that did not).
+    #[test]
+    fn a_clip_the_show_draws_only_now_and_then_keeps_time() {
+        let ms = std::time::Duration::from_millis;
+        let (handle, _done) = watched(25.0, |_| {});
+        handle.set_output_fps(20);
+        std::thread::sleep(ms(50));
+        let (began, from) = (std::time::Instant::now(), handle.playback_snapshot().position_now());
+        for _ in 0..8 {
+            handle.drawn();
+            std::thread::sleep(ms(150));
+        }
+        let (passed, moved) = (
+            began.elapsed().as_secs_f64(),
+            handle.playback_snapshot().position_now() - from,
+        );
+        assert!(
+            moved > passed * 0.85,
+            "the playhead moved {moved:.2} s in {passed:.2} s"
+        );
+        // Nor with a command just after each draw: woken by it between two
+        // ticks, the clock had its next one a tick further off.
+        let (began, from) = (std::time::Instant::now(), handle.playback_snapshot().position_now());
+        for _ in 0..8 {
+            handle.drawn();
+            std::thread::sleep(ms(10));
+            handle.send(VideoCommand::SetSpeed(1.0));
+            std::thread::sleep(ms(140));
+        }
+        let (passed, moved) = (
+            began.elapsed().as_secs_f64(),
+            handle.playback_snapshot().position_now() - from,
+        );
+        assert!(
+            moved > passed * 0.85,
+            "with a command after each draw the playhead moved {moved:.2} s in {passed:.2} s"
+        );
+    }
+
+    /// A clip of few frames a second keeps time by its thread's own clock:
+    /// ticked only as often as its frames come — five times a second — its
+    /// playhead, which counts no tick as more than a tenth of a second, ran
+    /// at half its speed.
+    #[test]
+    fn a_clip_of_few_frames_a_second_keeps_time() {
+        let ms = std::time::Duration::from_millis;
+        let (handle, _done) = watched(5.0, |_| {});
+        std::thread::sleep(ms(50));
+        let (began, from) = (std::time::Instant::now(), handle.playback_snapshot().position_now());
+        std::thread::sleep(ms(1000));
+        let (passed, moved) = (
+            began.elapsed().as_secs_f64(),
+            handle.playback_snapshot().position_now() - from,
+        );
+        assert!(
+            moved > passed * 0.85,
+            "the playhead moved {moved:.2} s in {passed:.2} s"
+        );
+    }
+
+    /// A clip woken and drawn in the one show frame — as one coming back
+    /// into the picture is — is ticked by that draw, told the show's frame
+    /// time, with no tick of its own clock on its heels: waking set the
+    /// thread's clock to tick at once, whatever the draw had set.
+    #[test]
+    fn a_clip_woken_and_drawn_at_once_is_ticked_by_that_draw() {
+        let ms = std::time::Duration::from_millis;
+        let (handle, done) = watched(50.0, |_| {});
+        handle.set_output_fps(10);
+        handle.set_suspended(true);
+        std::thread::sleep(ms(100));
+        let asleep = done.lock().unwrap().len();
+        handle.set_suspended(false);
+        handle.drawn();
+        std::thread::sleep(ms(250));
+        let since = ticks(&done, asleep);
+        let Some(by_the_draw) = since.iter().position(|(_, every)| (every - 0.1).abs() < 1e-9)
+        else {
+            panic!("no tick told the show's frame time: {since:?}");
+        };
+        // Its own clock stands back 90 ms from there.
+        let on_its_heels = since[by_the_draw + 1..]
+            .iter()
+            .filter(|(at, _)| at.duration_since(since[by_the_draw].0) < ms(70))
+            .count();
+        assert_eq!(on_its_heels, 0, "no tick of its own after the draw's: {since:?}");
+    }
+
+    /// The decode thread has the frame after got ready after every tick —
+    /// unless a draw calls already: that draw's tick comes first. (Ticks of
+    /// 150 ms, so a draw every 30 ms always waits as one ends.)
+    #[test]
+    fn the_decode_thread_looks_ahead_after_a_tick_unless_a_draw_waits() {
+        let ms = std::time::Duration::from_millis;
+        let (handle, done) = watched(2.0, |player| player.a_tick_takes = ms(150));
+        std::thread::sleep(ms(500));
+        let alone: Vec<Did> = done.lock().unwrap().iter().map(|(_, did)| *did).collect();
+        assert!(
+            alone.len() >= 4
+                && alone
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|pair| matches!(pair, [Did::Ticked(_), Did::LookedAhead])),
+            "a look ahead after every tick: {alone:?}"
+        );
+        for _ in 0..30 {
+            handle.drawn();
+            std::thread::sleep(ms(30));
+        }
+        // (From the second tick the draws called: the first may have begun
+        // before any did.)
+        let called: Vec<Did> = done.lock().unwrap()[alone.len()..]
+            .iter()
+            .map(|(_, did)| *did)
+            .collect();
+        let ticks_on_end = called
+            .split(|did| *did == Did::LookedAhead)
+            .map(<[Did]>::len)
+            .max()
+            .unwrap_or_default();
+        assert!(
+            ticks_on_end >= 3,
+            "no look ahead between the ticks of draws that wait: {called:?}"
+        );
+    }
+
+    /// A tick's frame is handed over before the frame after is got ready:
+    /// it is there to take a moment after its tick, while the look ahead —
+    /// 400 ms of it here — is still at work.
+    #[test]
+    fn a_frame_is_handed_over_before_the_next_is_looked_for() {
+        let ms = std::time::Duration::from_millis;
+        let (handle, done) = watched(2.0, |player| {
+            player.a_look_takes = ms(400);
+            player.frame = Some(vec![0; 16]);
+        });
+        std::thread::sleep(ms(100));
+        // The frame there is taken; the next comes with the tick after.
+        let first = handle.take_frame().expect("the first tick's frame");
+        handle.recycle(first);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !handle.waiting() {
+            assert!(std::time::Instant::now() < until, "no second frame");
+            std::thread::sleep(ms(2));
+        }
+        let there = std::time::Instant::now();
+        let its_tick = ticks(&done, 0)
+            .iter()
+            .map(|(at, _)| *at)
+            .filter(|at| *at <= there)
+            .max()
+            .expect("a tick before it");
+        assert!(
+            there.duration_since(its_tick) < ms(200),
+            "there {:?} after its tick: not after the look ahead",
+            there.duration_since(its_tick)
+        );
+    }
+
+    /// A decode thread held up reading its file is left one call, not one
+    /// for every frame the show draws meanwhile.
+    #[test]
+    fn a_decoder_held_up_is_left_one_call_not_one_a_frame() {
+        let (reading, read) = std::sync::mpsc::channel();
+        let handle = VideoDecodeHandle::spawn_player(
+            SlowPlayer {
+                playback: PlaybackState::new(10.0, 30.0),
+                reading,
+                frame: vec![0; 16],
+            },
+            "slow-decode",
+        );
+        read.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the decoder is reading");
+        assert!(handle.drawn(), "the first call goes");
+        assert!(!handle.drawn(), "no second behind it");
+        assert!(!handle.drawn(), "nor a third");
+    }
+
+    /// The clip to measure with: the one `NIDA_CLIP` names, or a numbered one
+    /// made here, 3840 by 1024 at 60 frames a second.
+    fn clip_to_measure(dir: &Path) -> Option<std::path::PathBuf> {
+        std::env::var_os("NIDA_CLIP")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let codec = ["-c:v", "h264_videotoolbox", "-b:v", "20M", "-g", "60"];
+                numbered_clip(dir, (3840, 1024), 60, 40, "", &codec)
+            })
+    }
+
+    /// Wait till `due`: asleep to a millisecond before it, then looking.
+    fn wait_till(due: std::time::Instant) {
+        loop {
+            let left = due.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            if left > std::time::Duration::from_millis(2) {
+                std::thread::sleep(left.saturating_sub(std::time::Duration::from_millis(1)));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// MEASUREMENT: what one frame of a wide 60 fps clip costs its decode
+    /// thread — decoded, brought to memory, made RGBA and copied out as the
+    /// thread copies it — on the media engine and in software.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_a_frame_of_a_wide_clip_costs_its_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = clip_to_measure(dir.path()) else {
+            return;
+        };
+        for hardware in [true, false] {
+            let mut player = VideoPlayer::open(&path, hardware).unwrap();
+            player.playback.loop_mode = LoopMode::Loop;
+            let frame = std::time::Duration::from_secs_f64(1.0 / player.playback.frame_rate);
+            let mut copy = Vec::new();
+            let mut cost = Vec::new();
+            for _ in 0..600 {
+                player.playback.last_advance =
+                    std::time::Instant::now().checked_sub(frame).unwrap();
+                let began = std::time::Instant::now();
+                if let Some(data) = player.next_frame().unwrap() {
+                    copy.clear();
+                    copy.extend_from_slice(data);
+                }
+                cost.push(began.elapsed().as_secs_f64() * 1000.0);
+            }
+            cost.sort_by(f64::total_cmp);
+            println!(
+                "{}x{} at {:.2}, {}: a frame costs {:.2} ms (the middle one), {:.2} (95 in 100), {:.2} (the most)",
+                player.width(),
+                player.height(),
+                player.playback.frame_rate,
+                if player.hardware_decode() { "the media engine" } else { "software" },
+                cost[cost.len() / 2],
+                cost[cost.len() * 95 / 100],
+                cost[cost.len() - 1],
+            );
+        }
+    }
+
+    /// MEASUREMENT: what going back to its start costs a clip's decoder, on
+    /// the media engine and in software: the seek of the file, and each of
+    /// the first frames after it, as the ticks at a loop's wrap have them.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_a_loops_wrap_costs_its_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = clip_to_measure(dir.path()) else {
+            return;
+        };
+        for hardware in [true, false] {
+            let mut player = VideoPlayer::open(&path, hardware).unwrap();
+            player.playback.loop_mode = LoopMode::Loop;
+            let frame = std::time::Duration::from_secs_f64(1.0 / player.playback.frame_rate);
+            let step = |player: &mut VideoPlayer| {
+                let now = player.playback.last_advance + frame;
+                let began = std::time::Instant::now();
+                let shown = player.next_frame_at(now).unwrap().is_some();
+                (began.elapsed().as_secs_f64() * 1000.0, shown)
+            };
+            for _ in 0..120 {
+                step(&mut player);
+            }
+            for round in 0..3 {
+                let began = std::time::Instant::now();
+                player.seek_file(0.0).unwrap();
+                let file = began.elapsed().as_secs_f64() * 1000.0;
+                player.sought = Some((0.0, 0.0));
+                player.early = EARLY_AT_FIRST;
+                player.playback.position = 0.0;
+                let first: Vec<String> = (0..6)
+                    .map(|_| {
+                        let (ms, shown) = step(&mut player);
+                        format!("{ms:.1}{}", if shown { "" } else { " (none)" })
+                    })
+                    .collect();
+                println!(
+                    "{}, round {round}: the file sought in {file:.1} ms; the ticks after: {} ms",
+                    if player.hardware_decode() { "the media engine" } else { "software" },
+                    first.join(", ")
+                );
+                for _ in 0..120 {
+                    step(&mut player);
+                }
+            }
+        }
+    }
+
+    /// MEASUREMENT: a loop's last second and first, tick by tick as its
+    /// thread works — the tick, then the look ahead — on the media engine and
+    /// in software: what each costs, the frame shown, and whether the file
+    /// was sought.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_a_loop_going_round_costs_tick_by_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = clip_to_measure(dir.path()) else {
+            return;
+        };
+        for hardware in [true, false] {
+            let mut player = VideoPlayer::open(&path, hardware).unwrap();
+            player.playback.loop_mode = LoopMode::Loop;
+            let rate = player.playback.frame_rate;
+            let frame = std::time::Duration::from_secs_f64(1.0 / rate);
+            let w = player.width() as usize;
+            // To a second before its end.
+            let near = player.playback.duration - 1.0;
+            player.seek_and_reset(near).unwrap();
+            let mut lines = Vec::new();
+            for tick in 0..90 {
+                let now = player.playback.last_advance + frame;
+                let began = std::time::Instant::now();
+                let shown = player.next_frame_at(now).unwrap().map(|data| number_of(data, w));
+                let ticked = began.elapsed().as_secs_f64() * 1000.0;
+                let began = std::time::Instant::now();
+                while player.look_ahead().unwrap() {}
+                let looked = began.elapsed().as_secs_f64() * 1000.0;
+                if ticked > 14.0 || looked > 14.0 || (50..70).contains(&tick) {
+                    lines.push(format!(
+                        "tick {tick}: {ticked:.1} ms, shows {shown:?}; looks ahead {looked:.1} ms (next round's: {})",
+                        player.ahead.front().is_some_and(|next| next.next_round)
+                    ));
+                }
+            }
+            println!(
+                "{} — file sought {} times:\n  {}",
+                if player.hardware_decode() { "the media engine" } else { "software" },
+                player.file_seeks,
+                lines.join("\n  ")
+            );
+        }
+    }
+
+    /// MEASUREMENT: what a clip's decode thread hands over by itself, looked
+    /// for every half millisecond for twenty seconds: how many frames, how
+    /// many of the clip's it never handed over, and how evenly they come —
+    /// each one's time against a clock of the clip's own rate.
+    #[test]
+    #[ignore = "a measurement, of twenty seconds"]
+    fn what_a_clips_decoder_hands_over_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = clip_to_measure(dir.path()) else {
+            return;
+        };
+        let mut player = VideoPlayer::open(&path, hwdecode::wanted()).unwrap();
+        player.playback.loop_mode = LoopMode::Loop;
+        let rate = player.playback.frame_rate;
+        let handle = VideoDecodeHandle::spawn_video(player);
+        handle.set_output_fps(60);
+        let w = handle.width as usize;
+        let began = std::time::Instant::now();
+        let mut came: Vec<(f64, usize)> = Vec::new();
+        while began.elapsed() < std::time::Duration::from_secs(20) {
+            if let Some(frame) = handle.take_frame() {
+                came.push((began.elapsed().as_secs_f64(), number_of(&frame.color_data, w)));
+                handle.recycle(frame);
+            }
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+        let came = &came[60.min(came.len())..];
+        let never: usize = came
+            .windows(2)
+            .map(|pair| pair[1].1.saturating_sub(pair[0].1 + 1))
+            .sum();
+        let mut gaps: Vec<f64> = came.windows(2).map(|pair| (pair[1].0 - pair[0].0) * 1000.0).collect();
+        gaps.sort_by(f64::total_cmp);
+        // Each one's time within a frame of the clip's rate, in frames.
+        let mut within: Vec<f64> = came.iter().map(|(at, _)| (at * rate).fract()).collect();
+        let first = within[0];
+        for phase in &mut within {
+            *phase = (*phase - first + 1.5).fract() - 0.5;
+        }
+        let (least, most) = within
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        println!(
+            "{} frames handed over in {:.1} s ({:.2} a second); {never} of the clip's never; \
+             between two: {:.2} ms the least, {:.2} the middle, {:.2} (99 in 100), {:.2} the most; \
+             within a frame's time they come from {least:+.2} to {most:+.2} of a frame round the first",
+            came.len(),
+            came[came.len() - 1].0 - came[0].0,
+            (came.len() - 1) as f64 / (came[came.len() - 1].0 - came[0].0),
+            gaps[0],
+            gaps[gaps.len() / 2],
+            gaps[gaps.len() * 99 / 100],
+            gaps[gaps.len() - 1],
+        );
+    }
+
+    /// MEASUREMENT: a 60 fps clip taken sixty times a second, as the show
+    /// takes it, the takes moved a sixteenth of a frame later against the
+    /// decoder's own clock every two seconds: at each step, the takes that
+    /// found nothing new and the frames no take ever got.
+    #[test]
+    #[ignore = "a measurement, of forty seconds"]
+    fn how_a_clip_at_the_shows_rate_keeps_step_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = clip_to_measure(dir.path()) else {
+            return;
+        };
+        let mut player = VideoPlayer::open(&path, hwdecode::wanted()).unwrap();
+        player.playback.loop_mode = LoopMode::Loop;
+        let handle = VideoDecodeHandle::spawn_video(player);
+        handle.set_output_fps(60);
+        let w = handle.width as usize;
+        let frame = std::time::Duration::from_secs_f64(1.0 / 60.0);
+        let began = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let (mut count, mut last) = (0_u32, None::<usize>);
+        let (mut all_empty, mut all_never) = (0, 0);
+        let calls = std::env::var_os("NIDA_MEASURE_NO_DRAWN").is_none();
+        // From each call to the frame it brings, milliseconds; those that
+        // took over 14 ms count as that.
+        let mut waits = Vec::new();
+        for step in 0..16_u32 {
+            let (mut empty, mut never) = (0, 0);
+            for _ in 0..120 {
+                wait_till(began + frame * count + frame * step / 16);
+                count += 1;
+                match handle.take_frame() {
+                    None => empty += 1,
+                    Some(taken) => {
+                        let number = number_of(&taken.color_data, w);
+                        if let Some(before) = last {
+                            never += number.saturating_sub(before + 1);
+                        }
+                        last = Some(number);
+                        handle.recycle(taken);
+                    }
+                }
+                // As a deck does when it has taken its frame.
+                if calls {
+                    let called = std::time::Instant::now();
+                    handle.drawn();
+                    while !handle.waiting()
+                        && called.elapsed() < std::time::Duration::from_millis(14)
+                    {
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                    waits.push(called.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            println!(
+                "takes {step:2} sixteenths later: {empty:3} of 120 found nothing new, {never:3} frames never taken"
+            );
+            all_empty += empty;
+            all_never += never;
+        }
+        println!("in all: {all_empty} of 1920 takes found nothing new, {all_never} frames never taken");
+        if !waits.is_empty() {
+            waits.sort_by(f64::total_cmp);
+            println!(
+                "from a call to its frame: {:.2} ms the least, {:.2} the middle, {:.2} (90 in 100), {:.2} (99 in 100); {} of {} took over 14 ms",
+                waits[0],
+                waits[waits.len() / 2],
+                waits[waits.len() * 9 / 10],
+                waits[waits.len() * 99 / 100],
+                waits.iter().filter(|w| **w >= 14.0).count(),
+                waits.len(),
+            );
+        }
     }
 }

@@ -192,7 +192,10 @@ pub(super) fn render_deck_column(
             let on = p.screen == screen;
             let usable = if learning { action.is_some() } else { showing };
             let response = ui
-                .add_enabled(usable, egui::Button::selectable(on, text))
+                .add_enabled(
+                    usable,
+                    over_the_talk(ui, egui::Button::selectable(false, text), text, on),
+                )
                 .on_hover_text(hover);
             if learning {
                 if let Some(action) = action {
@@ -643,9 +646,61 @@ pub(super) fn clicker_shortcuts(ui: &egui::Ui, data: &UIData, actions: &mut UIAc
     }
 }
 
+/// The dim red a button over the talk blinks to (the bright one is the
+/// stream's and the recording's).
+const OVER_DIM: egui::Color32 = egui::Color32::from_rgb(110, 20, 20);
+
+/// The fill of a button for what is put over a talk — Black, White — at
+/// `time` seconds: none while it is off; while it is on, red, bright and
+/// dim by turns twice a second. A talk blacked out and forgotten looks
+/// like a talk that will not play (the operator, 2026-11-17: "black and
+/// white should blink red while on").
+pub(super) fn over_fill(on: bool, time: f64) -> Option<egui::Color32> {
+    #[allow(clippy::cast_possible_truncation)]
+    let bright = (time * 2.0).floor() as i64 % 2 == 0;
+    on.then_some(if bright { super::stream::LIVE_RED } else { OVER_DIM })
+}
+
+/// A button for what is put over a talk (see [`over_fill`]): `off`, the
+/// panel's own button, while it is off — nothing of that changes; while
+/// it is on, blinking red, its words white.
+pub(super) fn over_the_talk(
+    ui: &egui::Ui,
+    off: egui::Button<'static>,
+    text: &str,
+    on: bool,
+) -> egui::Button<'static> {
+    let Some(fill) = over_fill(on, ui.input(|i| i.time)) else {
+        return off;
+    };
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(250));
+    let words = egui::RichText::new(text.to_owned())
+        .strong()
+        .color(egui::Color32::WHITE);
+    egui::Button::new(words).selected(true).fill(fill)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is put over a talk blinks red while it is on, twice a second;
+    /// off, its button is as any other.
+    #[test]
+    fn what_is_over_a_talk_blinks_red_while_it_is_on() {
+        assert_eq!(over_fill(false, 0.0), None);
+        assert_eq!(over_fill(false, 0.7), None);
+        let bright = Some(super::super::stream::LIVE_RED);
+        let dim = Some(OVER_DIM);
+        assert_ne!(bright, dim);
+        assert_eq!(over_fill(true, 0.0), bright);
+        assert_eq!(over_fill(true, 0.49), bright);
+        assert_eq!(over_fill(true, 0.5), dim);
+        assert_eq!(over_fill(true, 0.99), dim);
+        assert_eq!(over_fill(true, 1.0), bright);
+        assert_eq!(over_fill(true, 3601.6), dim);
+    }
     use egui_kittest::kittest::Queryable as _;
 
     fn showing() -> PresentationSnapshot {

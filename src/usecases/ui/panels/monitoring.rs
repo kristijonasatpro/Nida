@@ -92,8 +92,8 @@ pub(super) fn gpu_color(
     }
 }
 
-/// The colour of `late` frames among the last five seconds' (those started
-/// more than half a frame late: `UIData::late_frames`): none green, some
+/// The colour of `late` frames among the last five seconds' (the refreshes
+/// that showed no new frame: `UIData::late_frames`): none green, some
 /// yellow, more than fifteen — three a second — red.
 fn late_color(late: u32) -> egui::Color32 {
     match late {

@@ -111,6 +111,7 @@ pub(crate) fn build_ui_data(
                     let tap = d.tap.as_ref().map(|t| TapUI {
                         kind: t.kind.clone(),
                         channel_uuid: t.channel_uuid.clone(),
+                        bus_uuid: t.bus_uuid.clone(),
                         label: t.label.clone(),
                         bound: t.bound,
                     });
@@ -676,6 +677,7 @@ pub(crate) fn build_ui_data(
         show_name: app.show_name(),
         show_folder: app.show_folder().to_path_buf(),
         recent_shows: std::sync::Arc::default(), // populated by UIRunner
+        show_copies: app.show_copies(),
         window_choices: crate::usecases::ui::window_choices::WindowChoices::default(), // populated by UIRunner
         show_switch_refused: app.show_switch_refused().map(str::to_string),
         collapsed_channels: layout.collapsed_channels.clone(),
@@ -698,6 +700,7 @@ pub(crate) fn build_ui_data(
         rundown: engine.rundown.clone(),
         midi_devices,
         midi_mappings,
+        midi_waiting: engine.midi.waiting.clone(),
         cameras: engine.cameras.devices,
         camera_modes: engine.cameras.modes,
         camera_access_denied: engine.cameras.access_denied,
@@ -779,11 +782,13 @@ pub(crate) fn build_ui_data(
         sequences,
         channel_count: engine.mixer.channels.len(),
         channel_render_stats: {
+            let resting = &engine.pacing.tiles_resting;
             let stats: Vec<crate::usecases::ui::ChannelRenderStats> = engine
                 .mixer
                 .channels
                 .iter()
-                .map(|ch| {
+                .enumerate()
+                .map(|(index, ch)| {
                     let fps = channel_fps(
                         ch.decks
                             .iter()
@@ -795,6 +800,7 @@ pub(crate) fn build_ui_data(
                         fps,
                         active_deck_count: ch.active_deck_count,
                         render_time_ms: ch.render_time_ms,
+                        tile_rests: resting.contains(&index),
                     }
                 })
                 .collect();
@@ -816,7 +822,7 @@ pub(crate) fn build_ui_data(
             .gpu_busy()
             .unwrap_or_else(|| app.mixer_ref().gpu_utilization()),
         gpu_utilization_measured: app.frame_stats.system_monitor.gpu_busy().is_some(),
-        late_frames: late_frames(&app.frame_stats.intervals, app.target_fps()),
+        late_frames: crate::app::late_frames(&app.frame_stats.intervals, app.target_fps()),
         nida_gpu: app.frame_stats.system_monitor.nida_gpu(),
         nida_ram: app.frame_stats.system_monitor.nida_ram(),
         cpu_usage: app.frame_stats.system_monitor.cpu_usage(),
@@ -867,38 +873,6 @@ pub(crate) fn build_ui_data(
 }
 
 // ── Snapshot → UI type helpers ──────────────────────────────────────
-
-/// How many frames of the last five seconds started more than half a
-/// frame late, from the milliseconds between the last frames' starts
-/// (`intervals`, the latest last) — a screen showing every frame showed
-/// the one before twice. The rule of the API's `pacing.late_frames`, over
-/// five seconds whatever the rate: `intervals` holds a count of frames (ten
-/// seconds of them at 30 fps, two and a half at 120), so only the last five
-/// seconds are counted, and a history shorter than that (but a second at
-/// least) is counted as if it went on as it is for five. None uncapped
-/// (`target_fps` 0: no frame is due at any time); the gap after a pause (a
-/// launch, a dialog: a second or more) is not a frame.
-fn late_frames(intervals: &std::collections::VecDeque<f32>, target_fps: u32) -> u32 {
-    const OVER_MS: f32 = 5000.0;
-    if target_fps == 0 {
-        return 0;
-    }
-    let frame_ms = 1000.0 / target_fps as f32;
-    let (mut covered, mut late) = (0.0_f32, 0.0_f32);
-    for ms in intervals.iter().rev() {
-        if covered >= OVER_MS {
-            break;
-        }
-        covered += ms;
-        if *ms < 1000.0 && *ms > frame_ms * 1.5 {
-            late += 1.0;
-        }
-    }
-    if (1000.0..OVER_MS).contains(&covered) {
-        late = late * OVER_MS / covered;
-    }
-    late.round() as u32
-}
 
 /// A channel's frame rate as its motion shows it: the slowest of its visible
 /// layers that moves, from each layer's `(fps, still)`. A still image is drawn
@@ -982,29 +956,35 @@ fn shown_channel_name(name: &str, idx: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    /// Frames started more than half a frame late are counted, against the
-    /// show's own rate; the gap after a pause is not one, and uncapped none.
+    /// The control window's late frames and the API's are the one figure
+    /// (`app::late_frames`), of the show's own frame times: a steady 41 a
+    /// second for a show of 60 is about 95 short in five seconds, in both.
     #[test]
-    fn late_frames_are_those_started_more_than_half_a_frame_late() {
-        use std::collections::VecDeque;
-        // Oldest first: a late frame more than five seconds ago, then 299
-        // on time, then two late ones (25.1 and 100 ms) among the latest.
-        let mut long = vec![33.4_f32];
-        long.extend([16.7_f32; 299]);
-        long.extend([24.9, 25.1, 16.7, 100.0, 16.7]);
-        let long: VecDeque<f32> = long.into();
-        assert_eq!(super::late_frames(&long, 60), 2, "the last five seconds' alone");
-        assert_eq!(super::late_frames(&long, 30), 1, "100 ms alone, at 30");
-        assert_eq!(super::late_frames(&long, 0), 0, "uncapped");
-        // 150 frames at 120 fps are a second and a quarter: two late ones
-        // there are eight in five seconds.
-        let mut short = vec![8.33_f32; 148];
-        short.extend([20.0, 20.0]);
-        assert_eq!(super::late_frames(&short.into(), 120), 8, "as if it went on for five");
-        // The gap after a pause is not a late frame.
-        let paused: VecDeque<f32> = [16.7, 2500.0, 1000.0, 16.7].into();
-        assert_eq!(super::late_frames(&paused, 60), 0, "a pause");
-        assert_eq!(super::late_frames(&VecDeque::new(), 60), 0);
+    fn the_windows_late_frames_and_the_apis_are_the_one_figure() {
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            eprintln!("Skipping: no headless GPU available");
+            return;
+        };
+        let Ok(mut app) = crate::app::VardaApp::new(gpu, &crate::testing::headless_config()) else {
+            eprintln!("Skipping: VardaApp creation failed");
+            return;
+        };
+        assert_eq!(app.target_fps(), 60, "a show as it comes");
+        app.frame_stats.intervals = vec![1000.0 / 41.0; 300].into();
+        let none = std::collections::HashMap::new();
+        let data = super::build_ui_data(
+            &app,
+            &crate::usecases::ui::UILayoutState::default(),
+            &std::collections::HashMap::new(),
+            &none,
+            &std::collections::HashMap::new(),
+            None,
+        );
+        assert!((94..=97).contains(&data.late_frames), "the window: {}", data.late_frames);
+        let api = app.build_engine_state().pacing.late_frames;
+        assert_eq!(api, data.late_frames, "the API");
+        app.frame_stats.intervals = vec![1000.0 / 60.0; 300].into();
+        assert_eq!(app.build_engine_state().pacing.late_frames, 0, "at its rate");
     }
 
     use super::{channel_fps, shown_channel_name};
@@ -1021,6 +1001,54 @@ mod tests {
 
     /// The UI's inputs, made from the app: one never named is called by its
     /// number there, one named by its name.
+    #[test]
+    fn the_panels_are_told_which_bus_a_layer_shows() {
+        use crate::engine::{CommandResult, EngineCommand};
+        let Some(gpu) = crate::renderer::context::GpuContext::new_headless().ok() else {
+            return;
+        };
+        let Ok(mut app) = crate::app::VardaApp::new(gpu, &crate::testing::headless_config())
+        else {
+            return;
+        };
+        let channel = app.mixer_ref().channels()[0].uuid().to_string();
+        let CommandResult::OkWithId { uuid: bus } = app.execute_command(EngineCommand::AddBus {
+            name: "LED".into(),
+            width: 640,
+            height: 160,
+        }) else {
+            panic!("a bus");
+        };
+        let CommandResult::OkWithId { uuid: layer } = app.execute_command(EngineCommand::AddTapDeck {
+            channel_uuid: channel,
+            source: crate::scene::TapSourceConfig::Bus { uuid: bus.clone() },
+        }) else {
+            panic!("a layer of the bus");
+        };
+        let none = std::collections::HashMap::new();
+        let data = super::build_ui_data(
+            &app,
+            &crate::usecases::ui::UILayoutState::default(),
+            &std::collections::HashMap::new(),
+            &none,
+            &std::collections::HashMap::new(),
+            None,
+        );
+        let tap = data
+            .channels
+            .iter()
+            .flat_map(|ch| &ch.decks)
+            .find(|deck| deck.uuid == layer)
+            .and_then(|deck| deck.tap.clone())
+            .expect("the layer, a tap");
+        // (What marks the bus in the layer's Source menu.)
+        assert_eq!(
+            (tap.kind.as_str(), tap.bus_uuid.as_deref(), tap.channel_uuid.as_deref()),
+            ("bus", Some(bus.as_str()), None)
+        );
+        assert_eq!(tap.label, "Bus LED");
+    }
+
     #[test]
     fn the_uis_inputs_are_called_by_their_numbers_when_never_named() {
         use crate::engine::traits::*;

@@ -15,6 +15,7 @@ use winit::{
 };
 
 mod camera_detect;
+mod clock_maker;
 mod deck_load;
 mod detect;
 mod drag_position;
@@ -253,6 +254,9 @@ pub struct UIRunner {
     /// When the share was last worked out: again every couple of seconds,
     /// a screen's mode changed under a window that did not move.
     ui_render_scale_at: Option<std::time::Instant>,
+    /// When the zoom last changed, while its file is still to be handed
+    /// over (see `keep_zoom`).
+    zoom_changed_at: Option<std::time::Instant>,
 
     // ── Panels in windows of their own (see `panel_windows`) ─────────
     panel_windows: panel_windows::PanelWindows,
@@ -264,6 +268,22 @@ pub struct UIRunner {
 
 impl UIRunner {
     pub fn new(config: AppConfig) -> Self {
+        // A test's runner never reads or writes this computer's window
+        // choices (as its Recent list and saved layouts, below).
+        let window_choices = if cfg!(test) {
+            crate::usecases::ui::window_choices::WindowChoiceStore::default()
+        } else {
+            crate::usecases::ui::window_choices::WindowChoiceStore::open_default()
+        };
+        Self::with_window_choices(config, window_choices)
+    }
+
+    /// As [`Self::new`], with the choices kept for the windows — their zoom
+    /// among them — as given.
+    fn with_window_choices(
+        config: AppConfig,
+        window_choices: crate::usecases::ui::window_choices::WindowChoiceStore,
+    ) -> Self {
         let (file_dialog_tx, file_dialog_rx) = std::sync::mpsc::channel();
         let (deck_load_tx, deck_load_rx) = std::sync::mpsc::channel();
         let (detect_req_tx, detect_req_rx) = std::sync::mpsc::channel();
@@ -276,6 +296,10 @@ impl UIRunner {
                 let ctx = egui::Context::default();
                 ui::one_pass_a_frame(&ctx);
                 ui::always_dark(&ctx);
+                // The windows — the panels' own too, which share it — at
+                // the zoom they were left at, from the first frame on: the
+                // control window's screen's, once it has one (`on_screen`).
+                ui::zoom_now(&ctx, window_choices.zoom());
                 ctx
             },
             egui_state: None,
@@ -352,11 +376,7 @@ impl UIRunner {
             } else {
                 crate::usecases::ui::screen_layout::SavedLayoutStore::open_default()
             },
-            window_choices: if cfg!(test) {
-                crate::usecases::ui::window_choices::WindowChoiceStore::default()
-            } else {
-                crate::usecases::ui::window_choices::WindowChoiceStore::open_default()
-            },
+            window_choices,
             file_dialog_tx,
             file_dialog_rx,
             deck_load_tx,
@@ -380,6 +400,7 @@ impl UIRunner {
             cached_scale_factor: 1.0,
             ui_render_scale: 1.0,
             ui_render_scale_at: None,
+            zoom_changed_at: None,
             panel_windows: panel_windows::PanelWindows::default(),
             main_focused: true,
             main_held: panel_windows::HeldKeys::default(),
@@ -413,12 +434,9 @@ impl UIRunner {
                 || !crate::usecases::ui::screen_layout::same_arrangement(&screen.dock, &old.dock);
             // A layout chosen puts its panels' windows where it keeps them:
             // one open already is moved there.
-            for window in screen.windows.iter_mut().filter(|w| w.place) {
-                if let Some(rect) = window.rect {
-                    let zoom = self.egui_ctx.zoom_factor();
-                    self.panel_windows.place(ui::panels::window_viewport(window.pane), rect, zoom);
-                }
-                window.place = false;
+            let zoom = self.egui_ctx.zoom_factor();
+            for (pane, rect) in placements(&mut screen.windows, zoom) {
+                self.panel_windows.place(ui::panels::window_viewport(pane), rect, zoom);
             }
             self.layout.screen = screen;
         }
@@ -465,30 +483,92 @@ impl UIRunner {
         }
         if let Some(choices) = session.window_choices.take() {
             let varda = self.varda.as_deref_mut();
-            let kept = self.window_choices.set_with(choices, |path, text| {
-                let failed = crate::usecases::ui::window_choices::not_kept(path);
-                keep_file(
-                    varda,
-                    "the windows' choices",
-                    path,
-                    text,
-                    None,
-                    failed,
-                    None,
-                )
-            });
-            if let Err(e) = kept {
-                log::warn!("{e}");
-                if let Some(varda) = self.varda.as_mut() {
-                    varda.notify_error(e);
-                }
-            }
+            let kept = self
+                .window_choices
+                .set_with(choices, |path, text| keep_windows_choices(varda, path, text));
+            self.windows_choices_kept(kept);
         }
+        // And the zoom the frame was at, kept in the same file.
+        self.keep_zoom(false);
         // A save through the API carries no layout; it uses this one.
         if changed {
             if let Some(varda) = self.varda.as_mut() {
                 varda.remember_layout(&self.layout);
             }
+        }
+    }
+
+    /// The control window is on a screen of `kind` — at start, before a
+    /// frame is laid out, or come onto it since: the windows, the panels'
+    /// own too, at the zoom that kind of screen was left at. A kind with
+    /// none of its own leaves the zoom as it is. The zoom it leaves a
+    /// screen at is that screen's first — a ⌘+ there whose frame's keeping
+    /// has not come round yet.
+    fn on_screen(&mut self, kind: Option<String>) {
+        let at = self.egui_ctx.zoom_factor();
+        if let Some(zoom) = self.window_choices.on_screen(kind, at) {
+            ui::zoom_now(&self.egui_ctx, zoom);
+        }
+    }
+
+    /// The control window's pass, the panels' windows' inside it: the UI
+    /// laid out from `ui_data`, and what the operator did in it. A zoom
+    /// asked for with ⌘+, ⌘− or ⌘0 is the windows' from here — not from
+    /// the next pass's start, where egui would have it land, the control
+    /// window on another screen by then perhaps (see `ui::zoom_asked`).
+    fn ui_pass(
+        &mut self,
+        raw_input: egui::RawInput,
+        ui_data: &ui::UIData,
+    ) -> (egui::FullOutput, ui::UIActions) {
+        let mut ui_actions = ui::UIActions::new();
+        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+            ui_actions = ui::panels::render_ui(ui, ui_data);
+        });
+        if let Some(zoom) = ui_actions.session.zoom.take() {
+            ui::zoom_now(&self.egui_ctx, zoom);
+        }
+        (full_output, ui_actions)
+    }
+
+    /// The zoom the windows are at (⌘+ / ⌘−) kept for the next run, for
+    /// the kind of screen the control window is on: asked every frame, the
+    /// file written — as the windows' choices are, in the background —
+    /// only when it has changed.
+    ///
+    /// ⌘+ held down changes it frame after frame: the file is handed over
+    /// once the zoom has stood for a moment ([`ZOOM_STANDS`]), not for each
+    /// step — or `now`, as Nida quits.
+    pub(super) fn keep_zoom(&mut self, now: bool) {
+        let zoom = self.egui_ctx.zoom_factor();
+        if self.window_choices.hold(zoom) {
+            self.zoom_changed_at = Some(std::time::Instant::now());
+        }
+        if !self.window_choices.unwritten() {
+            self.zoom_changed_at = None;
+            return;
+        }
+        let stands = self
+            .zoom_changed_at
+            .is_none_or(|at| at.elapsed() >= ZOOM_STANDS);
+        if !(now || stands) {
+            return;
+        }
+        self.zoom_changed_at = None;
+        let varda = self.varda.as_deref_mut();
+        let kept = self
+            .window_choices
+            .write_held_with(|path, text| keep_windows_choices(varda, path, text));
+        self.windows_choices_kept(kept);
+    }
+
+    /// What came of handing the windows' choices over: one that could not
+    /// be holds for this run, and is said.
+    fn windows_choices_kept(&mut self, kept: Result<(), String>) {
+        let Err(e) = kept else { return };
+        log::warn!("{e}");
+        if let Some(varda) = self.varda.as_mut() {
+            varda.notify_error(e);
         }
     }
 
@@ -515,6 +595,40 @@ impl UIRunner {
             .map_err(|e| anyhow::anyhow!("Event loop error: {e:?}"))?;
         Ok(())
     }
+}
+
+/// How long the zoom must have stood before its file is handed over to be
+/// written (see `UIRunner::keep_zoom`).
+const ZOOM_STANDS: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Hand the windows' choices' file to the show's writer, as the saved
+/// layouts are (see [`keep_file`]): written in the background, the outputs
+/// not waiting for the disk — or, with no engine to hand it to and no show
+/// to hold, now.
+fn keep_windows_choices(
+    varda: Option<&mut VardaApp>,
+    path: &std::path::Path,
+    text: String,
+) -> Result<(), String> {
+    let failed = ui::window_choices::not_kept(path);
+    keep_file(varda, "the windows' choices", path, text, None, failed, None)
+}
+
+/// The panels' windows a layout chosen wants put where it keeps them, each
+/// with its place in points at `zoom` — the windows' now, whatever zoom the
+/// place was kept at; asked once, and not again.
+fn placements(
+    windows: &mut [ui::screen_layout::PaneWindow],
+    zoom: f32,
+) -> Vec<(ui::screen_layout::Pane, [f32; 4])> {
+    let mut wanted = Vec::new();
+    for window in windows.iter_mut().filter(|w| w.place) {
+        if let Some(rect) = window.rect_at(zoom) {
+            wanted.push((window.pane, rect));
+        }
+        window.place = false;
+    }
+    wanted
 }
 
 /// Hand a file of Nida's own to the show's writer (see
@@ -742,6 +856,14 @@ fn previewed_decks(
     seen
 }
 
+/// The kind of screen `monitor` is, for the zoom kept for each kind (see
+/// `window_choices::screen_key`).
+fn screen_kind(monitor: Option<&winit::monitor::MonitorHandle>) -> Option<String> {
+    let monitor = monitor?;
+    let size = monitor.size();
+    ui::window_choices::screen_key(size.width, size.height, monitor.scale_factor())
+}
+
 /// The share of its pixels a window on `monitor` is drawn at: on a scaled
 /// display mode — a 4K panel set to look like 2560×1440 is drawn at
 /// 5120×2880 and scaled down by macOS — the panel's own pixels, no more
@@ -757,8 +879,26 @@ fn ui_render_scale(monitor: Option<&winit::monitor::MonitorHandle>) -> f32 {
     let Some((panel, _)) = crate::app::screens::panel_of(monitor) else {
         return 1.0;
     };
+    draw_share(panel, monitor.size().width, monitor.scale_factor())
+}
+
+/// The share of its pixels a window is drawn at on a screen whose panel is
+/// `panel` pixels wide, in a mode drawn `drawn` pixels wide at `scale`
+/// pixels to a point: the panel's share of a mode macOS scales down — one
+/// drawn larger than the panel, and looking no larger than the panel is —
+/// and all of any other.
+///
+/// A "panel" smaller than what the mode looks like is no panel. A screen
+/// can name a small mode as its own: an MSI MP161 E2, 1920×1080, names
+/// 720×480 — and the control window, drawn at 720 of its 1920 pixels and
+/// stretched by macOS, was a blur on it while the show behind was sharp
+/// (an operator, on the day of a show, 18 November 2026).
+fn draw_share(panel: u32, drawn: u32, scale: f64) -> f32 {
+    if !crate::app::screens::scaled_down(panel, drawn, scale) {
+        return 1.0;
+    }
     #[allow(clippy::cast_precision_loss)]
-    let share = panel as f32 / monitor.size().width.max(1) as f32;
+    let share = panel as f32 / drawn.max(1) as f32;
     if share < 0.99 {
         share.max(0.25)
     } else {
@@ -769,15 +909,18 @@ fn ui_render_scale(monitor: Option<&winit::monitor::MonitorHandle>) -> f32 {
 impl UIRunner {
     /// The control window drawn at the share of its pixels its screen calls
     /// for (see [`ui_render_scale`]), its surface sized to suit — on
-    /// starting, and when it is resized, moved or its scale changes.
+    /// starting, and when it is resized, moved or its scale changes. And at
+    /// the zoom kept for that kind of screen (see `on_screen`).
     fn apply_ui_render_scale(&mut self) {
         let Some(window) = self.window else {
             return;
         };
-        self.ui_render_scale = ui_render_scale(window.current_monitor().as_ref());
+        let monitor = window.current_monitor();
+        self.ui_render_scale = ui_render_scale(monitor.as_ref());
         self.ui_render_scale_at = Some(std::time::Instant::now());
         let size = window.inner_size();
         self.resize_ui_surface(size);
+        self.on_screen(screen_kind(monitor.as_ref()));
     }
 
     /// The share worked out again if it has not been for a couple of
@@ -940,6 +1083,9 @@ impl UIRunner {
         }
 
         self.gpu = Some(varda.gpu_context().clone());
+        // The library's shaders compiled ahead, in the background, from
+        // here: one picked while the show runs is not compiled then.
+        varda.warm_pipelines();
         self.apply_ui_render_scale();
         // The show it starts in moves nothing (see `show_moved`).
         self.named_after = varda.show_folder().to_path_buf();
@@ -1169,11 +1315,8 @@ impl UIRunner {
             }
             input.take()
         };
-        let mut ui_actions = ui::UIActions::new();
         self.panel_windows.begin_frame(self.cached_scale_factor);
-        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            ui_actions = ui::panels::render_ui(ui, &ui_data);
-        });
+        let (mut full_output, mut ui_actions) = self.ui_pass(raw_input, &ui_data);
         // How soon egui wants the next frame, in this window or a panel's.
         self.egui_wants = full_output
             .viewport_output
@@ -2075,6 +2218,7 @@ impl UIRunner {
                     }
                     Err(e) => {
                         log::error!("Background deck load failed for '{}': {}", result.name, e);
+                        varda.notify_error(format!("Input not added: {}: {e:#}", result.name));
                         // An input made for this file goes with it.
                         if let Some((channel_uuid, _)) = target {
                             if self.inputs_awaiting_files.remove(&channel_uuid) {
@@ -3020,6 +3164,31 @@ mod tests {
         Some(runner)
     }
 
+    /// A window is drawn at less than all its pixels only on a mode macOS
+    /// scales down to the panel. A screen that names a mode smaller than
+    /// the one in use as its panel's own has the window drawn whole: at
+    /// that mode's share it was a blur.
+    #[test]
+    fn a_window_is_drawn_at_the_panels_share_of_a_mode_scaled_down_only() {
+        let near = |share: f32, want: f32| (share - want).abs() < 1e-4;
+        // A 4K panel set to look like 2560×1440: drawn at 5120, shown on 3840.
+        assert!(near(draw_share(3840, 5120, 2.0), 0.75));
+        // Set to look like 1920×1080, or at its own pixels, or below them.
+        assert!(near(draw_share(3840, 3840, 2.0), 1.0));
+        assert!(near(draw_share(3840, 3840, 1.0), 1.0));
+        assert!(near(draw_share(3840, 1920, 1.0), 1.0));
+        // A laptop's panel at "more space".
+        assert!(near(draw_share(3456, 4112, 2.0), 3456.0 / 4112.0));
+        // An MSI MP161 E2: 1920×1080, in use at its own pixels, and names
+        // 720×480 as its panel's. Whole — as 1920 points, and as 960.
+        assert!(near(draw_share(720, 1920, 1.0), 1.0));
+        assert!(near(draw_share(720, 1920, 2.0), 1.0));
+        // No less than a quarter; a panel of no size, a scale of none.
+        assert!(near(draw_share(1000, 8000, 8.0), 0.25));
+        assert!(near(draw_share(0, 1920, 1.0), 1.0));
+        assert!(near(draw_share(3840, 5120, 0.0), 1.0));
+    }
+
     #[test]
     fn render_headless_drives_a_frame_with_no_window() {
         let Some(mut runner) = headless_runner() else {
@@ -3291,6 +3460,69 @@ mod tests {
         assert_eq!(runner.varda.as_ref().unwrap().show_folder(), target);
     }
 
+    /// The Show menu's Backups: the show is as it was opened, the operator
+    /// is told, and the show as it was until then is kept.
+    #[test]
+    fn the_show_menu_brings_the_show_back_as_it_was_opened() {
+        let Some(mut runner) = headless_runner() else {
+            return;
+        };
+        let varda = runner.varda.as_mut().unwrap();
+        varda.save_workspace(&runner.layout).unwrap();
+        assert!(varda.load_workspace().is_ok());
+        let copy = varda.show_copies()[0].name.clone();
+        let made = varda.execute_command(crate::engine::EngineCommand::CreateHeadlessOutput {
+            target: crate::renderer::context::OutputTarget::SyphonServer {
+                server_name: "Made since".into(),
+            },
+        });
+        assert!(matches!(made, crate::engine::CommandResult::Ok), "{made:?}");
+        assert_eq!(varda.outputs_ref().len(), 1);
+
+        let show = runner.varda.as_ref().unwrap().show_folder().to_path_buf();
+        // A clip being read for an input meanwhile is not put in after.
+        let on_its_way = runner.deck_load_targets.record("an input".into());
+        runner.start_show_action(ui::ShowAction::BringBack {
+            show: show.clone(),
+            copy: copy.clone(),
+        });
+        assert!(runner.deck_load_targets.claim(on_its_way).is_none());
+        let varda = runner.varda.as_ref().unwrap();
+        assert!(varda.outputs_ref().is_empty(), "as it was opened: no output");
+        let copies = varda.show_copies();
+        assert_eq!(copies.len(), 2, "as it was until then, kept");
+        assert_eq!((copies[0].outputs, copies[1].outputs), (Some(1), Some(0)));
+        assert!(
+            said(varda).iter().any(|m| m.contains("is as it was opened")),
+            "{:?}",
+            said(varda)
+        );
+
+        // A copy that is not there: said, and nothing else.
+        runner.start_show_action(ui::ShowAction::BringBack {
+            show: show.clone(),
+            copy: "2020-01-01 00-00-00".into(),
+        });
+        let varda = runner.varda.as_ref().unwrap();
+        assert!(said(varda).iter().any(|m| m.starts_with("The show is not brought back")));
+        assert_eq!(varda.show_copies().len(), 2);
+
+        // Asked of another show than the one open: not this one's to bring
+        // back, though it has a copy of the name.
+        let name = varda.show_copies()[1].name.clone();
+        runner.start_show_action(ui::ShowAction::BringBack {
+            show: std::path::PathBuf::from("/Shows/Another"),
+            copy: name,
+        });
+        let varda = runner.varda.as_ref().unwrap();
+        assert!(
+            said(varda).iter().any(|m| m.contains("it was asked of the show in /Shows/Another")),
+            "{:?}",
+            said(varda)
+        );
+        assert_eq!(varda.show_copies().len(), 2, "nothing kept, nothing brought back");
+    }
+
     /// A show saved on a layout the operator had saved as "Broadcast",
     /// before Broadcast was a built-in, opens named after that layout — kept
     /// now as "Broadcast (saved)" — not after the built-in.
@@ -3521,5 +3753,303 @@ mod tests {
         };
         runner.show_moved();
         assert_eq!(runner.recent_file, None, "nowhere to write it");
+    }
+
+    // ── The windows' zoom ───────────────────────────────────────────
+
+    /// A runner whose windows' choices are kept in `path`.
+    fn runner_keeping(path: &std::path::Path) -> UIRunner {
+        UIRunner::with_window_choices(
+            AppConfig::parse_from(["varda", "--headless"]),
+            crate::usecases::ui::window_choices::WindowChoiceStore::open(path.to_path_buf()),
+        )
+    }
+
+    /// The zoom has stood a moment since it last changed: what is held of
+    /// it is handed over, as the keeping of a frame that moment on would.
+    fn zoom_stands(runner: &mut UIRunner) {
+        if let Some(at) = runner.zoom_changed_at.as_mut() {
+            *at = at.checked_sub(ZOOM_STANDS).expect("a clock that has run that long");
+        }
+        runner.keep_zoom(false);
+    }
+
+    /// One frame of the control window, each of `keys` pressed with ⌘
+    /// held: its pass, as `render` runs it, and what the runner keeps of
+    /// the frame after, the zoom then standing a moment — unless the
+    /// engine is `late`, and that waits for the next.
+    fn frame(runner: &mut UIRunner, keys: &[egui::Key], late: bool) {
+        let modifiers = egui::Modifiers::COMMAND;
+        let events = keys.iter().map(|&key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1080.0),
+            )),
+            events: events.collect(),
+            ..Default::default()
+        };
+        let (mut output, mut actions) = runner.ui_pass(input, &ui::UIData::test_fixture());
+        output.textures_delta.clear();
+        if !late {
+            runner.apply_screen_layout_actions(&mut actions);
+            zoom_stands(runner);
+        }
+    }
+
+    fn frame_with(runner: &mut UIRunner, keys: &[egui::Key]) {
+        frame(runner, keys, false);
+    }
+
+    /// The screens' zooms in the windows' choices file.
+    fn zooms_in(path: &std::path::Path) -> serde_json::Value {
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        file["zooms"].clone()
+    }
+
+    /// ⌘+ and ⌘− zoom the windows, from the frame they are pressed in; the
+    /// zoom is written to the windows' choices when it changes, not every
+    /// frame —
+    /// for the kind of screen the control window is on, and no other. A
+    /// screen come onto takes the zoom it was left at, at once; one with
+    /// none of its own keeps the zoom, unwritten until changed there. The
+    /// next run starts each screen at its own: there before a frame is
+    /// laid out, and for a panel's window of its own, made at the same.
+    #[test]
+    fn nida_opens_each_screen_at_the_zoom_it_was_left_at() {
+        const BIG: &str = "3840x2160@1";
+        const SMALL: &str = "1920x1080@1";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Nida").join("windows.json");
+        let mut runner = runner_keeping(&path);
+        // The control window's screen, as told once the window is there.
+        runner.on_screen(Some(BIG.into()));
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.0, "none kept: as ever");
+        frame_with(&mut runner, &[]);
+        assert!(!path.exists(), "unchanged: nothing written");
+
+        for _ in 0..5 {
+            frame_with(&mut runner, &[egui::Key::Plus]);
+        }
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.5, "at once");
+        assert!(path.is_file(), "written when it changed");
+        std::fs::remove_file(&path).unwrap();
+        frame_with(&mut runner, &[]);
+        assert!(!path.exists(), "and not again while it stays");
+
+        // Onto a screen with no zoom of its own: as it is, nothing written
+        // until ⌘− there — which the first screen does not hear of.
+        runner.on_screen(Some(SMALL.into()));
+        frame_with(&mut runner, &[]);
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.5);
+        assert!(!path.exists(), "nothing changed there yet");
+        frame_with(&mut runner, &[egui::Key::Minus]);
+        frame_with(&mut runner, &[egui::Key::Minus]);
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.3);
+        assert!(path.is_file());
+        runner.on_screen(Some(BIG.into()));
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.5, "back, before a frame");
+        runner.on_screen(Some(SMALL.into()));
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.3);
+
+        let mut next = runner_keeping(&path);
+        assert_eq!(next.egui_ctx.zoom_factor(), 1.0, "its screen not told yet");
+        next.on_screen(Some(BIG.into()));
+        assert_eq!(next.egui_ctx.zoom_factor(), 1.5, "before a frame");
+        let panel = egui::ViewportBuilder::default().with_inner_size([300.0, 200.0]);
+        assert_eq!(
+            egui_winit::create_winit_window_attributes(&next.egui_ctx, panel).inner_size,
+            Some(winit::dpi::LogicalSize::new(450.0, 300.0).into()),
+            "a panel's window at the zoom"
+        );
+
+        // ⌘0: back to no zoom there, for the run after too; the other
+        // screen's is as it was.
+        frame_with(&mut next, &[egui::Key::Num0]);
+        let mut last = runner_keeping(&path);
+        last.on_screen(Some(BIG.into()));
+        assert_eq!(last.egui_ctx.zoom_factor(), 1.0);
+        last.on_screen(Some(SMALL.into()));
+        assert_eq!(last.egui_ctx.zoom_factor(), 1.3);
+    }
+
+    /// A file from before each kind of screen had its own zoom: its one
+    /// zoom is where a screen with none of its own starts, and stays in
+    /// the file for the next such screen once this one has its own.
+    #[test]
+    fn a_zoom_from_before_screens_had_their_own_is_where_a_new_screen_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("windows.json");
+        std::fs::write(&path, "{\"zoom\": 1.4}").unwrap();
+        let mut runner = runner_keeping(&path);
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.4);
+        runner.on_screen(Some("1920x1080@1".into()));
+        frame_with(&mut runner, &[]);
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.4);
+        frame_with(&mut runner, &[egui::Key::Num0]);
+
+        let mut next = runner_keeping(&path);
+        next.on_screen(Some("3840x2160@1".into()));
+        assert_eq!(next.egui_ctx.zoom_factor(), 1.4, "a screen not met yet");
+        let mut next = runner_keeping(&path);
+        next.on_screen(Some("1920x1080@1".into()));
+        assert_eq!(next.egui_ctx.zoom_factor(), 1.0, "the one it was changed on");
+    }
+
+    /// ⌘+ on one screen is that screen's, though the control window is on
+    /// another before the frame's keeping has come round — the engine late
+    /// for it. Left to egui the change waited for the next frame, landed on
+    /// whichever screen the window was on by then, and was kept as its.
+    #[test]
+    fn a_zoom_key_is_the_screens_it_was_pressed_on() {
+        const BIG: &str = "3840x2160@1";
+        const SMALL: &str = "1920x1080@1";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("windows.json");
+        let mut runner = runner_keeping(&path);
+        runner.on_screen(Some(BIG.into()));
+
+        // Onto a screen with no zoom of its own, between the two frames.
+        frame(&mut runner, &[egui::Key::Plus], true);
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.1, "the windows' at once");
+        runner.on_screen(Some(SMALL.into()));
+        frame_with(&mut runner, &[]);
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.1, "as it is there");
+        assert_eq!(zooms_in(&path), serde_json::json!({ BIG: 1.1 }));
+
+        // And onto one with its own.
+        frame_with(&mut runner, &[egui::Key::Num0]);
+        runner.on_screen(Some(BIG.into()));
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.1);
+        frame(&mut runner, &[egui::Key::Plus], true);
+        runner.on_screen(Some(SMALL.into()));
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.0, "its own, at once");
+        frame_with(&mut runner, &[]);
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.0);
+        assert_eq!(
+            zooms_in(&path),
+            serde_json::json!({ BIG: 1.2, SMALL: 1.0 })
+        );
+    }
+
+    /// ⌘+ held down, the zoom changing frame after frame, hands no file
+    /// over to be written until the zoom has stood a moment — then one,
+    /// with where it ended. As Nida quits what is held goes at once.
+    #[test]
+    fn a_zoom_still_changing_is_written_once_it_stands() {
+        const BIG: &str = "3840x2160@1";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("windows.json");
+        let mut runner = runner_keeping(&path);
+        runner.on_screen(Some(BIG.into()));
+        // A frame with ⌘+ pressed, and what the runner keeps of it — the
+        // next coming straight after.
+        let press = |runner: &mut UIRunner, keys: &[egui::Key]| {
+            let events = keys.iter().map(|&key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: egui::Modifiers::COMMAND,
+            });
+            let input = egui::RawInput {
+                events: events.collect(),
+                ..Default::default()
+            };
+            let (mut output, mut actions) = runner.ui_pass(input, &ui::UIData::test_fixture());
+            output.textures_delta.clear();
+            runner.apply_screen_layout_actions(&mut actions);
+        };
+        for _ in 0..5 {
+            press(&mut runner, &[egui::Key::Plus]);
+        }
+        assert_eq!(runner.egui_ctx.zoom_factor(), 1.5, "the windows' at once");
+        assert!(!path.exists(), "still changing: not yet");
+        zoom_stands(&mut runner);
+        assert_eq!(zooms_in(&path), serde_json::json!({ BIG: 1.5 }));
+        std::fs::remove_file(&path).unwrap();
+        press(&mut runner, &[]);
+        zoom_stands(&mut runner);
+        assert!(!path.exists(), "written once");
+
+        // Changed, and Nida quit before it has stood.
+        press(&mut runner, &[egui::Key::Plus]);
+        assert!(!path.exists());
+        runner.shut_down();
+        assert_eq!(zooms_in(&path), serde_json::json!({ BIG: 1.6 }));
+    }
+
+    /// With an engine, the windows' choices are the show's writer's to
+    /// write, as the saved layouts are — not written here, the show held
+    /// for the disk: a file the writer cannot write is not there, and
+    /// said; the next change is written, what was held with it.
+    #[test]
+    fn the_windows_choices_are_written_by_the_shows_writer() {
+        use ui::window_choices::{WindowChoiceStore, WindowChoices};
+        let Some(mut runner) = headless_runner() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Nida").join("windows.json");
+        runner.window_choices = WindowChoiceStore::open(path.clone());
+        let not_kept = |runner: &UIRunner| {
+            said(runner.varda.as_ref().unwrap())
+                .iter()
+                .filter(|said| said.contains("Could not keep the window's choice"))
+                .count()
+        };
+        // The writer's next file breaks; one written here would not.
+        runner.varda.as_ref().unwrap().break_files_for_test(1);
+        ui::zoom_now(&runner.egui_ctx, 1.5);
+        runner.keep_zoom(true);
+        runner.varda.as_mut().unwrap().flush_saves();
+        assert!(!path.exists(), "the writer's to write, and it could not");
+        assert_eq!(not_kept(&runner), 1, "said");
+
+        let mut actions = ui::UIActions::new();
+        actions.session.window_choices = Some(WindowChoices {
+            settings_controls_below: true,
+        });
+        runner.apply_screen_layout_actions(&mut actions);
+        runner.varda.as_mut().unwrap().flush_saves();
+        assert_eq!(not_kept(&runner), 1);
+        let kept = WindowChoiceStore::open(path);
+        assert_eq!(kept.zoom(), 1.5, "held, and written with the next");
+        assert!(kept.choices().settings_controls_below);
+    }
+
+    /// A layout chosen puts a window where it keeps it, in points at the
+    /// zoom the windows are at now — whatever zoom its place was kept at;
+    /// one from before the zoom was kept, as it reads. Asked once.
+    #[test]
+    fn a_layouts_window_goes_where_it_was_whatever_the_zoom() {
+        use ui::screen_layout::{Pane, PaneWindow};
+        let window = |pane, zoom, place| PaneWindow {
+            pane,
+            rect: Some([300.0, 150.0, 600.0, 400.0]),
+            zoom,
+            place,
+        };
+        let mut windows = [
+            window(Pane::Audio, Some(1.5), true),
+            window(Pane::Switcher, None, true),
+            window(Pane::Rundown, Some(1.5), false),
+        ];
+        assert_eq!(
+            placements(&mut windows, 1.0),
+            vec![
+                (Pane::Audio, [450.0, 225.0, 900.0, 600.0]),
+                (Pane::Switcher, [300.0, 150.0, 600.0, 400.0]),
+            ]
+        );
+        assert!(windows.iter().all(|w| !w.place), "asked once");
+        assert!(placements(&mut windows, 1.0).is_empty());
     }
 }

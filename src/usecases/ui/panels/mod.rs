@@ -749,6 +749,10 @@ pub fn render_ui(ui: &mut egui::Ui, data: &UIData) -> UIActions {
     }
     actions.session.screen_layout = Some(screen);
 
+    // ⌘+, ⌘− and ⌘0, last, where egui takes them: the windows' zoom (a
+    // panel's own window has taken its own already).
+    actions.session.zoom = super::zoom_asked(ui.ctx()).or(actions.session.zoom);
+
     actions
 }
 

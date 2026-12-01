@@ -289,6 +289,7 @@ impl VardaApp {
                 .and_then(|s| s.live_talk().map(|(id, kind)| (id.to_string(), kind)))
         };
         let Some((_, kind)) = live else {
+            log::info!("Slides input {deck}: {to:?} goes nowhere — no talk is on");
             return Ok(());
         };
         match kind {
@@ -315,6 +316,8 @@ impl VardaApp {
                 };
                 if let (Some(engine), Some(key)) = (self.web_talks.engine.as_mut(), key) {
                     engine.go(&key, to);
+                } else {
+                    log::warn!("Slides input {deck}: {to:?} not sent — its web talk has no page");
                 }
             }
             TalkKind::Clip | TalkKind::Picture => {}

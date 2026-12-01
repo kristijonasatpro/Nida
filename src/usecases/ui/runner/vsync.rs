@@ -51,6 +51,9 @@ struct Shared {
     by_time: AtomicBool,
     /// The last frame slot (refresh ÷ `every`) asked for, by time.
     last_slot: AtomicI64,
+    /// Asking for nothing, its callbacks not counted: made and not yet
+    /// taken up by the frame loop (see [`DisplayClock::start_quiet`]).
+    quiet: AtomicBool,
     recent: Mutex<VecDeque<Tick>>,
     origin: Instant,
     /// Wakes the event loop to draw a frame.
@@ -74,10 +77,18 @@ impl Shared {
             last_shown: AtomicU64::new(0),
             by_time: AtomicBool::new(false),
             last_slot: AtomicI64::new(i64::MIN),
+            quiet: AtomicBool::new(false),
             recent: Mutex::new(VecDeque::with_capacity(TICKS_KEPT)),
             origin: Instant::now(),
             wake,
         }
+    }
+
+    /// As [`Self::new`], quiet: what a clock is made with.
+    fn quiet(every: u32, refresh_hz: f64, wake: Box<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        let shared = Self::new(every, refresh_hz, wake);
+        shared.quiet.store(true, Ordering::Relaxed);
+        Arc::new(shared)
     }
 
     fn now(&self) -> u64 {
@@ -89,6 +100,9 @@ impl Shared {
     /// A callback, for the refresh at `shown` (nanoseconds after `origin`)
     /// when macOS said: every `every`th refresh asks for a frame.
     fn tick(&self, shown: Option<u64>) {
+        if self.quiet.load(Ordering::Relaxed) {
+            return;
+        }
         let at = self.now();
         let n = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
         if let Ok(mut recent) = self.recent.lock() {
@@ -116,7 +130,7 @@ impl Shared {
 
 /// How long without a refresh before the display clock is thought stopped
 /// (the screen asleep or gone) and the timer takes over.
-const STOPPED: Duration = Duration::from_millis(100);
+pub(super) const STOPPED: Duration = Duration::from_millis(100);
 
 /// A screen's refresh, calling for frames.
 pub(super) struct DisplayClock {
@@ -124,22 +138,37 @@ pub(super) struct DisplayClock {
     every: u32,
     refresh_hz: f64,
     shared: Arc<Shared>,
-    /// Held for its drop, which stops the link.
+    /// Held for its drop, which stops the link (none: a test's clock).
     #[cfg(target_os = "macos")]
-    _link: mac::Link,
+    _link: Option<mac::Link>,
+}
+
+/// The callbacks of a clock made without a display link, for tests.
+#[cfg(test)]
+pub(super) struct Manual(Arc<Shared>);
+
+#[cfg(test)]
+impl Manual {
+    /// A refresh of its screen: what the display link's callback does.
+    pub fn refresh(&self) {
+        self.0.tick(None);
+    }
 }
 
 impl DisplayClock {
     /// Ask for a frame every `every` refreshes of display `display` (a
-    /// `CGDirectDisplayID`), by calling `wake`. `None` where there is no
-    /// display clock, or it would not start.
-    pub fn start(
+    /// `CGDirectDisplayID`), by calling `wake` — once told to
+    /// ([`Self::speak`]): it starts quiet, as a clock made ahead of its use
+    /// on another thread than the one that draws by it, while the clock
+    /// before it still runs. `None` where there is no display clock, or it
+    /// would not start.
+    pub fn start_quiet(
         display: u32,
         every: u32,
         refresh_hz: f64,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Option<Self> {
-        let shared = Arc::new(Shared::new(every, refresh_hz, Box::new(wake)));
+        let shared = Shared::quiet(every, refresh_hz, Box::new(wake));
         #[cfg(target_os = "macos")]
         {
             let link = mac::Link::start(display, Arc::clone(&shared))?;
@@ -148,7 +177,7 @@ impl DisplayClock {
                 every: every.max(1),
                 refresh_hz,
                 shared,
-                _link: link,
+                _link: Some(link),
             })
         }
         #[cfg(not(target_os = "macos"))]
@@ -156,6 +185,38 @@ impl DisplayClock {
             let _ = (display, refresh_hz, shared);
             None
         }
+    }
+
+    /// As [`Self::start_quiet`] with no display link: its refreshes are
+    /// the test's to give.
+    #[cfg(test)]
+    pub fn manual(
+        display: u32,
+        every: u32,
+        refresh_hz: f64,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> (Self, Manual) {
+        let shared = Shared::quiet(every, refresh_hz, Box::new(wake));
+        let clock = Self {
+            display,
+            every: every.max(1),
+            refresh_hz,
+            shared: Arc::clone(&shared),
+            #[cfg(target_os = "macos")]
+            _link: None,
+        };
+        (clock, Manual(shared))
+    }
+
+    /// Ask for frames from now on: the frame loop has taken it.
+    pub fn speak(&self) {
+        self.shared.quiet.store(false, Ordering::Relaxed);
+    }
+
+    /// What it was started for: the screen, a frame every so many of its
+    /// refreshes, its rate (see [`same_clock`]).
+    pub fn asked(&self) -> (u32, u32, f64) {
+        (self.display, self.every, self.refresh_hz)
     }
 
     pub fn display(&self) -> u32 {
@@ -169,12 +230,6 @@ impl DisplayClock {
     /// The screen's refresh rate, Hz.
     pub fn refresh_hz(&self) -> f64 {
         self.refresh_hz
-    }
-
-    /// Whether this clock is the one wanted: the screen `display`, a frame
-    /// every `every` refreshes, at `hz` (see [`same_clock`]).
-    pub fn is(&self, display: u32, every: u32, hz: f64) -> bool {
-        same_clock((self.display, self.every, self.refresh_hz), (display, every, hz))
     }
 
     /// Whether refreshes are arriving: once one has, and none is overdue.
@@ -447,6 +502,32 @@ mod tests {
         assert_eq!(woken.load(Ordering::Relaxed), 4);
     }
 
+    /// A clock that is quiet asks for nothing — no frame started by it,
+    /// none of its callbacks counted, not running. Told to speak, it asks
+    /// from its next refresh on.
+    #[test]
+    fn a_quiet_clock_asks_for_nothing() {
+        let woken = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&woken);
+        let (clock, refreshes) = DisplayClock::manual(1, 1, 60.0, move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        for _ in 0..4 {
+            refreshes.refresh();
+        }
+        assert_eq!(woken.load(Ordering::Relaxed), 0);
+        assert!(clock.last_arrival().is_none(), "a refresh taken while quiet");
+        assert!(!clock.running());
+        assert_eq!(clock.counts(), (0, 0));
+
+        clock.speak();
+        assert_eq!(woken.load(Ordering::Relaxed), 0, "asked by a refresh from before");
+        refreshes.refresh();
+        assert_eq!(woken.load(Ordering::Relaxed), 1);
+        assert!(clock.last_arrival().is_some());
+        assert_eq!(clock.counts(), (1, 1));
+    }
+
     /// A real display link, on this Mac's main display: it calls back about
     /// as often as the display refreshes.
     #[cfg(target_os = "macos")]
@@ -461,10 +542,14 @@ mod tests {
         let counter = Arc::clone(&woken);
         // SAFETY: no arguments, no state.
         let main = unsafe { CGMainDisplayID() };
-        let clock = DisplayClock::start(main, 1, 60.0, move || {
+        let clock = DisplayClock::start_quiet(main, 1, 60.0, move || {
             counter.fetch_add(1, Ordering::Relaxed);
         })
         .expect("a display link");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!clock.running(), "quiet until told");
+        assert_eq!(woken.load(Ordering::Relaxed), 0);
+        clock.speak();
         std::thread::sleep(Duration::from_millis(500));
         assert!(clock.running());
         let n = woken.load(Ordering::Relaxed);

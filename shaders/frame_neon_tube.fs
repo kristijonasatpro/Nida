@@ -174,6 +174,15 @@
             "HEIGHT": "1",
             "FLOAT": true
         },
+        {
+            "TARGET": "fr_coded",
+            "CODED_INPUT": true,
+            "SKIPPED_AT": {
+                "inside": 0,
+                "window": 1.0,
+                "shape": 0
+            }
+        },
         {}
     ]
 }*/
@@ -207,8 +216,9 @@ layout(set = 0, binding = 2) uniform texture2D inputImage;
 layout(set = 0, binding = 3) uniform texture2D fr_cols;
 layout(set = 0, binding = 4) uniform texture2D fr_rows;
 layout(set = 0, binding = 5) uniform texture2D fr_box;
+layout(set = 0, binding = 6) uniform texture2D fr_coded;
 
-layout(set = 0, binding = 6) uniform UserParams {
+layout(set = 0, binding = 7) uniform UserParams {
     float speed;
     float window;
     int shape;
@@ -355,7 +365,169 @@ float fr_portion(float x, float tail) {
     float f = fract(x);
     return exp(-f / max(tail * 0.45, 1e-3)) + exp(-sq((f - 1.0) / 0.010));
 }
+// The light at a place `along` the way round the window (0–1): a portion
+// of it going round, two going opposite ways, three, all of it breathing,
+// or none.
+float fr_light(int anim, float turn, float t, float tail, float along) {
+    float light = anim == 0 ? fr_portion(turn - along, tail)
+        : anim == 1 ? fr_portion((turn - along) * 2.0, tail * 1.4)
+        : anim == 2 ? fr_portion(turn - along, tail * 0.6) + fr_portion(along + turn + 0.5, tail * 0.6)
+        : anim == 3 ? fr_portion((turn - along) * 3.0, tail)
+        : anim == 4 ? 0.5 + 0.5 * sin(t * 1.3) : 0.0;
+    return clamp(light, 0.0, 1.0);
+}
 // ---- end of helpers ------------------------------------------------------
+
+// ── A picture drawn scaled ───────────────────────────────────────────
+// (These lines are scripts/scaled_picture.glsl, word for word, in every
+// frame: change them there.)
+//
+// A frame draws the layer's picture at another size than it is where the
+// picture is fitted inside the frame, or the frame's window is smaller
+// than the layer. One bilinear sample of the picture — what a frame took
+// — left it sharp where the pixels line up and soft half-way between, in
+// bands, and mixed its pixels as light, so dark text on a light page came
+// out pale: fitted at 0.98 of its size a slide kept half the contrast of
+// its fine lines.
+//
+// So where a frame's settings have it draw the picture at another size,
+// Nida hands it the picture as its code values (sRGB), each colour
+// weighted by how solid it is, the picture's own size (`fr_coded`: see
+// `CODED_INPUT` among the passes), and the frame filters that with the
+// GPU's own samples as a layer's own picture is fitted
+// (renderer/shaders/scaled_sample.wgsl, whose sums these are) — bicubic
+// at any size but its own, the average of the pixels each one covers where
+// it is a quarter smaller or more, the one into the other by degrees — and
+// makes
+// what comes of it light, its colour not weighted again, as a layer
+// holds it. Where the settings do not, there is none (a single texel),
+// and the picture itself is read, one sample, as ever.
+
+// A code value as light: the sRGB curve, on past white and mirrored below
+// black, so a picture all of one colour stays that colour.
+vec3 sp_light(vec3 coded) {
+    vec3 v = abs(coded);
+    return sign(coded) * mix(pow((v + 0.055) / 1.055, vec3(2.4)), v / 12.92, lessThan(v, vec3(0.04045)));
+}
+
+// One sample of the copy at `at` (UV), held between its first and last
+// pixels' centres.
+vec4 sp_tap(vec2 at, vec2 size) {
+    return textureLod(sampler2D(fr_coded, texSampler), clamp(at * size, vec2(0.5), size - vec2(0.5)) / size, 0.0);
+}
+
+// Catmull-Rom bicubic from five samples (the 4×4's corners left out,
+// their weights slight), held within what the samples saw, each as far as
+// it weighs, so an edge gets no halo; one sample where it turns clear.
+vec4 sp_bicubic(vec2 at, vec2 size) {
+    vec2 pos = at * size;
+    vec2 centre = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - centre;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    vec2 w3 = 0.5 * f3 - 0.5 * f2;
+    vec2 w12 = w1 + w2;
+    vec2 mid = (centre + w2 / w12) / size;
+    vec2 before = (centre - 1.0) / size;
+    vec2 after = (centre + 2.0) / size;
+    vec4 top = sp_tap(vec2(mid.x, before.y), size);
+    vec4 left = sp_tap(vec2(before.x, mid.y), size);
+    vec4 middle = sp_tap(mid, size);
+    vec4 right = sp_tap(vec2(after.x, mid.y), size);
+    vec4 bottom = sp_tap(vec2(mid.x, after.y), size);
+    float wt = w12.x * w0.y;
+    float wl = w0.x * w12.y;
+    float wm = w12.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wb = w12.x * w3.y;
+    vec4 colour = (top * wt + left * wl + middle * wm + right * wr + bottom * wb) / (wt + wl + wm + wr + wb);
+    vec4 pt = mix(middle, top, clamp(abs(wt) * 20.0, 0.0, 1.0));
+    vec4 pl = mix(middle, left, clamp(abs(wl) * 20.0, 0.0, 1.0));
+    vec4 pr = mix(middle, right, clamp(abs(wr) * 20.0, 0.0, 1.0));
+    vec4 pb = mix(middle, bottom, clamp(abs(wb) * 20.0, 0.0, 1.0));
+    vec4 lowest = min(min(min(pt, pl), min(pr, pb)), middle);
+    vec4 highest = max(max(max(pt, pl), max(pr, pb)), middle);
+    float clearest = min(min(min(top.a, left.a), min(right.a, bottom.a)), middle.a);
+    float densest = max(max(max(top.a, left.a), max(right.a, bottom.a)), middle.a);
+    if (densest - clearest > 0.002) {
+        return sp_tap(at, size);
+    }
+    return clamp(colour, lowest, highest);
+}
+
+// The pixels each pixel drawn covers, averaged: n × n samples, n the
+// whole pixels covered across and down, four at most, each the average
+// of its share of them exactly — a sample between two pixels, as far
+// towards the second as its part of the share.
+vec4 sp_reduced(vec2 at, vec2 size, vec2 covers) {
+    vec2 n = clamp(ceil(covers), vec2(1.0), vec2(4.0));
+    vec2 span = covers / n;
+    vec2 low = at * size - covers * 0.5;
+    bvec2 plain = bvec2(span.x > 1.0 || covers.x < 1.0, span.y > 1.0 || covers.y < 1.0);
+    vec4 sum = vec4(0.0);
+    for (int j = 0; j < int(n.y); j++) {
+        for (int i = 0; i < int(n.x); i++) {
+            vec2 begins = low + span * vec2(float(i), float(j));
+            vec2 texel = floor(begins);
+            vec2 over = max(begins + span - texel - vec2(1.0), vec2(0.0));
+            vec2 exact = texel + vec2(0.5) + over / max(span, vec2(1e-6));
+            vec2 middle = begins + span * 0.5;
+            sum += sp_tap(mix(exact, middle, vec2(plain)) / size, size);
+        }
+    }
+    return sum / (n.x * n.y);
+}
+
+// The picture at `at` (UV), a pixel drawn covering `covers` of its pixels
+// across and down: light, its colour not weighted by how solid it is.
+// (At the edge of what a frame holds of a picture the samples take in
+// what lies beside it — clear, where a crop cut it: each colour counts by
+// how solid it is, so the edge thins and is not tinted. They are not held
+// inside what the frame holds: that is found some pixels coarse in a big
+// layer, and holding them there could leave a true column out.)
+vec4 sp_picture(vec2 at, vec2 covers) {
+    vec2 size = vec2(textureSize(sampler2D(fr_coded, texSampler), 0));
+    if (size.x < 2.0 && size.y < 2.0) {
+        // No copy: the frame's settings draw the picture at its own size
+        // (or it could not be made) — the picture itself, one sample.
+        return textureLod(sampler2D(inputImage, texSampler), at, 0.0);
+    }
+    // Within a hair of a whole number it is that number: the sums round.
+    vec2 whole = round(covers);
+    covers = mix(covers, whole, lessThan(abs(covers - whole), vec2(0.02)));
+    float reduce = smoothstep(1.15, 1.35, max(covers.x, covers.y));
+    vec4 coded;
+    if (reduce >= 1.0) {
+        coded = sp_reduced(at, size, covers);
+    } else {
+        // A pixel that falls on one of the picture's own takes it — one
+        // sample — and any other the bicubic, which there comes to the same.
+        // (No band of sizes near the picture's own is drawn by one sample:
+        // between two pixels that is their plain mix, soft, in bands down a
+        // picture a hair off its size — a slide fitted at 0.978.)
+        // (The one turns into the other over a hundredth of a pixel: at a
+        // hundredth from a black pixel beside a white one, one sample has
+        // taken a hundredth of the white, the bicubic next to none.)
+        vec2 from_its_own = abs(fract(at * size) - vec2(0.5));
+        float off = max(from_its_own.x, from_its_own.y);
+        if (off < 0.002) {
+            coded = sp_tap(at, size);
+        } else {
+            coded = sp_bicubic(at, size);
+            if (off < 0.01) {
+                coded = mix(sp_tap(at, size), coded, smoothstep(0.002, 0.01, off));
+            }
+        }
+        if (reduce > 0.0) {
+            coded = mix(coded, sp_reduced(at, size, covers), reduce);
+        }
+    }
+    return coded.a > 0.0 ? vec4(sp_light(coded.rgb / coded.a), coded.a) : vec4(0.0);
+}
+// ── (end of scripts/scaled_picture.glsl) ─────────────────────────────
 
 void main() {
     // Every uniform kept, so none is stripped from the block the engine
@@ -449,41 +621,81 @@ void main() {
     float shape_w = shape == 1 ? 1.7777778 : shape == 2 ? 1.3333333 : shape == 3 ? 1.0 : shape == 4 ? 0.5625 : aspect;
     vec2 hs = 0.5 * window * min(1.0, aspect / shape_w) * vec2(shape_w, 1.0);
     float unit = 2.0 * hs.y;
+    // Frame size: the measure all of the frame is drawn in — its lines,
+    // their glow, how far in from the window's edge they sit. As it comes
+    // at a half; three tenths of that at 0, two and a half times at 1 —
+    // and no larger than the window has room for: in a narrow one a frame
+    // at its largest would leave the picture no opening.
+    float size = weight < 0.5 ? mix(0.3, 1.0, weight * 2.0) : mix(1.0, 2.5, weight * 2.0 - 1.0);
+    size = min(size, max(1.0, 5.0 * min(hs.x, hs.y) / unit));
+    unit *= size;
     vec2 p = q / unit;
     vec2 hn = hs / unit;
     // About a pixel and a half, in window heights: the soft edge of a line.
     float px = 1.5 / (res * unit);
     // Seconds, at Speed 1.
     float t = PHASE_TIME_0 * 10.0;
-    float lw = mix(0.0020, 0.0075, weight);
-    // How far round the window a point is (0–1, clockwise from the top left).
+    // (The width of a line at Frame size a half: the size is the unit's.)
+    float lw = 0.00475;
+    // How far round the window a point is (0–1, clockwise from the top
+    // left): by each of the window's sides — top, right, bottom, left —
+    // and by the nearest of them.
     vec2 edge = abs(p) - hn;
     if (inside == 0u && -max(edge.x, edge.y) > 0.220 + 3.0 * px) {
         float deep_scale = fill != 0u ? max(hs.x / (0.5 * aspect), hs.y / 0.5) : min(hs.x / (0.5 * aspect), hs.y / 0.5);
         vec2 deep_at = q / (max(deep_scale, 1e-4) * vec2(aspect, 1.0)) + 0.5;
-        vec4 deep_pic = textureLod(sampler2D(inputImage, texSampler), kept_lo + clamp(deep_at, 0.0, 1.0) * kept_size, 0.0);
+        // (How many of the picture's pixels one of the frame's covers: the
+        // picture is the frame's size, drawn at `deep_scale` of it.)
+        vec2 deep_covers = vec2(textureSize(sampler2D(inputImage, texSampler), 0)) / (max(deep_scale, 1e-4) * max(RENDERSIZE, vec2(1.0)));
+        vec4 deep_pic = sp_picture(kept_lo + clamp(deep_at, 0.0, 1.0) * kept_size, deep_covers);
         vec2 deep_in = clamp((0.5 - abs(deep_at - 0.5)) * 2.0 * max(RENDERSIZE * kept_size, vec2(1.0)) + 0.5, 0.0, 1.0);
         deep_pic.a *= deep_in.x * deep_in.y;
         fragColor = deep_pic.a > 0.0 ? deep_pic : vec4(0.0);
         return;
     }
-    float ul;
-    if (edge.x > edge.y) {
-        ul = p.x > 0.0 ? 2.0 * hn.x + (p.y + hn.y) : 4.0 * hn.x + 2.0 * hn.y + (hn.y - p.y);
-    } else {
-        ul = p.y < 0.0 ? p.x + hn.x : 2.0 * hn.x + 2.0 * hn.y + (hn.x - p.x);
-    }
-    float along = ul / (4.0 * (hn.x + hn.y));
-    // The light: a portion of it going round, two going opposite ways,
-    // three, all of it breathing, or none.
+    float way_round = 4.0 * (hn.x + hn.y);
+    vec4 round_by = vec4(p.x + hn.x, 2.0 * hn.x + (p.y + hn.y), 2.0 * hn.x + 2.0 * hn.y + (hn.x - p.x),
+        4.0 * hn.x + 2.0 * hn.y + (hn.y - p.y)) / way_round;
+    float along = edge.x > edge.y ? (p.x > 0.0 ? round_by.y : round_by.w) : (p.y < 0.0 ? round_by.x : round_by.z);
+    // The light there, by the nearest side — and where the nearest side
+    // is another (across a corner's diagonal; along the middle of a
+    // narrow window, between its left and its right, or of a low one
+    // with a large frame, between its top and its bottom) the one side's
+    // light going over into the other's, 0.03 either way. (By the nearest
+    // side alone it had an edge there while the light's head went by: at
+    // a corner, a wedge of light over the picture.) One side is asked for
+    // but in those bands.
     float tail = mix(0.04, 0.55, light_size);
     float turn = t * 0.085;
-    float light = anim == 0 ? fr_portion(turn - along, tail)
-        : anim == 1 ? fr_portion((turn - along) * 2.0, tail * 1.4)
-        : anim == 2 ? fr_portion(turn - along, tail * 0.6) + fr_portion(along + turn + 0.5, tail * 0.6)
-        : anim == 3 ? fr_portion((turn - along) * 3.0, tail)
-        : anim == 4 ? 0.5 + 0.5 * sin(t * 1.3) : 0.0;
-    light = clamp(light, 0.0, 1.0);
+    float light = 0.0;
+    if (anim >= 4) {
+        // All of it, or none: the same all round.
+        light = fr_light(anim, turn, t, tail, along);
+    } else {
+        float sides = smoothstep(-0.03, 0.03, edge.x - edge.y);
+        if (sides > 0.0) {
+            float rightward = smoothstep(-0.03, 0.03, p.x);
+            float of_sides = 0.0;
+            if (rightward < 1.0) {
+                of_sides += (1.0 - rightward) * fr_light(anim, turn, t, tail, round_by.w);
+            }
+            if (rightward > 0.0) {
+                of_sides += rightward * fr_light(anim, turn, t, tail, round_by.y);
+            }
+            light += sides * of_sides;
+        }
+        if (sides < 1.0) {
+            float downward = smoothstep(-0.03, 0.03, p.y);
+            float of_ends = 0.0;
+            if (downward < 1.0) {
+                of_ends += (1.0 - downward) * fr_light(anim, turn, t, tail, round_by.x);
+            }
+            if (downward > 0.0) {
+                of_ends += downward * fr_light(anim, turn, t, tail, round_by.z);
+            }
+            light += (1.0 - sides) * of_ends;
+        }
+    }
     // The lines' own colour at a point, and how white-hot their core is.
     vec3 fc = frame_colour.rgb;
     float hot = 0.0;
@@ -517,14 +729,26 @@ void main() {
     vec2 room = inside != 0u ? (ob - vec2(lw)) * unit : hs;
     float scale = fill != 0u ? max(room.x / (0.5 * aspect), room.y / 0.5) : min(room.x / (0.5 * aspect), room.y / 0.5);
     vec2 at = (q - (inside != 0u ? open_mid * unit : vec2(0.0))) / (max(scale, 1e-4) * vec2(aspect, 1.0)) + 0.5;
-    vec4 pic = textureLod(sampler2D(inputImage, texSampler), kept_lo + clamp(at, 0.0, 1.0) * kept_size, 0.0);
+    // Fitted at another size than it is, it is drawn with a filter that
+    // keeps it sharp (see `sp_picture`), not one sample: a slide fitted
+    // inside its frame at 0.98 of its size was soft in bands and pale.
+    vec2 pic_covers = vec2(textureSize(sampler2D(inputImage, texSampler), 0)) / (max(scale, 1e-4) * max(RENDERSIZE, vec2(1.0)));
     vec2 texel = 0.5 / max(RENDERSIZE * kept_size, vec2(1.0));
     vec2 in_pic = clamp((0.5 - abs(at - 0.5)) / texel + 0.5, 0.0, 1.0);
-    pic.a *= in_pic.x * in_pic.y;
     vec2 out_edge = edge * res * unit;
     float in_window = clamp(0.5 - max(out_edge.x, out_edge.y), 0.0, 1.0);
     // Inside the outline (soft at its line).
     float in_o = clamp(0.5 + (inside_o > 0.5 ? d : -d) * res * unit, 0.0, 1.0);
+    // (Where nothing of it shows — past its own edges, outside the window
+    // or, inside the frame, outside the outline — one sample does: the
+    // filter's several are for what is seen.)
+    vec4 pic;
+    if (in_pic.x * in_pic.y * (inside != 0u ? in_o : in_window) > 0.0) {
+        pic = sp_picture(kept_lo + clamp(at, 0.0, 1.0) * kept_size, pic_covers);
+    } else {
+        pic = textureLod(sampler2D(inputImage, texSampler), kept_lo + clamp(at, 0.0, 1.0) * kept_size, 0.0);
+    }
+    pic.a *= in_pic.x * in_pic.y;
     if (inside != 0u) {
         pic.a *= in_o;
     } else {
@@ -538,7 +762,11 @@ void main() {
     vec3 line_col = mix(mix(fc, vec3(1.0), clamp(hot, 0.0, 1.0)), mix(lc, vec3(1.0), 0.35) * 1.25, clamp(lit, 0.0, 1.0));
     line_col = mix(line_col, vec3(0.012, 0.013, 0.016), clamp(dark, 0.0, 1.0));
     vec3 glow_col = mix(fc, lc, clamp(lit, 0.0, 1.0));
-    float glow_a = clamp(soft * mix(0.0, 0.85, glow), 0.0, 1.0) * in_window;
+    // The glow is gone before the window's edge: it is wider than the
+    // room the lines leave it there, and was cut off at the edge in a
+    // straight line — a faint plate round the frame, wherever the layer
+    // does not fill the screen.
+    float glow_a = clamp(soft * mix(0.0, 0.85, glow), 0.0, 1.0) * smoothstep(0.0, pad, -max(edge.x, edge.y));
     float line_a = clamp(lines, 0.0, 1.0) * in_window;
     // Outside the outline the frame has a backing: a dark plate behind its
     // lines and marks, so the frame is a thing that holds the picture and

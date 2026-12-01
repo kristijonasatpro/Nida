@@ -558,6 +558,24 @@ impl StreamManager {
         self.receivers.get(idx).map(|r| &r.protocol)
     }
 
+    /// Whether the receiver at `idx` listens for its stream — a sender
+    /// pushes it here — rather than calls out for it or pulls it. What an
+    /// input made on it says of itself (`Deck::listens`): the inputs of one
+    /// address share a receiver, so it is the receiver's way that is true,
+    /// not the one asked for when the input was made (Codex).
+    pub fn receiver_listens(&self, idx: usize) -> bool {
+        matches!(
+            self.receiver_protocol(idx),
+            Some(
+                StreamProtocol::Srt {
+                    mode: SrtMode::Listener
+                } | StreamProtocol::Rtmp {
+                    mode: RtmpMode::Listen
+                }
+            )
+        )
+    }
+
     /// Get SRT mode of receiver at index (convenience for SRT receivers).
     pub fn receiver_mode(&self, idx: usize) -> Option<SrtMode> {
         self.receivers.get(idx).and_then(|r| match &r.protocol {

@@ -147,8 +147,14 @@ impl VardaApp {
         let web_strip = self.web_sound_strip(&slides);
         let of_powerpoint = |strip: &str, deck: &str| self.shares_powerpoint_sound(strip, deck, &powerpoint);
         let of_web = |strip: &str, deck: &str| self.shares_web_sound(strip, deck, &slides);
-        let levels = auto_levels(
-            self.audio_mix.auto_sources(),
+        let sources = self.audio_mix.auto_sources();
+        // A live source is one strip, whichever layers show it — an NDI
+        // source in an input and in its duplicate: on air with any of them.
+        let live = live_levels(&sources, &self.audio_mix.live_decks(), |follow, decks| {
+            self.source_on_air(follow, decks)
+        });
+        let mut levels = auto_levels(
+            sources,
             &[
                 SharedSound {
                     decks: &powerpoint,
@@ -163,17 +169,50 @@ impl VardaApp {
             ],
             |follow, deck| on_air.at(follow, deck),
         );
+        levels.extend(live);
         self.audio_mix.set_on_air(levels);
     }
 
-    /// How much of a deck Main shows. In the vMix way (Program), the channel
-    /// or input on Main — both, blended, during a fade — and overlays at
-    /// their level; in the layered mix, each channel at its fader and the
+    /// How much of one source the layers `decks` show is on air, where its
+    /// Audio Auto looks: `None` anywhere — the most of Main and every bus —
+    /// [`FOLLOW_MAIN`] on Main, else on that bus (see [`Self::on_main`]).
+    pub(crate) fn source_on_air(&self, follow: Option<&str>, decks: &[String]) -> f32 {
+        let decks: Vec<&str> = decks.iter().map(String::as_str).collect();
+        match follow {
+            None => self
+                .production_buses
+                .iter()
+                .map(|bus| self.on_bus(bus, &decks))
+                .fold(self.on_main(&decks, &[]), f32::max),
+            Some(FOLLOW_MAIN) => self.on_main(&decks, &[]),
+            Some(uuid) => self
+                .production_buses
+                .iter()
+                .find(|bus| bus.uuid() == uuid)
+                .map_or(0.0, |bus| self.on_bus(bus, &decks)),
+        }
+    }
+
+    /// How much of a deck Main shows (see [`Self::on_main`]).
+    fn deck_on_main(&self, deck_uuid: &str, hidden: &[String]) -> f32 {
+        self.on_main(&[deck_uuid], hidden)
+    }
+
+    /// How much of what `decks` show Main shows — one deck, or the layers
+    /// showing one source. In the vMix way (Program), the channel or input
+    /// on Main — both, blended, during a fade — and overlays at their
+    /// level; in the layered mix, each channel at its fader and the
     /// crossfader. Channels in `hidden` count for nothing, as a bus showing
     /// Main without them.
-    fn deck_on_main(&self, deck_uuid: &str, hidden: &[String]) -> f32 {
+    ///
+    /// Of several decks in one picture — a channel's layers — the most
+    /// counts: they fade with it together. Across a fade the outgoing and
+    /// the incoming picture each count at their share: a fade from one
+    /// input of a source to another keeps the source whole.
+    fn on_main(&self, decks: &[&str], hidden: &[String]) -> f32 {
         let channels = self.mixer.channels();
         let shown = |ch: &crate::channel::Channel| !hidden.iter().any(|h| h == ch.uuid());
+        let most = |of: &dyn Fn(&str) -> f32| decks.iter().map(|deck| of(deck)).fold(0.0, f32::max);
         match self.mixer.mix_mode() {
             MixMode::Program => {
                 let main = self.mixer.main();
@@ -183,13 +222,13 @@ impl VardaApp {
                         MainSource::Channel(uuid) => channels
                             .iter()
                             .find(|ch| ch.uuid() == uuid && shown(ch))
-                            .map_or(0.0, |ch| deck_share(channels, ch, deck_uuid)),
+                            .map_or(0.0, |ch| most(&|deck| deck_share(channels, ch, deck))),
                         MainSource::Deck(uuid) => channels
                             .iter()
                             .filter(|ch| shown(ch))
                             .flat_map(|ch| &ch.decks)
                             .find(|s| s.deck.uuid() == uuid)
-                            .map_or(0.0, |slot| deck_in(channels, &slot.deck, deck_uuid)),
+                            .map_or(0.0, |slot| most(&|deck| deck_in(channels, &slot.deck, deck))),
                     }
                 };
                 let program = match &main.fade {
@@ -206,14 +245,16 @@ impl VardaApp {
                     .map(|(i, ch)| {
                         main.overlay_level(ch.uuid())
                             * self.mixer.channel_opacity(i)
-                            * deck_share(channels, ch, deck_uuid)
+                            * most(&|deck| deck_share(channels, ch, deck))
                     })
                     .fold(0.0, f32::max);
                 program.max(overlays).clamp(0.0, 1.0)
             }
             MixMode::Layered => {
                 let xf = self.mixer.crossfader();
-                channels
+                // Each channel shown: how much of each deck the master has
+                // through it.
+                let sides: Vec<Vec<f32>> = channels
                     .iter()
                     .enumerate()
                     .filter(|(_, ch)| shown(ch))
@@ -228,19 +269,47 @@ impl VardaApp {
                         } else {
                             opacity
                         };
-                        in_master * deck_share(channels, ch, deck_uuid)
+                        decks
+                            .iter()
+                            .map(|deck| in_master * deck_share(channels, ch, deck))
+                            .collect()
                     })
-                    .fold(0.0, f32::max)
-                    .clamp(0.0, 1.0)
+                    .collect();
+                // Any one deck: the most of the channels, as it always was
+                // — also where a channel shows the other and the deck is
+                // on both sides.
+                let alone = sides.iter().flatten().copied().fold(0.0, f32::max);
+                // Two channels are the two sides of the crossfader's fade:
+                // a source one layer shows on one side and ANOTHER on the
+                // other has both together, as a fade's two pictures do
+                // above — whole through it. A sum of two shares, it moves
+                // with every fader and opacity without a jump, and a layer
+                // that shows nothing adds nothing.
+                let together = match sides.as_slice() {
+                    [one, other] if channels.len() == 2 => (0..decks.len())
+                        .flat_map(|a| (0..decks.len()).filter(move |b| *b != a).map(move |b| (a, b)))
+                        .map(|(a, b)| one[a] + other[b])
+                        .fold(0.0, f32::max),
+                    _ => 0.0,
+                };
+                alone.max(together).clamp(0.0, 1.0)
             }
         }
     }
 
-    /// How much of a deck a bus has on air: all of it when the bus shows the
-    /// deck, the deck's share of a channel it shows, its share of Main for
-    /// Master; blended across a fade so the sound fades with the picture.
+    /// How much of a deck a bus has on air (see [`Self::on_bus`]).
     pub(crate) fn deck_on_bus(&self, bus: &crate::bus::Bus, deck_uuid: &str) -> f32 {
+        self.on_bus(bus, &[deck_uuid])
+    }
+
+    /// How much of what `decks` show — one deck, or the layers showing one
+    /// source, as [`Self::on_main`] — a bus has on air: all of it when the
+    /// bus shows one of the decks, its share of a channel the bus shows, its
+    /// share of Main for Master; blended across a fade so the sound fades
+    /// with the picture.
+    fn on_bus(&self, bus: &crate::bus::Bus, decks: &[&str]) -> f32 {
         let channels = self.mixer.channels();
+        let most = |of: &dyn Fn(&str) -> f32| decks.iter().map(|deck| of(deck)).fold(0.0, f32::max);
         let level = |input: &BusInputRef| -> f32 {
             match input {
                 BusInputRef::Black => 0.0,
@@ -248,12 +317,12 @@ impl VardaApp {
                     .iter()
                     .flat_map(|ch| &ch.decks)
                     .find(|s| s.deck.uuid() == uuid)
-                    .map_or(0.0, |slot| deck_in(channels, &slot.deck, deck_uuid)),
+                    .map_or(0.0, |slot| most(&|deck| deck_in(channels, &slot.deck, deck))),
                 BusInputRef::Channel(uuid) => channels
                     .iter()
                     .find(|ch| ch.uuid() == uuid)
-                    .map_or(0.0, |ch| deck_share(channels, ch, deck_uuid)),
-                BusInputRef::Master => self.deck_on_main(deck_uuid, bus.hidden_layers()),
+                    .map_or(0.0, |ch| most(&|deck| deck_share(channels, ch, deck))),
+                BusInputRef::Master => self.on_main(decks, bus.hidden_layers()),
             }
         };
         match bus.transition() {
@@ -380,6 +449,24 @@ pub(crate) struct SharedSound<'a> {
     pub(crate) of: &'a dyn Fn(&str, &str) -> bool,
 }
 
+/// Each Audio Auto live strip's level: of `sources` (strip, a deck, the bus
+/// it follows), those that are live sources' (`lives`: strip, the layers
+/// showing the source), from `together` — how much of a source its layers
+/// show where the strip looks.
+fn live_levels(
+    sources: &[(String, String, Option<String>)],
+    lives: &[(String, Vec<String>)],
+    together: impl Fn(Option<&str>, &[String]) -> f32,
+) -> Vec<(String, f32)> {
+    sources
+        .iter()
+        .filter_map(|(strip, _, follow)| {
+            let (_, decks) = lives.iter().find(|(live, _)| live == strip)?;
+            Some((strip.clone(), together(follow.as_deref(), decks)))
+        })
+        .collect()
+}
+
 fn auto_levels(
     sources: Vec<(String, String, Option<String>)>,
     shared: &[SharedSound<'_>],
@@ -399,6 +486,35 @@ fn auto_levels(
             (strip, level)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod live_sound {
+    use super::live_levels;
+
+    fn decks(names: &[&str]) -> Vec<String> {
+        names.iter().map(|d| (*d).to_string()).collect()
+    }
+
+    /// The live strips among those Audio Auto switches get their level from
+    /// every layer showing their source, where each looks; others none here.
+    #[test]
+    fn a_live_strips_level_is_of_every_layer_showing_its_source() {
+        let sources = vec![
+            ("live-x".to_string(), "one".to_string(), Some("led".to_string())),
+            ("clip".to_string(), "clip".to_string(), None),
+        ];
+        let lives = vec![
+            ("live-x".to_string(), decks(&["one", "copy"])),
+            ("live-off".to_string(), decks(&["two"])),
+        ];
+        let got = live_levels(&sources, &lives, |follow, decks| {
+            assert_eq!(follow, Some("led"));
+            assert_eq!(decks, ["one", "copy"]);
+            0.75
+        });
+        assert_eq!(got, vec![("live-x".to_string(), 0.75)]);
+    }
 }
 
 #[cfg(test)]

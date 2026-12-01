@@ -411,3 +411,8 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 # format when the device's buffer size changed, and could deadlock with a
 # stream starting on the same device (vendor/coreaudio-rs/NIDA-PATCH.md).
 coreaudio-rs = { path = "vendor/coreaudio-rs" }
+# cpal itself, patched: an output opened while its device was the Mac's own
+# output was opened on macOS's default-output unit and followed the Mac's
+# output setting from then on, its own device silent
+# (vendor/cpal/NIDA-PATCH.md).
+cpal = { path = "vendor/cpal" }

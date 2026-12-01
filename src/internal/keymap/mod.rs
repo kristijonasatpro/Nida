@@ -446,7 +446,7 @@ impl KeymapStore {
 
     /// Serialize to a persistable config.
     pub fn to_config(&self) -> KeymapConfig {
-        let bindings = self
+        let mut bindings: Vec<KeyBinding> = self
             .bindings
             .iter()
             .map(|(combo, target)| KeyBinding {
@@ -457,6 +457,12 @@ impl KeymapStore {
                 target: target.clone(),
             })
             .collect();
+        // In one order, not the map's, which is another each time: a show
+        // saved again unchanged is the same file (and, to the copies kept
+        // of it as it was opened, the same show — `persistence::backups`).
+        bindings.sort_by(|a, b| {
+            (&a.key, a.command, a.shift, a.alt).cmp(&(&b.key, b.command, b.shift, b.alt))
+        });
         KeymapConfig {
             version: 1,
             bindings,
@@ -759,6 +765,45 @@ mod tests {
         assert!(store.learn_mode); // stays in learn mode
         assert!(store.learn_target.is_none()); // target consumed
         assert_eq!(store.get(&c), Some(&KeyTarget::Action(ActionId::Save)));
+    }
+
+    /// The keys are saved in one order, not the map's, which is another
+    /// each time: a show saved again unchanged is the same file.
+    #[test]
+    fn the_keys_are_saved_in_one_order() {
+        // The keys Nida starts with, each time in a map of its own: a store
+        // made new holds none, and none are in any order.
+        let saved: Vec<String> = (0..4)
+            .map(|_| KeymapStore::with_defaults().to_config().to_json().unwrap())
+            .collect();
+        assert!(saved.iter().all(|keys| *keys == saved[0]));
+        let config = KeymapStore::with_defaults().to_config();
+        assert!(config.bindings.len() > 8, "{}", config.bindings.len());
+        let keys: Vec<&String> = config.bindings.iter().map(|b| &b.key).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+
+        // Bindings of one key apart by what is held with it alone are in
+        // one order too (no key Nida starts with is held with Alt).
+        let mut store = KeymapStore::with_defaults();
+        for key in ["A", "B", "C", "D", "E", "F", "G", "H"] {
+            for held in 0..8u8 {
+                store.bindings.insert(
+                    combo(key, held & 1 != 0, held & 2 != 0, held & 4 != 0),
+                    KeyTarget::ParamPath(format!("{key}/{held}")),
+                );
+            }
+        }
+        let config = store.to_config();
+        let whole: Vec<_> = config
+            .bindings
+            .iter()
+            .map(|b| (&b.key, b.command, b.shift, b.alt))
+            .collect();
+        let mut sorted = whole.clone();
+        sorted.sort();
+        assert_eq!(whole, sorted);
     }
 
     #[test]

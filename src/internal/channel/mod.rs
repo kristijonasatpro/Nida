@@ -271,6 +271,9 @@ pub struct DeckAutoTransition {
     pub transition_shader_name: Option<String>,
     /// Runtime phase (not persisted).
     pub phase: DeckTransitionPhase,
+    /// How many ends its clip had counted at the last look at it, and when
+    /// that look was (not persisted; see [`clip_ended`]).
+    pub(crate) clip_ends: Option<(u64, std::time::Instant)>,
 }
 
 impl Default for DeckAutoTransition {
@@ -288,8 +291,51 @@ impl DeckAutoTransition {
             trigger: TransitionTrigger::Timer,
             transition_shader_name: None,
             phase: DeckTransitionPhase::Inactive,
+            clip_ends: None,
         }
     }
+
+    /// Its time to play begins, at `now`: from here its clip's end is
+    /// waited for, the clip's ends counted `ends` as it does (see
+    /// [`clip_ended`]).
+    fn begin_playing(&mut self, ends: Option<u64>, now: std::time::Instant) {
+        self.phase = DeckTransitionPhase::Playing { elapsed: 0.0 };
+        self.clip_ends = ends.map(|ends| (ends, now));
+    }
+}
+
+/// A count of a clip's ends taken longer ago than this is no look to
+/// compare with: the layer was not looked at meanwhile — its input faded
+/// out and its tile off — and the ends of that time are none it waited for.
+/// Long enough for any frame that came late.
+const LOOKS_APART_AT_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a layer's clip has reached its end since the last look at it, by
+/// the count of the clip's ends as it stands at `now`
+/// (`PlaybackState::ends`): `seen` is the count at the last look and when
+/// that was — taken as the layer began to play, and at every look since,
+/// those too that do not wait for the clip's end (the layer in the
+/// arrangement's hands, or going by its timer) — and is brought up to this
+/// one. A look that follows none, or none for a long while
+/// ([`LOOKS_APART_AT_MOST`]), only takes the count.
+///
+/// The clip's end flag stands for one tick of its decoder, and a frame that
+/// looked a moment after that tick found nothing — for good, for a clip
+/// that stops at its end. Its decoder ticks as each frame is drawn (see
+/// `VideoDecodeHandle::drawn`), so the tick after the end's is called by
+/// the very frame that looks.
+fn clip_ended(
+    seen: &mut Option<(u64, std::time::Instant)>,
+    ends: Option<u64>,
+    now: std::time::Instant,
+) -> bool {
+    let ended = matches!(
+        (*seen, ends),
+        (Some((before, at)), Some(ends))
+            if ends != before && now.duration_since(at) < LOOKS_APART_AT_MOST
+    );
+    *seen = ends.map(|ends| (ends, now));
+    ended
 }
 
 /// Compiled transition shader for a deck (separate from config for GPU resource lifecycle).
@@ -596,6 +642,20 @@ pub struct Channel {
     /// (a tap); set by the mixer each frame. It must render then, whatever
     /// its own level on the mix.
     pub tapped: bool,
+    /// A copy of the picture as its code values, for the layers that show
+    /// this input at another size than it is: they filter the copy, as a
+    /// camera's picture is filtered as coded, and text in the input keeps
+    /// its weight shown smaller (filtered as light — the picture is held
+    /// as light — it came out thinner and paler a second time). Kept only
+    /// while such a layer is there (`coded_wanted`, set by the mixer each
+    /// frame); made by the mixer after the picture, when the picture is
+    /// another (`coded_of`: the number of the picture it is of, 0 before
+    /// the first).
+    coded: Option<(wgpu::Texture, wgpu::TextureView)>,
+    coded_of: u64,
+    pub(crate) coded_wanted: bool,
+    /// Copies made (tests).
+    pub(crate) coded_made: u32,
     /// Its picture is clear and nothing here shows anything (see
     /// [`Self::blank`]): drawn so once, the mixer does not draw it again,
     /// nor layer it on Main, until something here shows. True only while
@@ -733,6 +793,10 @@ impl Channel {
             placed_onto: None,
             drawn_onto: 0,
             tapped: false,
+            coded: None,
+            coded_of: 0,
+            coded_wanted: false,
+            coded_made: 0,
             blank_drawn: false,
             settle_blank: false,
         })
@@ -750,6 +814,88 @@ impl Channel {
             crate::deck::next_picture(),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// The copy of the picture as its code values (see the `coded` field),
+    /// once it holds a picture.
+    pub(crate) fn coded_view(&self) -> Option<&wgpu::TextureView> {
+        self.coded
+            .as_ref()
+            .filter(|_| self.coded_of != 0)
+            .map(|(_, view)| view)
+    }
+
+    /// The copy is `wanted` — the mixer fills it (see
+    /// [`Self::copy_as_coded`]), at once and then each time this input's
+    /// picture is put together — or let go.
+    pub(crate) fn want_coded(&mut self, wanted: bool) {
+        self.coded_wanted = wanted;
+        if !wanted {
+            self.coded = None;
+            self.coded_of = 0;
+        }
+    }
+
+    /// Where the copy is wanted, fill it from the picture as it stands,
+    /// with `copy` (a blit made for the picture's format) — unless it is
+    /// of this very picture already. As large as the picture is now.
+    /// Returns whether it was drawn.
+    pub(crate) fn copy_as_coded(
+        &mut self,
+        context: &GpuContext,
+        copy: &crate::renderer::blit::BlitPipeline,
+    ) -> bool {
+        if !self.coded_wanted {
+            return false;
+        }
+        let number = self.picture.load(std::sync::atomic::Ordering::Relaxed);
+        let size = (self.composite_texture.width(), self.composite_texture.height());
+        let fits = self
+            .coded
+            .as_ref()
+            .is_some_and(|(texture, _)| (texture.width(), texture.height()) == size);
+        if !fits {
+            let texture = context.create_compositing_texture(size.0, size.1);
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.coded = Some((texture, view));
+            self.coded_of = 0;
+        }
+        let Some((_, target)) = self.coded.as_ref() else {
+            return false;
+        };
+        if self.coded_of == number {
+            return false;
+        }
+        copy.set_coded_copy(&context.queue);
+        let bind = copy.create_bind_group(&context.device, &self.composite_view);
+        let mut encoder = context
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Input As Coded Encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Input As Coded"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            copy.render(&mut pass, &bind);
+        }
+        context.submit(Some(encoder.finish()));
+        self.coded_of = number;
+        self.coded_made += 1;
+        true
     }
 
     /// Previous frame's composite, or `None` when nothing taps this channel
@@ -2136,6 +2282,9 @@ impl Channel {
         // Dropped rather than resized; the per-frame sync reallocates it at the
         // new size, costing one black frame for any deck tapping this channel.
         self.tap_prev = None;
+        // (And the copy as code values: made anew when next wanted.)
+        self.coded = None;
+        self.coded_of = 0;
 
         for slot in &mut self.decks {
             slot.deck.resize(context, width, height);
@@ -2193,6 +2342,7 @@ impl Channel {
     /// Called once per frame before rendering.
     /// `dt` is the frame delta in seconds, `bpm` is the current detected BPM (if any).
     pub fn tick_auto_transitions(&mut self, dt: f64, bpm: Option<f64>) {
+        let now = std::time::Instant::now();
         // Determine the "active" deck — topmost visible with auto-transition enabled.
         // Sort by z-index descending to find the top deck.
         let mut sorted: Vec<usize> = (0..self.decks.len()).collect();
@@ -2222,6 +2372,12 @@ impl Channel {
             // regions. See /spec/transport.md § Relationship to Performance Mode
             // Sequencers.
             if slot.arrangement_authority {
+                // (Its clip's ends meanwhile are none of this turn's: the
+                // count is kept up, for the look after it is handed back.)
+                let ends = slot.deck.playback_snapshot().map(|ps| (ps.ends, now));
+                if let Some(at) = &mut slot.auto_transition {
+                    at.clip_ends = ends;
+                }
                 continue;
             }
             let at = match &mut slot.auto_transition {
@@ -2232,7 +2388,7 @@ impl Channel {
             match at.phase {
                 DeckTransitionPhase::Inactive => {
                     if is_active {
-                        at.phase = DeckTransitionPhase::Playing { elapsed: 0.0 };
+                        at.begin_playing(slot.deck.playback_snapshot().map(|ps| ps.ends), now);
                     }
                 }
                 DeckTransitionPhase::Playing { ref mut elapsed } => {
@@ -2241,13 +2397,20 @@ impl Channel {
 
                     // Check trigger condition
                     let should_transition = match at.trigger {
-                        TransitionTrigger::Timer => *elapsed >= play_secs,
+                        TransitionTrigger::Timer => {
+                            // (Its clip's ends meanwhile are none of a wait
+                            // for one begun later: the count is kept up.)
+                            at.clip_ends =
+                                slot.deck.playback_snapshot().map(|ps| (ps.ends, now));
+                            *elapsed >= play_secs
+                        }
                         TransitionTrigger::ClipEnd => {
                             // Check if video reached end
                             let snap = slot.deck.playback_snapshot();
-                            let clip_ended = snap.as_ref().is_some_and(|ps| ps.reached_end);
+                            let ends = snap.as_ref().map(|ps| ps.ends);
+                            let ended = clip_ended(&mut at.clip_ends, ends, now);
                             // Also respect timer as fallback for non-video sources
-                            clip_ended || (snap.is_none() && *elapsed >= play_secs)
+                            ended || (snap.is_none() && *elapsed >= play_secs)
                         }
                     };
 
@@ -2286,8 +2449,9 @@ impl Channel {
                     .as_ref()
                     .is_some_and(|at| at.enabled && at.phase == DeckTransitionPhase::Inactive);
                 if is_candidate && !slot.mute {
+                    let ends = slot.deck.playback_snapshot().map(|ps| ps.ends);
                     if let Some(at) = self.decks[j].auto_transition.as_mut() {
-                        at.phase = DeckTransitionPhase::Playing { elapsed: 0.0 };
+                        at.begin_playing(ends, now);
                     }
                     activated = true;
                     break;
@@ -2302,8 +2466,9 @@ impl Channel {
                         .as_ref()
                         .is_some_and(|at| at.enabled && at.phase == DeckTransitionPhase::Done);
                     if is_candidate && !slot.mute {
+                        let ends = slot.deck.playback_snapshot().map(|ps| ps.ends);
                         if let Some(at) = self.decks[j].auto_transition.as_mut() {
-                            at.phase = DeckTransitionPhase::Playing { elapsed: 0.0 };
+                            at.begin_playing(ends, now);
                         }
                         break;
                     }
@@ -2339,8 +2504,9 @@ impl Channel {
                     .as_ref()
                     .is_some_and(|at| at.enabled && at.phase == DeckTransitionPhase::Inactive);
                 if is_inactive_at && !dominated {
+                    let ends = slot.deck.playback_snapshot().map(|ps| ps.ends);
                     if let Some(at) = slot.auto_transition.as_mut() {
-                        at.phase = DeckTransitionPhase::Playing { elapsed: 0.0 };
+                        at.begin_playing(ends, now);
                     }
                     break;
                 }

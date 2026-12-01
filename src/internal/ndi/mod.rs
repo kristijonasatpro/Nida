@@ -59,6 +59,11 @@ pub struct NdiManager {
     /// Watches the network for sources from the first look on, so a look
     /// never waits: null until then.
     finder: ffi::NDIlib_find_instance_t,
+    /// In a test without NDI: [`Self::start_receive`] gives a receiver
+    /// that takes nothing from the network, as if the sender were there
+    /// ([`Self::senders_are_there_for_test`]).
+    #[cfg(test)]
+    senders_there: bool,
 }
 
 // SAFETY: the NDI SDK's finder, receiver and sender instances are not tied
@@ -83,18 +88,25 @@ struct NdiAudio {
     generation: AtomicU32,
     /// The audio mixer's end, once it listens.
     sink: Mutex<Option<crossbeam_channel::Sender<crate::audio::PcmChunk>>>,
+    /// When sound was last taken ([`Self::take`]), in milliseconds on its
+    /// receiver's clock — 0, none yet.
+    sound_at: AtomicU64,
 }
 
 impl NdiAudio {
-    /// Pass one frame of sound on, noting a change of format.
-    fn take(&self, frame: &ffi::NDIlib_audio_frame_v3_t) {
+    /// Pass one frame of sound on, noting a change of format. Whether it
+    /// WAS sound: a frame NDI calls audio that Nida cannot read — empty,
+    /// in another sample format — is none, and a receiver bringing only
+    /// such frames brings no sound ([`NdiManager::brings_sound`]). Sound
+    /// is noted as come at `at` (milliseconds on its receiver's clock).
+    fn take(&self, frame: &ffi::NDIlib_audio_frame_v3_t, at: u64) -> bool {
         let (Ok(rate), Ok(channels), Ok(samples), Ok(stride)) = (
             u32::try_from(frame.sample_rate),
             u16::try_from(frame.no_channels),
             usize::try_from(frame.no_samples),
             usize::try_from(frame.channel_stride_in_bytes),
         ) else {
-            return;
+            return false;
         };
         if rate == 0
             || channels == 0
@@ -103,11 +115,12 @@ impl NdiAudio {
             || frame.FourCC != ffi::NDIlib_audio_frame_v3_t::FLTP
             || stride < samples * std::mem::size_of::<f32>()
         {
-            return;
+            return false;
         }
+        self.sound_at.store(at.max(1), Ordering::SeqCst);
         let format = u64::from(rate) << 16 | u64::from(channels);
         let Ok(mut sink) = self.sink.lock() else {
-            return;
+            return true;
         };
         if self.format.swap(format, Ordering::SeqCst) != format {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -115,7 +128,7 @@ impl NdiAudio {
             log::info!("NDI sound: {rate} Hz, {channels} channels");
         }
         let Some(tx) = sink.as_ref() else {
-            return;
+            return true;
         };
         // Read as bytes: nothing promises the buffer is aligned for floats.
         let planes: Vec<Vec<f32>> = (0..usize::from(channels))
@@ -139,6 +152,7 @@ impl NdiAudio {
         if let Err(crossbeam_channel::TrySendError::Disconnected(_)) = tx.try_send(chunk) {
             *sink = None;
         }
+        true
     }
 
     /// (sample rate, channels, generation), once sound has arrived.
@@ -160,13 +174,20 @@ fn interleave(planes: &[&[f32]]) -> Vec<f32> {
     out
 }
 
+/// No sound for this long from a receiver that had sound, and its sound
+/// has stopped. Where another receiver of its source brings sound — the
+/// source is in a second input, which has a receiver of its own — the
+/// source's sound is taken from that one.
+const SOUND_STOPPED_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
 struct NdiReceiver {
-    #[allow(dead_code)]
     source_name: String,
     frame_data: Arc<Mutex<Option<NdiFrame>>>,
     audio: Arc<NdiAudio>,
     stop_flag: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+    /// The moment its sound's clock counts from ([`NdiAudio::sound_at`]).
+    since: std::time::Instant,
     thread: Option<std::thread::JoinHandle<()>>,
     #[allow(dead_code)]
     recv_instance: ffi::NDIlib_recv_instance_t,
@@ -174,6 +195,29 @@ struct NdiReceiver {
     height: u32,
     /// When its last picture was put in its texture.
     last_picture: Option<std::time::Instant>,
+}
+
+impl NdiReceiver {
+    /// Now, on its own clock.
+    fn now(&self) -> u64 {
+        u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Whether its sound has stopped: it had sound, and none has come for
+    /// half a second — though its pictures may come still.
+    fn sound_stopped(&self) -> bool {
+        let at = self.audio.sound_at.load(Ordering::SeqCst);
+        let limit = u64::try_from(SOUND_STOPPED_AFTER.as_millis()).unwrap_or(u64::MAX);
+        at != 0 && self.now().saturating_sub(at) > limit
+    }
+
+    /// Whether it is taking its source: not stopped, and its thread has not
+    /// ended by itself. (A test's receiver has no thread, and takes for as
+    /// long as it is not stopped.)
+    fn takes(&self) -> bool {
+        !self.stop_flag.load(Ordering::SeqCst)
+            && self.thread.as_ref().map_or(cfg!(test), |thread| !thread.is_finished())
+    }
 }
 
 struct NdiSender {
@@ -472,6 +516,8 @@ impl NdiManager {
             senders: HashMap::new(),
             p216_converters: HashMap::new(),
             finder: std::ptr::null_mut(),
+            #[cfg(test)]
+            senders_there: false,
         }
     }
 
@@ -486,6 +532,8 @@ impl NdiManager {
             senders: HashMap::new(),
             p216_converters: HashMap::new(),
             finder: std::ptr::null_mut(),
+            #[cfg(test)]
+            senders_there: false,
         }
     }
 
@@ -581,6 +629,14 @@ impl NdiManager {
     /// Panics only if the fixed receiver-name literal `"Nida Receiver"` cannot be
     /// converted to a `CString`, which is impossible for that literal.
     pub fn start_receive(&mut self, source_name: &str, device: &wgpu::Device) -> Option<usize> {
+        // (A receiver for every input, the same source or not: adding a
+        // source once more, or duplicating its input, is a connection of
+        // its own — the way to try again when one is stuck. Its SOUND is
+        // one strip's all the same: the mixer takes it from one of them.)
+        #[cfg(test)]
+        if self.senders_there {
+            return Some(self.receiver_for_test(source_name));
+        }
         let Some(sdk) = &self.sdk else {
             log::warn!("Cannot receive NDI: SDK not available");
             return None;
@@ -632,6 +688,7 @@ impl NdiManager {
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let connected = Arc::new(AtomicBool::new(false));
+        let since = std::time::Instant::now();
 
         // Spawn background receive thread
         let frame_clone = Arc::clone(&frame_data);
@@ -691,7 +748,8 @@ impl NdiManager {
                         unsafe { free_fn(recv, &raw const vf) };
                     } else if frame_type == ffi::NDIlib_frame_type_e::AUDIO {
                         let af = unsafe { audio_frame.assume_init() };
-                        audio_clone.take(&af);
+                        let at = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        audio_clone.take(&af, at);
                         if let Some(free_audio) = free_audio_fn {
                             unsafe { free_audio(recv, &raw const af) };
                         }
@@ -718,6 +776,12 @@ impl NdiManager {
             })
             .ok();
 
+        if thread.is_none() {
+            // It would take nothing, ever: no receiver — the input is said
+            // not to have opened.
+            log::error!("NDI '{source_name}': its receive thread would not start");
+            return None;
+        }
         let idx = self.receivers.len();
         self.receivers.push(NdiReceiver {
             source_name: source_name.to_string(),
@@ -725,6 +789,7 @@ impl NdiManager {
             audio,
             stop_flag,
             connected,
+            since,
             thread,
             recv_instance: std::ptr::null_mut(), // Owned by the thread now
             width,
@@ -1128,6 +1193,27 @@ impl NdiManager {
         self.receivers.get(idx)?.audio.format()
     }
 
+    /// Whether a receiver brings its source's sound now: the sound it had
+    /// has not stopped. A source shown by several inputs has a receiver
+    /// for each and ONE strip: its sound is taken from the receiver the
+    /// mixer has it from while that one brings it, else from another of
+    /// them that does.
+    pub fn brings_sound(&self, idx: usize) -> bool {
+        self.receivers.get(idx).is_some_and(|r| !r.sound_stopped())
+    }
+
+    /// Whether a receiver is taking its source: started, not stopped, its
+    /// thread running. One that is not sends neither pictures nor sound,
+    /// whatever it remembers of them.
+    pub fn is_taking(&self, idx: usize) -> bool {
+        self.receivers.get(idx).is_some_and(NdiReceiver::takes)
+    }
+
+    /// The NDI source a receiver takes, by the name it was started with.
+    pub fn receiver_source(&self, idx: usize) -> Option<&str> {
+        self.receivers.get(idx).map(|r| r.source_name.as_str())
+    }
+
     /// Send a receiver's sound to `sink` from now on, as interleaved frames
     /// in its [`Self::audio_format`]. Dropped when the format changes.
     pub fn set_audio_sink(
@@ -1140,6 +1226,76 @@ impl NdiManager {
                 *slot = Some(sink);
             }
         }
+    }
+
+    /// A receiver of `source_name` that takes nothing from the network, for
+    /// a test without NDI: its index, as [`Self::start_receive`] gives — a
+    /// receiver of its own for every input, as there.
+    #[cfg(test)]
+    pub(crate) fn receiver_for_test(&mut self, source_name: &str) -> usize {
+        self.receivers.push(NdiReceiver {
+            source_name: source_name.to_string(),
+            frame_data: Arc::default(),
+            audio: Arc::default(),
+            stop_flag: Arc::default(),
+            connected: Arc::default(),
+            // (Running for a minute already: "ten seconds ago" is a time
+            // on its clock.)
+            since: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .unwrap_or_else(std::time::Instant::now),
+            thread: None,
+            recv_instance: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+            last_picture: None,
+        });
+        self.textures.push(None);
+        self.receivers.len() - 1
+    }
+
+    /// From here on, in a test without NDI, every [`Self::start_receive`]
+    /// gives a receiver as [`Self::receiver_for_test`] does: a show
+    /// opened, an input added by a command, has its connection.
+    #[cfg(test)]
+    pub(crate) fn senders_are_there_for_test(&mut self) {
+        self.senders_there = true;
+    }
+
+    /// The receiver started last for `source_name` that still takes it:
+    /// the one of the input a test has just had made.
+    #[cfg(test)]
+    pub(crate) fn newest_for_test(&self, source_name: &str) -> usize {
+        self.receivers
+            .iter()
+            .rposition(|r| r.source_name == source_name && r.takes())
+            .expect("a receiver taking it")
+    }
+
+    /// A test's receiver's sound: coming, for as long as the test runs
+    /// (`None`) — or the last of it this long ago. ([`Self::hear_for_test`]
+    /// gives it a format, and has it coming.)
+    #[cfg(test)]
+    pub(crate) fn sound_for_test(&self, idx: usize, last: Option<std::time::Duration>) {
+        let receiver = &self.receivers[idx];
+        let at = last.map_or(u64::MAX, |ago| {
+            let ago = u64::try_from(ago.as_millis()).unwrap_or(u64::MAX);
+            receiver.now().saturating_sub(ago).max(1)
+        });
+        receiver.audio.sound_at.store(at, Ordering::SeqCst);
+    }
+
+    /// Sound arriving at a test's receiver, in this format: noted as
+    /// [`NdiAudio::take`] notes a frame of it.
+    #[cfg(test)]
+    pub(crate) fn hear_for_test(&self, idx: usize, rate: u32, channels: u16) {
+        let audio = &self.receivers[idx].audio;
+        let format = u64::from(rate) << 16 | u64::from(channels);
+        if audio.format.swap(format, Ordering::SeqCst) != format {
+            audio.generation.fetch_add(1, Ordering::SeqCst);
+            *audio.sink.lock().unwrap() = None;
+        }
+        self.sound_for_test(idx, None);
     }
 
     /// Stop a receiver, and give back its texture and last picture.
@@ -1809,24 +1965,105 @@ mod tests {
     fn a_receivers_sound_reaches_its_listener_and_a_new_format_drops_it() {
         let audio = NdiAudio::default();
         assert_eq!(audio.format(), None, "nothing until sound arrives");
+        // (A frame with nothing in it is no sound, and tells no format.)
+        let (_keep, mut empty) = frame(48_000, &mut [vec![0.5, 0.25], vec![-0.5, -0.25]]);
+        empty.no_samples = 0;
+        assert!(!audio.take(&empty, 40), "not sound");
+        assert_eq!(audio.format(), None);
+        assert_eq!(audio.sound_at.load(Ordering::SeqCst), 0, "and no sound is noted as come");
         let (_keep, af) = frame(48_000, &mut [vec![0.5, 0.25], vec![-0.5, -0.25]]);
-        audio.take(&af);
+        assert!(audio.take(&af, 60), "sound, listened to or not");
+        assert_eq!(audio.sound_at.load(Ordering::SeqCst), 60, "noted, when it came");
         let (rate, channels, first) = audio.format().expect("known after the first frame");
         assert_eq!((rate, channels), (48_000, 2));
 
         let (tx, rx) = crossbeam_channel::bounded(4);
         *audio.sink.lock().unwrap() = Some(tx);
-        audio.take(&af);
+        audio.take(&af, 80);
         assert_eq!(rx.try_recv().unwrap().samples, vec![0.5, -0.5, 0.25, -0.25]);
 
         // A different rate: the listener has to pick it up afresh.
         let (_keep, af) = frame(44_100, &mut [vec![0.1], vec![0.2]]);
-        audio.take(&af);
+        audio.take(&af, 80);
         let (rate, _, second) = audio.format().unwrap();
         assert_eq!(rate, 44_100);
         assert_ne!(first, second);
         assert!(audio.sink.lock().unwrap().is_none());
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Every input has a receiver of its own, of the same source or not —
+    /// adding a source once more is a connection of its own. One stopped,
+    /// or whose thread has ended by itself, takes nothing any more: no
+    /// source of sound for the mixer.
+    #[test]
+    fn every_input_has_a_receiver_of_its_own() {
+        let mut ndi = NdiManager::new_disabled();
+        let speaker = ndi.receiver_for_test("STUDIO (Speaker)");
+        let screen = ndi.receiver_for_test("STUDIO (Screen)");
+        let again = ndi.receiver_for_test("STUDIO (Speaker)");
+        assert!(speaker != screen && again != speaker && again != screen, "one each");
+        assert_eq!(ndi.receiver_source(speaker), Some("STUDIO (Speaker)"));
+        assert_eq!(ndi.receiver_source(again), Some("STUDIO (Speaker)"));
+        assert_eq!(ndi.receiver_source(99), None);
+        ndi.stop_receive(speaker);
+        assert!(!ndi.is_taking(speaker), "stopped: takes nothing");
+        assert!(ndi.is_taking(again) && ndi.is_taking(screen) && !ndi.is_taking(99), "the others untouched");
+
+        let ended = ndi.receiver_for_test("STUDIO (Wide)");
+        let thread = std::thread::spawn(|| {});
+        let since = std::time::Instant::now();
+        while !thread.is_finished() {
+            assert!(since.elapsed().as_secs() < 10, "the thread did not end");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        ndi.receivers[ended].thread = Some(thread);
+        assert!(!ndi.is_taking(ended), "its thread has ended");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let running = ndi.receiver_for_test("STUDIO (Wide)");
+        ndi.receivers[running].thread = Some(std::thread::spawn(move || {
+            let _ = wait.recv();
+        }));
+        assert!(ndi.is_taking(running), "its thread runs");
+        drop(go);
+    }
+
+    /// A receiver brings its source's sound while the sound it had comes:
+    /// none for half a second, and it has stopped — the mixer takes the
+    /// source's sound from another receiver of the source that brings it,
+    /// where there is one. What it never had has not stopped.
+    #[test]
+    fn a_receiver_brings_sound_while_its_sound_comes() {
+        let ago = |millis: u64| Some(std::time::Duration::from_millis(millis));
+        let mut ndi = NdiManager::new_disabled();
+        let guest = ndi.receiver_for_test("MEETING (Guest)");
+        assert!(ndi.brings_sound(guest), "never any: nothing has stopped");
+        ndi.hear_for_test(guest, 48_000, 2);
+        assert!(ndi.brings_sound(guest), "coming");
+        ndi.sound_for_test(guest, ago(200));
+        assert!(ndi.brings_sound(guest), "a fifth of a second without: still");
+        ndi.sound_for_test(guest, ago(10_000));
+        assert!(!ndi.brings_sound(guest), "stopped");
+        assert!(ndi.is_taking(guest), "its input keeps it all the same");
+        ndi.sound_for_test(guest, None);
+        assert!(ndi.brings_sound(guest), "again");
+        assert!(!ndi.brings_sound(99), "none such");
+    }
+
+    /// Starting a receiver asks NDI every time — a second input of a
+    /// source is not handed the first one's. (No NDI here: none is made.)
+    #[test]
+    fn starting_a_receiver_for_a_source_that_has_one_makes_another() {
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            return;
+        };
+        let mut ndi = NdiManager::new_disabled();
+        let speaker = ndi.receiver_for_test("STUDIO (Speaker)");
+        assert_eq!(
+            ndi.start_receive("STUDIO (Speaker)", &gpu.device),
+            None,
+            "not the receiver the source has ({speaker}): its own, and without NDI none"
+        );
     }
 
     #[test]

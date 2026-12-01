@@ -172,7 +172,11 @@ pub(super) fn render_fps_popover(ui: &mut egui::Ui, data: &UIData) {
                 ui.end_row();
 
                 for stat in &data.channel_render_stats {
-                    ui.label(&stat.name);
+                    if stat.tile_rests {
+                        ui.label(format!("{} ⏸", stat.name)).on_hover_text(TILE_RESTS);
+                    } else {
+                        ui.label(&stat.name);
+                    }
                     if stat.fps > 0.0 {
                         ui.label(
                             egui::RichText::new(format!("{:.0}", stat.fps))
@@ -208,6 +212,12 @@ pub(super) fn render_fps_popover(ui: &mut egui::Ui, data: &UIData) {
     }
 }
 
+/// Beside an input in the frame-rate details whose tile is left undrawn,
+/// and on that tile.
+pub(super) const TILE_RESTS: &str = "Off air and heavy to draw: drawing it for its tile made frames start late, \
+     so its tile is drawn again only every few seconds — the picture on air comes before a thumbnail. \
+     On Preview or on air it is drawn every frame.";
+
 /// Render the GPU details popover (shown when clicking GPU device in the top bar).
 pub(super) fn render_gpu_popover(ui: &mut egui::Ui, data: &UIData) {
     ui.set_min_width(220.0);
@@ -240,7 +250,6 @@ pub(super) fn render_gpu_popover(ui: &mut egui::Ui, data: &UIData) {
         }
 
         let util = data.gpu_utilization;
-        ui.label(egui::RichText::new("Utilization").strong().small());
         // Coloured as the figure in the top bar is: by whether the show
         // keeps up, not by how busy the GPU is.
         let util_color = super::monitoring::gpu_color(
@@ -250,6 +259,27 @@ pub(super) fn render_gpu_popover(ui: &mut egui::Ui, data: &UIData) {
             data.late_frames,
             data.target_fps,
         );
+        // Whose each figure is: Nida's own share is the one Activity
+        // Monitor shows for it — and the top bar; the whole GPU's is every
+        // app's and the screens', and reads high on a Mac with time to
+        // spare. (One bare "Utilization" of 91% beside Activity Monitor's
+        // few per cent for Nida looked like a fault.)
+        if let Some(nida) = data.nida_gpu {
+            ui.label(egui::RichText::new("Nida").strong().small());
+            ui.label(
+                egui::RichText::new(format!("{nida:.0}%"))
+                    .color(util_color)
+                    .monospace(),
+            )
+            .on_hover_text("Nida's own share of the GPU, as Activity Monitor shows it");
+            ui.end_row();
+        }
+        let whole = if data.gpu_utilization_measured {
+            "Whole GPU"
+        } else {
+            "Layers' cost"
+        };
+        ui.label(egui::RichText::new(whole).strong().small());
         ui.label(
             egui::RichText::new(format!("{util:.0}%"))
                 .color(util_color)
@@ -262,7 +292,19 @@ pub(super) fn render_gpu_popover(ui: &mut egui::Ui, data: &UIData) {
         });
         ui.end_row();
     });
+    if data.gpu_utilization_measured {
+        ui.label(
+            egui::RichText::new(WHOLE_GPU)
+                .small()
+                .weak(),
+        );
+    }
 }
+
+/// Under the GPU details: what the whole GPU's figure is, and is not.
+const WHOLE_GPU: &str = "Whole GPU: every app and the screens, as macOS reports it. \n\
+     macOS runs the GPU slower while there is time to spare, \n\
+     so it reads high well before the Mac is near its limit.";
 
 /// Colour for the top bar position readout.
 ///

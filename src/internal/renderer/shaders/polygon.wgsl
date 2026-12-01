@@ -3,7 +3,10 @@
 
 struct PolygonParams {
     opacity: f32,
-    _pad: f32,
+    // 1: the source holds code values (a picture's copy as a screen shows
+    // it, for a screen that draws it scaled): what the filter comes to is
+    // made light again.
+    coded: f32,
     uv_scale: vec2<f32>,
     uv_offset: vec2<f32>,
     _pad2: vec2<f32>,
@@ -139,6 +142,9 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 
     let part = drawn_part(params.uv_scale, params.uv_offset);
     var color = sample_scaled(source_texture, texture_sampler, source_uv, covers, part);
+    if (params.coded > 0.5) {
+        color = light_of_coded_as_shown(color);
+    }
     color.a *= params.opacity;
 
     // Per-surface overlap zone blending — dim only within overlap rectangles.

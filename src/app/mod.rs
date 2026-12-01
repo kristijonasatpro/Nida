@@ -9,6 +9,7 @@ mod actions;
 pub(crate) mod app_id;
 mod bus_dissolve;
 mod bus_overlay;
+mod bus_tap;
 mod commands;
 mod engine_impl;
 pub(crate) mod frame_parts;
@@ -24,12 +25,14 @@ pub(crate) mod monitors;
 mod outputs;
 pub(crate) mod render;
 mod render_hint;
+mod screen_copies;
 pub use render_hint::RenderHint;
 pub mod shows;
 pub use render::{DeckFile, DeckLoadResult, DeckLoadToken};
 pub(crate) mod resolve;
 pub mod screens;
 mod snapshot;
+mod stills;
 pub(crate) mod state;
 mod surfaces;
 pub mod tool_path;
@@ -50,6 +53,15 @@ pub const DEFAULT_RENDER_HEIGHT: u32 = 1080;
 /// left untouched — callers reject it separately so this stays a pure clamp.
 pub(crate) fn clamp_resolution_to_gpu(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
     (width.min(max_dim), height.min(max_dim))
+}
+
+/// What is said when an output's window is asked to close (see
+/// `VardaApp::keep_output_window_by_id`).
+fn kept_output_notice(name: &str) -> String {
+    format!(
+        "Output '{name}' is kept: its window's close button does not take an output away. \
+         Remove it in the Switcher, or pick a screen for it there."
+    )
 }
 
 /// Session configuration derived from CLI flags + workspace defaults.
@@ -218,6 +230,12 @@ pub(crate) struct InputSubsystem {
     pub osc_receiver: Option<OscReceiver>,
     pub osc_feedback: Option<OscFeedbackSender>,
     pub osc_config: OscConfig,
+    /// What Nida was started with for OSC, over any show's own.
+    pub osc_launch: crate::osc::OscLaunch,
+    /// The port OSC input was last asked to listen on — opened or not —
+    /// and `None` for none: a show is listened for anew only when what it
+    /// asks is another (see `VardaApp::osc_as_the_show_says`).
+    pub osc_asked: Option<u16>,
     pub midi_devices: Option<midi::MidiDeviceManager>,
     pub midi_mappings: midi::MidiMappingStore,
     pub controller_led_mgr: midi::ControllerLedManager,
@@ -284,6 +302,10 @@ pub(crate) struct OutputSubsystem {
     pub bus_dissolves: bus_dissolve::BusDissolves,
     /// Lower thirds drawn over the buses they are sent to.
     pub bus_overlays: bus_overlay::BusOverlays,
+    /// The pictures of the buses some layer shows, kept a frame for it.
+    pub(crate) bus_taps: bus_tap::BusTaps,
+    /// Pictures as their code values, for the screens that draw them scaled.
+    pub(crate) screen_copies: screen_copies::ScreenCopies,
     /// Keeps the computer and displays awake while Varda runs.
     keep_awake: keep_awake::KeepAwake,
     /// The screen the control window is on, by monitor name.
@@ -385,6 +407,117 @@ pub(crate) struct FrameStats {
 
 /// Frame intervals the performance figures cover: five seconds at 60.
 pub(crate) const PACING_FRAMES: usize = 300;
+
+/// How many refreshes of the last five seconds showed no new frame — the
+/// show's late frames — from the milliseconds between the last frames'
+/// starts (`intervals`, the latest last). A frame is due every refresh, one
+/// frame's time at the show's rate; the greater of
+/// - the refreshes missed by frames started more than half a frame late: a
+///   frame that late missed its refresh, and the one before it was shown
+///   again. Late frames that follow one another are counted together, by
+///   the refreshes their time held less the frames it brought: at 36 a
+///   second for 60 every frame starts more than half a frame after the one
+///   before, and each was counted — 178 late in five seconds that had 122
+///   refreshes without a frame — so that a show a little under 40 a second
+///   read more late frames than one at 30; and
+/// - how many frames the show fell short by: the frames those five seconds
+///   had room for at its rate, less those it had. Frames that come evenly
+///   but too few are none of them half a frame late (at 41 a second for 60
+///   each is 0.46 of one late), and a show a third short read "0 late".
+///
+/// The two agree where both see the shortfall, so the count neither jumps
+/// nor falls as a show slows; the first alone sees a frame that came late
+/// and the next early, the show keeping its rate.
+///
+/// Short by under a hundredth and a half of the rate is not short: what
+/// starts the frames — a screen's refresh — is seldom the show's very rate
+/// (59.94 for 60, or 59.5), and a show that fills every refresh misses
+/// nothing.
+///
+/// Over five seconds whatever the rate: `intervals` holds a count of frames
+/// (ten seconds of them at 30 fps, two and a half at 120), so only the last
+/// five seconds are counted — of the frame that began before them, the part
+/// that lies inside, whose own refresh does not — and a history shorter
+/// than that (but a second of frames at least) is counted as if it went on
+/// as it is for five. None uncapped (`target_fps` 0: no frame is due at any
+/// time); the gap after a pause (a launch, a dialog: a second or more) is
+/// not a frame, nor time a frame was due in.
+pub(crate) fn late_frames(intervals: &std::collections::VecDeque<f32>, target_fps: u32) -> u32 {
+    const OVER_MS: f32 = 5000.0;
+    /// The share of the rate a show may be short by and not be short.
+    const NEAR_ENOUGH: f32 = 0.015;
+    if target_fps == 0 {
+        return 0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let frame_ms = 1000.0 / target_fps as f32;
+    // The refreshes a run of late frames missed: those its time held, less
+    // the frames it brought.
+    let missed_by = |(ms, frames): (f32, f32)| ((ms / frame_ms).round() - frames).max(0.0);
+    let (mut covered, mut missed) = (0.0_f32, 0.0_f32);
+    // The late frames that follow one another, being gone through: their
+    // time, and how many of them there are.
+    let mut run: Option<(f32, f32)> = None;
+    // The frames counted, and the time they took: pauses left out.
+    let (mut frames, mut took) = (0.0_f32, 0.0_f32);
+    for ms in intervals.iter().rev() {
+        if covered >= OVER_MS {
+            break;
+        }
+        // (The oldest frame counted may have begun before the five seconds.)
+        let inside = ms.min(OVER_MS - covered);
+        covered += ms;
+        let paused = *ms >= 1000.0;
+        if !paused {
+            frames += inside / ms.max(f32::EPSILON);
+            took += inside;
+        }
+        if !paused && *ms > frame_ms * 1.5 {
+            let (time, count) = run.get_or_insert((0.0, 0.0));
+            *time += inside;
+            // The refresh its own frame was shown in is one of them — unless
+            // the frame began before the five seconds: then all that lies
+            // inside them is refreshes that showed it again.
+            if inside >= *ms {
+                *count += 1.0;
+            }
+        } else if let Some(run) = run.take() {
+            missed += missed_by(run);
+        }
+    }
+    missed += run.map_or(0.0, missed_by);
+    let due = took / frame_ms;
+    let short = due - frames;
+    let short = if short < due * NEAR_ENOUGH { 0.0 } else { short };
+    let mut late = missed.max(short);
+    if (1000.0..OVER_MS).contains(&took) {
+        late = late * OVER_MS / took;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let late = late.round() as u32;
+    late
+}
+
+/// Whether the latest frame started more than half a frame late — the
+/// time since the one before it, the last of `intervals` (milliseconds),
+/// more than a frame and a half at `target_fps` — as [`late_frames`] takes
+/// a frame for late. `None` where its start tells nothing: uncapped (no
+/// frame is due at any time), after a pause (a second or more), and before
+/// any frame.
+pub(crate) fn started_late(
+    intervals: &std::collections::VecDeque<f32>,
+    target_fps: u32,
+) -> Option<bool> {
+    if target_fps == 0 {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let frame_ms = 1000.0 / target_fps as f32;
+    intervals
+        .back()
+        .filter(|ms| **ms < 1000.0)
+        .map(|ms| *ms > frame_ms * 1.5)
+}
 
 /// What a bus is putting on air this frame, and which part of the master it is.
 ///
@@ -580,6 +713,10 @@ impl FrameStats {
 /// Session persistence: workspace, presets, undo/redo, notifications.
 pub(crate) struct SessionState {
     pub workspace: Workspace,
+    /// The folder of the show the sound mixer's settings were last loaded
+    /// from: loaded from it again, it is the same show over itself (see
+    /// `AudioEngine::reload`).
+    pub sound_of: Option<std::path::PathBuf>,
     pub preset_library: crate::persistence::presets::PresetLibrary,
     pub history: history::HistoryManager,
     pub notifications: NotificationSystem,
@@ -610,6 +747,10 @@ pub(crate) struct SessionState {
     /// Show files that did not load and of which no copy could be kept:
     /// not written over by a save (see `VardaApp::keep_unloaded`).
     pub unwritable: std::collections::HashSet<std::path::PathBuf>,
+    /// The copies kept of the show as it was opened, the newest first, for
+    /// the Show menu (see `persistence::backups`): looked up as a show is
+    /// entered or loaded, not each frame.
+    pub show_copies: std::sync::Arc<Vec<crate::persistence::backups::ShowCopy>>,
 }
 
 /// Cross-thread message passing.
@@ -657,6 +798,15 @@ pub struct VardaApp {
     /// Writes the show's files on a thread of their own, so the outputs never
     /// wait for the disk (see `persistence::writer`).
     show_writer: crate::persistence::writer::ShowWriter,
+    /// The camera button's pictures on their way to their files (see
+    /// `crate::still`).
+    stills: crate::still::Stills,
+    /// Stills asked for whose picture is not yet copied — the channel whose
+    /// it is (none: Main's) and the asking: copied once the next frame is
+    /// drawn (`begin_stills`).
+    stills_asked: Vec<(Option<String>, crate::still::Asked)>,
+    /// Where stills go instead of Downloads (`NIDA_STILLS_FOLDER`).
+    stills_into: Option<std::path::PathBuf>,
     /// Clips and pictures asked for over the bus, being made on threads of
     /// their own (see `media_adds`).
     media_adds: media_adds::MediaAdds,
@@ -883,6 +1033,12 @@ impl VardaApp {
         };
 
         // CLI overrides for OSC
+        let osc_launch = crate::osc::OscLaunch {
+            disabled: config.osc_disabled,
+            port: config.osc_port,
+            targets: config.osc_targets.clone(),
+        };
+        let osc_asked = osc_launch.listens_on(&osc_config);
         if config.osc_disabled {
             osc_config.enabled = false;
         }
@@ -1005,6 +1161,8 @@ impl VardaApp {
                 osc_receiver,
                 osc_feedback,
                 osc_config,
+                osc_launch,
+                osc_asked,
                 midi_devices,
                 keymap: KeymapStore::with_defaults(),
                 midi_mappings: midi::MidiMappingStore::new(),
@@ -1038,6 +1196,8 @@ impl VardaApp {
                 },
                 bus_dissolves: bus_dissolve::BusDissolves::default(),
                 bus_overlays: bus_overlay::BusOverlays::default(),
+                screen_copies: screen_copies::ScreenCopies::default(),
+                bus_taps: bus_tap::BusTaps::default(),
                 keep_awake: keep_awake::KeepAwake::default(),
                 control_screen: None,
                 rate_check_at: None,
@@ -1103,6 +1263,7 @@ impl VardaApp {
             },
             session: SessionState {
                 workspace,
+                sound_of: None,
                 preset_library,
                 history: history::HistoryManager::new(),
                 notifications: NotificationSystem::new(),
@@ -1114,6 +1275,7 @@ impl VardaApp {
                 published_timecode: None,
                 recorder: state::recorder::Recorder::default(),
                 unwritable: std::collections::HashSet::new(),
+                show_copies: std::sync::Arc::default(),
             },
             bus: MessageBus {
                 command_rx,
@@ -1130,6 +1292,9 @@ impl VardaApp {
             rundown_till_next: Vec::new(),
             rundown_day_was: None,
             show_writer: crate::persistence::writer::ShowWriter::default(),
+            stills: crate::still::Stills::default(),
+            stills_asked: Vec::new(),
+            stills_into: stills::folder_named(std::env::var_os("NIDA_STILLS_FOLDER")),
             media_adds: media_adds::MediaAdds::default(),
             show_generation: 0,
             saving_as: None,
@@ -1471,6 +1636,27 @@ impl VardaApp {
             .collect()
     }
 
+    /// The source `source` names here: a bus's — unless a channel really
+    /// has the UUID a bus is written under in a show's file, which is then
+    /// the channel meant (`Mixer::channel_named_as_bus`).
+    pub(crate) fn tap_source_meant(&self, source: &crate::scene::TapSourceConfig) -> crate::deck::TapSource {
+        let named = crate::deck::TapSource::from(source);
+        if let crate::deck::TapSource::Bus(bus) = &named {
+            if let Some(channel) = self.mixer.channel_named_as_bus(bus) {
+                return crate::deck::TapSource::Channel(channel);
+            }
+        }
+        named
+    }
+
+    /// Every bus, (UUID, name): what a layer showing a bus is named after.
+    pub fn bus_labels(&self) -> Vec<(String, String)> {
+        self.production_buses
+            .iter()
+            .map(|bus| (bus.uuid().to_string(), bus.name.clone()))
+            .collect()
+    }
+
     pub fn screen_capture_manager(&self) -> &ScreenCaptureManager {
         &self.screen_capture_manager
     }
@@ -1507,6 +1693,21 @@ impl VardaApp {
     }
 
     /// Mutable access to the mixer (for deck insertion from background loads).
+    /// Screens that draw a picture at another size than it is filter a copy
+    /// of it as code values, or — not `coded` — the picture's light, as
+    /// `NIDA_SCREENS_CODED=0` has it (see `screen_copies`): from the next
+    /// frame. For tests, and to set the two side by side.
+    pub fn filter_screens_as_coded(&mut self, coded: bool) {
+        self.output.screen_copies.set_on(coded);
+    }
+
+    /// How many of the pictures screens name a copy as code values is kept
+    /// for, and how many copies those are (names that stand for one picture
+    /// share one).
+    pub fn screen_copies_kept(&self) -> (usize, usize) {
+        self.output.screen_copies.kept()
+    }
+
     pub fn mixer_mut(&mut self) -> &mut crate::mixer::Mixer {
         &mut self.mixer
     }
@@ -1681,6 +1882,7 @@ impl VardaApp {
     /// Tick notification expiry timers.
     pub fn update_notifications(&mut self) {
         self.report_saves();
+        self.report_stills();
         self.session.notifications.update();
     }
 
@@ -1695,26 +1897,26 @@ impl VardaApp {
         self.session.notifications.error(message);
     }
 
-    /// Close an output window by its winit `WindowId`. Returns the name if found.
-    pub fn close_output_window_by_id(
+    /// The output whose window was asked to close — its close button,
+    /// Command-W: its name, when the window is an output's. The output is
+    /// kept, window and all, and says so. Closing its window used to take
+    /// the output away with its whole map, without a question and past
+    /// Undo, and the show was then saved without it (the show laptop,
+    /// 2026-11-17: the LED output, its window closed a moment after Esc had
+    /// made it an ordinary window in the way). An output is taken away in
+    /// the Switcher.
+    pub fn keep_output_window_by_id(
         &mut self,
         window_id: winit::window::WindowId,
     ) -> Option<String> {
-        if let Some(idx) = self.output.outputs.iter().position(|o| {
-            if let UnifiedOutput::Window(w) = o {
-                w.window.id() == window_id
-            } else {
-                false
-            }
-        }) {
-            let name = self.output.outputs[idx].name().to_string();
-            if let UnifiedOutput::Window(w) = self.output.outputs.remove(idx) {
-                w.destroy();
-            }
-            Some(name)
-        } else {
-            None
-        }
+        let name = self.output.outputs.iter().find_map(|o| match o {
+            UnifiedOutput::Window(w) if w.window.id() == window_id => Some(o.name().to_string()),
+            _ => None,
+        })?;
+        // Said once while it is up: the button pressed again and again
+        // must not fill the notices.
+        self.session.notifications.warn_unless_up(kept_output_notice(&name));
+        Some(name)
     }
 
     /// Resize an output window by its winit `WindowId`.
@@ -2142,6 +2344,160 @@ impl VardaApp {
         }
         log::info!("Target FPS: {} → {}", self.target_fps, fps);
         self.target_fps = fps;
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use std::collections::VecDeque;
+
+    /// A frame started more than half a frame late missed its refresh and
+    /// is counted, against the show's own rate; the gap after a pause is
+    /// not one, and uncapped none.
+    #[test]
+    fn late_frames_are_those_started_more_than_half_a_frame_late() {
+        // Oldest first: a late frame more than five seconds ago, then 299
+        // on time, then two late ones (25.1 and 100 ms) among the latest.
+        // (At 60 the two late ones are also what the show is short by: 100
+        // and 25 ms hold six frames more than the two they were.)
+        let mut long = vec![33.4_f32];
+        long.extend([16.667_f32; 299]);
+        long.extend([24.9, 25.1, 16.667, 100.0, 16.667]);
+        let long: VecDeque<f32> = long.into();
+        assert_eq!(super::late_frames(&long, 60), 6, "the last five seconds' alone");
+        assert_eq!(super::late_frames(&long, 0), 0, "uncapped");
+        // Late and then early, the show keeping its rate: the late ones.
+        let mut judder = vec![16.667_f32; 290];
+        judder.extend([26.0, 7.334, 26.0, 7.334, 16.667, 16.667]);
+        assert_eq!(super::late_frames(&judder.into(), 60), 2, "two late, each made up for");
+        // 150 frames at 120 fps are a second and a quarter: two late ones
+        // there are eight in five seconds (and it is short by under three).
+        let mut short = vec![8.333_f32; 147];
+        short.extend([13.0, 8.333, 13.0]);
+        assert_eq!(super::late_frames(&short.into(), 120), 8, "as if it went on for five");
+        // The gap after a pause is not a late frame, nor time frames were
+        // due in.
+        let paused: VecDeque<f32> = [16.667, 2500.0, 1000.0, 16.667].into();
+        assert_eq!(super::late_frames(&paused, 60), 0, "a pause");
+        assert_eq!(super::late_frames(&VecDeque::new(), 60), 0);
+        // Nor is it time the frames after it are taken to have gone on for:
+        // two late frames in a fifth of a second after a pause are two.
+        let mut after_a_pause = vec![2000.0_f32];
+        after_a_pause.extend([16.667_f32; 8]);
+        after_a_pause.extend([26.0, 16.667, 26.0]);
+        assert_eq!(super::late_frames(&after_a_pause.into(), 60), 2, "after a pause");
+        // A frame just half a frame late is not late: more than half is.
+        let mut on_the_line = vec![16.667_f32; 298];
+        on_the_line.extend([24.99, 25.01]);
+        assert_eq!(super::late_frames(&on_the_line.into(), 60), 1, "24.99 is not, 25.01 is");
+        // Of a long frame that began before the five seconds, only the part
+        // inside them is time frames were due in: 990 ms, of which 17 lie
+        // inside, is one late frame — not fifty-eight short.
+        let mut began_before = vec![990.0_f32];
+        began_before.extend([16.667_f32; 299]);
+        assert_eq!(super::late_frames(&began_before.into(), 60), 1, "a long frame at the window's edge");
+    }
+
+    /// The latest frame started late when it came more than a frame and a
+    /// half after the one before — and not after a pause, nor uncapped.
+    #[test]
+    fn the_latest_frame_started_late_when_more_than_half_a_frame_late() {
+        let ending = |ms: f32| -> VecDeque<f32> { [40.0, 16.667, ms].into() };
+        assert_eq!(super::started_late(&ending(25.1), 60), Some(true));
+        assert_eq!(super::started_late(&ending(24.9), 60), Some(false));
+        assert_eq!(super::started_late(&ending(16.667), 60), Some(false), "an earlier one does not tell");
+        // A pause tells nothing — neither late nor on time; nor a show with
+        // no rate; nor no frame yet.
+        assert_eq!(super::started_late(&ending(1500.0), 60), None, "a pause");
+        assert_eq!(super::started_late(&ending(30.0), 0), None, "uncapped");
+        assert_eq!(super::started_late(&VecDeque::new(), 60), None);
+        assert_eq!(super::started_late(&ending(30.1), 50), Some(true));
+        assert_eq!(super::started_late(&ending(29.9), 50), Some(false));
+    }
+
+    /// Late frames that follow one another are counted by the refreshes
+    /// they missed together, not one each: two frames each nine
+    /// milliseconds late are one refresh gone by without a frame, and a
+    /// show at a steady 36 a second for 60 — every frame more than half a
+    /// frame after the one before — missed 122 refreshes in five seconds,
+    /// not the 178 its frames number. So a slower show never reads fewer
+    /// late frames: it read 195 at 39 a second, 95 at 41 and 150 at 30.
+    #[test]
+    fn late_frames_one_after_another_are_counted_by_the_refreshes_they_missed() {
+        let steady = |fps: f32| -> VecDeque<f32> {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let frames = (fps * 5.0).ceil() as usize + 2;
+            vec![1000.0 / fps; frames.min(300)].into()
+        };
+        // Two in a row, each 9.3 ms late: 52 ms hold three refreshes and
+        // brought two frames.
+        let mut two = vec![16.667_f32; 298];
+        two.extend([26.0, 26.0]);
+        assert_eq!(super::late_frames(&two.into(), 60), 1, "two late in a row");
+        // Three in a row, each a whole frame late: three refreshes missed.
+        let mut three = vec![16.667_f32; 290];
+        three.extend([33.333, 33.333, 33.333, 16.667]);
+        assert_eq!(super::late_frames(&three.into(), 60), 3, "three, each a frame late");
+        // A pause between two late frames keeps them apart: one refresh
+        // each — as one run their 52 ms would be three refreshes for two
+        // frames, one missed.
+        let apart: VecDeque<f32> = [16.667, 26.0, 1000.0, 26.0, 16.667].into();
+        assert_eq!(super::late_frames(&apart, 60), 2, "a pause between two late ones");
+        // Just half a frame late, and the next as early: no refresh missed.
+        let mut just = vec![16.667_f32; 296];
+        just.extend([25.0, 8.333, 16.667, 16.667]);
+        assert_eq!(super::late_frames(&just.into(), 60), 0, "half a frame late, to the hair");
+        // And one four frames late: four refreshes showed the one before.
+        let mut long = vec![16.667_f32; 290];
+        long.extend([83.333, 16.667]);
+        assert_eq!(super::late_frames(&long.into(), 60), 4, "one frame, four refreshes late");
+        let at_36 = super::late_frames(&steady(35.6), 60);
+        assert!((120..=124).contains(&at_36), "35.6 for 60: {at_36}");
+        let at_39 = super::late_frames(&steady(39.0), 60);
+        assert!((103..=107).contains(&at_39), "39 for 60: {at_39}");
+        let at_30 = super::late_frames(&steady(30.0), 60);
+        assert!((149..=151).contains(&at_30), "30 for 60: {at_30}");
+        // Slower, never fewer: from its rate down to a third of it, across
+        // the line where every frame is half a frame late (40 a second).
+        let mut before = 0;
+        for tenths in (200..=600).rev() {
+            #[allow(clippy::cast_precision_loss)]
+            let fps = tenths as f32 / 10.0;
+            let late = super::late_frames(&steady(fps), 60);
+            assert!(late + 1 >= before, "{fps} a second reads {late}, a faster show {before}");
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let short = ((60.0 - fps) * 5.0).round() as u32;
+            assert!(
+                late.abs_diff(short) <= 2 || (fps > 59.0 && late == 0),
+                "{fps} a second is {short} short in five seconds, read {late}"
+            );
+            before = before.max(late);
+        }
+    }
+
+    /// Frames that come evenly but too few are counted too: by how many the
+    /// last five seconds fell short of the show's rate. None of them is
+    /// half a frame late — and "0 late" is what a show at 41 for 60 read.
+    #[test]
+    fn a_steady_shortfall_is_counted_by_the_frames_it_is_short() {
+        let steady = |fps: f32| -> VecDeque<f32> { vec![1000.0 / fps; 300].into() };
+        assert_eq!(super::late_frames(&steady(60.0), 60), 0, "at its rate");
+        assert_eq!(super::late_frames(&steady(59.94), 60), 0, "a screen's 59.94 for 60");
+        // A screen a little off the show's rate fills every refresh: none.
+        assert_eq!(super::late_frames(&steady(59.5), 60), 0, "a screen's 59.5 for 60");
+        assert_eq!(super::late_frames(&steady(59.0), 60), 5, "59 for 60: five short");
+        // Five seconds at 58 are 290 frames: ten short of 300. (The window
+        // ends on a whole frame, a little over five seconds: one more.)
+        let at_58 = super::late_frames(&steady(58.0), 60);
+        assert!((10..=11).contains(&at_58), "58 for 60: {at_58}");
+        let at_41 = super::late_frames(&steady(41.0), 60);
+        assert!((94..=97).contains(&at_41), "41 for 60: {at_41}");
+        assert_eq!(super::late_frames(&steady(50.0), 50), 0, "50 for 50");
+        // Faster than its rate: none.
+        assert_eq!(super::late_frames(&steady(120.0), 60), 0, "120 for 60");
+        // Frames a millisecond early and late by turns, on its rate: none.
+        let jitter: VecDeque<f32> = (0..300).map(|i| if i % 2 == 0 { 15.667 } else { 17.667 }).collect();
+        assert_eq!(super::late_frames(&jitter, 60), 0, "a millisecond either way");
     }
 }
 
@@ -5261,6 +5617,89 @@ mod tests {
             shown.iter().any(|m| m.starts_with("Input not added:")),
             "{shown:?}"
         );
+    }
+
+    /// An effect or a frame that cannot be put on says why, as an input
+    /// that cannot be added does: picked in the window, nothing else would
+    /// show that it is not there — a shader the GPU will not have is no
+    /// longer put on broken.
+    #[test]
+    fn an_effect_or_a_frame_that_cannot_be_put_on_says_why() {
+        use crate::engine::{EffectTarget, EngineCommand};
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        let mut actions = crate::usecases::ui::UIActions::new();
+        actions.commands.push(EngineCommand::AddEffect {
+            target: EffectTarget::Master,
+            shader_name: "no such effect".into(),
+        });
+        actions.commands.push(EngineCommand::SetLayerFrame {
+            deck_uuid: "no such layer".into(),
+            frame: Some("frame_hud".into()),
+        });
+        let _ = app.apply_engine_actions(&mut actions);
+        let shown: Vec<&str> = app
+            .session
+            .notifications
+            .visible()
+            .iter()
+            .map(|n| n.message.as_str())
+            .collect();
+        for said in ["Effect not added:", "Frame not set:"] {
+            assert!(shown.iter().any(|m| m.starts_with(said)), "{said} {shown:?}");
+        }
+    }
+
+    /// An effect the GPU will not have is not put on, and what is said of
+    /// it is what the GPU said — not only that it could not be made.
+    #[test]
+    fn an_effect_the_gpu_will_not_have_says_what_the_gpu_said() {
+        use crate::engine::{CommandResult, EffectTarget, EngineCommand};
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        // The HUD frame with its picture struck from what it imports,
+        // under a name of its own: its shader asks for a texture the
+        // effect then has not got.
+        let dir = tempfile::tempdir().unwrap();
+        let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/frame_hud.fs");
+        let text = std::fs::read_to_string(from).unwrap();
+        let imports = text.find("\"IMPORTED\"").expect("its pictures");
+        let opens = imports + text[imports..].find('{').expect("their list");
+        let mut depth = 0_u32;
+        let mut closes = opens;
+        for (i, c) in text[opens..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closes = opens + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let before = text[..imports].trim_end().strip_suffix(',').expect("a comma before them");
+        let adrift = format!("{before}{}", &text[closes..]);
+        assert!(!adrift.contains("IMPORTED") && adrift.contains("frame_art"));
+        std::fs::write(dir.path().join("frame_adrift.fs"), adrift).unwrap();
+        app.registry.add_library_path(dir.path()).unwrap();
+        app.registry.scan().unwrap();
+        let master_effects = app.mixer.master_effects().len();
+        let faults = app.context.errors.fault_count();
+        let refused = app.execute_command(EngineCommand::AddEffect {
+            target: EffectTarget::Master,
+            shader_name: "frame_adrift".into(),
+        });
+        let CommandResult::Err { message, .. } = refused else {
+            panic!("put on: {refused:?}");
+        };
+        assert!(message.contains("The GPU would not have"), "{message}");
+        assert_eq!(app.mixer.master_effects().len(), master_effects, "nothing put on");
+        assert_eq!(app.context.errors.fault_count(), faults, "no fault left behind");
     }
 
     /// A stream that cannot start says why, as an input that cannot be

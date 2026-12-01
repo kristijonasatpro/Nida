@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::net::{SocketAddrV4, UdpSocket};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
 // ── OscConfig ────────────────────────────────────────────────────────
@@ -154,12 +156,51 @@ pub fn parse_osc_message(addr: &str, args: &[OscType]) -> OscInput {
     }
 }
 
+// ── OscLaunch ──────────────────────────────────────────────────────
+
+/// What Nida was started with for OSC — `--no-osc`, `--osc-port`,
+/// `--osc-out` — which stands over what any show says, and is not saved
+/// with one.
+#[derive(Debug, Clone, Default)]
+pub struct OscLaunch {
+    pub disabled: bool,
+    pub port: Option<u16>,
+    pub targets: Vec<String>,
+}
+
+impl OscLaunch {
+    /// The port to listen on for a show set up as `config`: none when the
+    /// show has OSC input off, or Nida was started without it.
+    pub fn listens_on(&self, config: &OscConfig) -> Option<u16> {
+        (config.enabled && !self.disabled).then(|| self.port.unwrap_or(config.in_port))
+    }
+}
+
 // ── OscReceiver ────────────────────────────────────────────────────
 
 /// OSC receiver — background thread listening on a UDP port.
 pub struct OscReceiver {
     receiver: Receiver<OscInput>,
-    _thread: thread::JoinHandle<()>,
+    /// The port it listens on: the one asked for, or the one the system
+    /// gave when none was (port 0).
+    port: u16,
+    /// Told to stop listening: the thread looks each time its wait on the
+    /// socket ends.
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for OscReceiver {
+    /// The port is let go by the time this is done: the thread ends within
+    /// one wait on the socket, and the socket with it. Left running — as it
+    /// was, for good — a show with OSC off was still listened for, and the
+    /// port could not be listened on again.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl OscReceiver {
@@ -174,17 +215,27 @@ impl OscReceiver {
         let addr = SocketAddrV4::from_str(&format!("0.0.0.0:{port}")).context("Invalid address")?;
         let socket = UdpSocket::bind(addr).context(format!("Failed to bind to port {port}"))?;
         socket.set_read_timeout(Some(std::time::Duration::from_millis(100)))?;
+        let port = socket.local_addr().map_or(port, |at| at.port());
 
         let (sender, receiver) = channel();
         log::info!("OSC receiver listening on port {port}");
 
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
         let thread = thread::spawn(move || {
-            Self::receive_loop(&socket, &sender);
+            Self::receive_loop(&socket, &sender, &stopped);
         });
         Ok(Self {
             receiver,
-            _thread: thread,
+            port,
+            stop,
+            thread: Some(thread),
         })
+    }
+
+    /// The port it listens on.
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     /// A receiver with no socket behind it, for tests that need to drive the
@@ -196,15 +247,17 @@ impl OscReceiver {
         (
             Self {
                 receiver,
-                _thread: thread::spawn(|| {}),
+                port: 0,
+                stop: Arc::new(AtomicBool::new(false)),
+                thread: None,
             },
             sender,
         )
     }
 
-    fn receive_loop(socket: &UdpSocket, sender: &Sender<OscInput>) {
+    fn receive_loop(socket: &UdpSocket, sender: &Sender<OscInput>, stop: &AtomicBool) {
         let mut buf = [0u8; rosc::decoder::MTU];
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buf) {
                 Ok((size, _addr)) => {
                     if let Ok((_, packet)) = rosc::decoder::decode_udp(&buf[..size]) {
@@ -264,6 +317,18 @@ impl OscFeedbackSender {
             socket,
             targets: Vec::new(),
         })
+    }
+
+    /// Send to none of the targets any more: those the show opened names
+    /// are added again ([`Self::add_target`]).
+    pub fn forget_targets(&mut self) {
+        self.targets.clear();
+    }
+
+    /// Where feedback is sent, for tests.
+    #[cfg(test)]
+    pub(crate) fn targets_for_test(&self) -> Vec<String> {
+        self.targets.iter().map(ToString::to_string).collect()
     }
 
     /// Add a feedback target (ip:port).
@@ -669,5 +734,54 @@ mod tests {
 
         // Must not panic even with multiple messages in a bundle
         OscReceiver::handle_packet(bundle, &tx);
+    }
+    /// What Nida was started with stands over the show's own OSC input: no
+    /// port with `--no-osc`, the port given in place of the show's — and a
+    /// show with it off is not listened for, port given or not.
+    #[test]
+    fn what_nida_was_started_with_stands_over_the_shows_osc() {
+        let show = OscConfig {
+            enabled: true,
+            in_port: 9002,
+            feedback_targets: Vec::new(),
+        };
+        let off = OscConfig {
+            enabled: false,
+            ..show.clone()
+        };
+        let plain = OscLaunch::default();
+        assert_eq!(plain.listens_on(&show), Some(9002));
+        assert_eq!(plain.listens_on(&off), None);
+        let port = OscLaunch {
+            port: Some(7000),
+            ..OscLaunch::default()
+        };
+        assert_eq!(port.listens_on(&show), Some(7000));
+        assert_eq!(port.listens_on(&off), None, "a port given does not turn it on");
+        let without = OscLaunch {
+            disabled: true,
+            port: Some(7000),
+            ..OscLaunch::default()
+        };
+        assert_eq!(without.listens_on(&show), None);
+    }
+
+    /// A receiver let go gives its port back by the time it is gone: the
+    /// next one listens there at once. Its thread ran for good — the port
+    /// stayed held, and a show with OSC off was still listened for.
+    #[test]
+    fn a_receiver_let_go_gives_its_port_back() {
+        // On a port the system gives: one asked for by number could be
+        // another test's by the time it is listened on (Codex).
+        let first = OscReceiver::new(0).expect("listening");
+        let port = first.port();
+        assert_ne!(port, 0, "the port it was given");
+        assert!(
+            UdpSocket::bind(("0.0.0.0", port)).is_err(),
+            "the port is held while it listens"
+        );
+        drop(first);
+        let again = OscReceiver::new(port);
+        assert!(again.is_ok(), "{:?}", again.err());
     }
 }

@@ -23,6 +23,8 @@ struct Params {
     // The layer's frame in pixels.
     frame: vec2<f32>,
     // 1: the source is premultiplied (another input), drawn out straight.
+    // 2: the source is a layer's own frame — colour not weighted by how
+    // solid it is, and not solid everywhere: one sample where it is not.
     premultiplied: u32,
     // 1: cropped; 2: cropped with a border.
     crop_mode: u32,
@@ -57,7 +59,8 @@ struct Params {
     onto: u32,
     // 1: the source is read as it was coded (sRGB code values, not light):
     // a screen or window captured, filtered so and made light after (see
-    // `light_of_coded`, scaled_sample.wgsl).
+    // `light_of_coded`, scaled_sample.wgsl) — or, premultiplied, a copy of
+    // another input's picture as code values (see `coded_weighted` there).
     coded: f32,
 };
 
@@ -133,8 +136,27 @@ fn picture_at(uv: vec2<f32>, covers: vec2<f32>) -> vec4<f32> {
             covers,
             drawn_part(params.uv_scale, params.uv_offset),
         );
+        if (params.premultiplied == 2u && src.a < 0.999) {
+            // Not solid here: one sample, as the Transform's own shader
+            // takes it. The filters above average colour and solidity
+            // apart, and the colour under a clear pixel came into theirs.
+            src = textureSampleLevel(
+                source,
+                samp,
+                inside(
+                    source_uv,
+                    drawn_part(params.uv_scale, params.uv_offset),
+                    vec2<f32>(textureDimensions(source)),
+                ),
+                0.0,
+            );
+        }
         if (params.coded > 0.5) {
-            src = light_of_coded(src);
+            if (params.premultiplied == 1u) {
+                src = light_of_coded_weighted(src);
+            } else {
+                src = light_of_coded(src);
+            }
         }
         if (params.premultiplied == 1u && src.a > 0.0) {
             src = vec4<f32>(src.rgb / src.a, src.a);

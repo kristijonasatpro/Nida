@@ -228,7 +228,9 @@ fn render_windows(ctx: &egui::Context, screen: &mut ScreenLayout, viewer: &mut V
             .with_title(format!("{title} — Nida"))
             .with_min_inner_size([240.0, 160.0])
             .with_close_button(!locked);
-        builder = match window.rect {
+        // Where it was, in points at the zoom the windows are at now.
+        let zoom = ctx.zoom_factor();
+        builder = match window.rect_at(zoom) {
             Some([x, y, w, h]) => builder.with_position([x, y]).with_inner_size([w, h]),
             None => builder.with_inner_size(window_size(pane)),
         };
@@ -240,10 +242,14 @@ fn render_windows(ctx: &egui::Context, screen: &mut ScreenLayout, viewer: &mut V
         if put_back {
             back.push(pane);
         // Where it is kept follows the window — unless a layout chosen has
-        // just asked for it elsewhere, and it is still to be moved there.
-        } else if let Some(rect) = rect.filter(|r| !window.place && moved(window.rect, *r)) {
+        // just asked for it elsewhere, and it is still to be moved there —
+        // with the zoom its points are at: at another they are other points.
+        } else if let Some(rect) = rect
+            .filter(|r| !window.place && (moved(window.rect, *r) || window.zoom != Some(zoom)))
+        {
             if let Some(kept) = screen.windows.iter_mut().find(|w| w.pane == pane) {
                 kept.rect = Some(rect);
+                kept.zoom = Some(zoom);
             }
         }
     }
@@ -317,6 +323,10 @@ fn render_window(
     }
     if own {
         super::keymap_shortcuts(ui, viewer.data, viewer.actions, was_typing);
+        // ⌘+, ⌘− and ⌘0 pressed in this window, last, as in the main one.
+        if let Some(zoom) = crate::usecases::ui::zoom_asked(ui.ctx()) {
+            viewer.actions.session.zoom = Some(zoom);
+        }
     }
     if own && !locked && ui.input(|i| i.viewport().close_requested()) {
         put_back = true;
@@ -585,6 +595,8 @@ mod tests {
         library_toggled: bool,
         /// The commands asked, in order (the panels' windows' tests).
         commands: Vec<crate::engine::EngineCommand>,
+        /// The zoom last asked for with ⌘+, ⌘− or ⌘0.
+        zoom: Option<f32>,
     }
 
     /// A layout picked from the menu sticks the first time. Its new panels
@@ -907,6 +919,9 @@ mod tests {
             RefCell::new((egui::ViewportInfo::default(), Vec::new()));
         /// The keys a window's last pass left pressed in its input.
         static KEYS_LEFT: RefCell<Vec<egui::Key>> = const { RefCell::new(Vec::new()) };
+        /// How a window was last asked for: where, and how large inside.
+        static ASKED: RefCell<(Option<egui::Pos2>, Option<egui::Vec2>)> =
+            const { RefCell::new((None, None)) };
     }
 
     /// The runner's way with panels' windows, for tests: each its own pass,
@@ -915,6 +930,8 @@ mod tests {
         ctx.set_embed_viewports(false);
         egui::Context::set_immediate_viewport_renderer(|ctx, viewport| {
             let id = viewport.ids.this;
+            let asked = (viewport.builder.position, viewport.builder.inner_size);
+            ASKED.with(|a| *a.borrow_mut() = asked);
             let (info, events) = WINDOW.with(|w| {
                 let mut w = w.borrow_mut();
                 let told = (w.0.clone(), std::mem::take(&mut w.1));
@@ -960,6 +977,7 @@ mod tests {
                         shared.borrow_mut().screen = screen;
                     }
                     runner.commands.append(&mut actions.commands);
+                    runner.zoom = actions.session.zoom.or(runner.zoom);
                 },
                 Runner::default(),
             );
@@ -1004,6 +1022,77 @@ mod tests {
         harness.run();
         assert!(!data.borrow().screen.in_window(Pane::Audio));
         assert!(has_pane(&data.borrow().screen.dock, Pane::Audio), "back in the dock");
+    }
+
+    /// A panel's window is asked for where it was at whatever zoom the
+    /// windows are at now: kept at one zoom and opened at another — each
+    /// kind of screen has its own — it is the same place and size on the
+    /// screen. One kept before the zoom was is asked for as it reads. Where
+    /// it is now is kept with the zoom its points are at.
+    #[test]
+    fn a_panels_window_opens_where_it_was_whatever_the_zoom() {
+        let mut data = UIData::test_fixture();
+        data.screen = ScreenLayout::builtin(Builtin::Classic);
+        data.screen.open_in_window(Pane::Audio);
+        data.screen.windows[0].rect = Some([300.0, 150.0, 600.0, 400.0]);
+        data.screen.windows[0].zoom = Some(1.5);
+        let (mut harness, data) = harness_with_windows(data);
+        let asked = || ASKED.with(|a| *a.borrow());
+        assert_eq!(
+            asked(),
+            (Some(egui::pos2(450.0, 225.0)), Some(egui::vec2(900.0, 600.0))),
+            "kept at 1.5, opened at 1: half as many points again"
+        );
+        crate::usecases::ui::zoom_now(&harness.ctx, 1.5);
+        harness.run();
+        let as_kept = (Some(egui::pos2(300.0, 150.0)), Some(egui::vec2(600.0, 400.0)));
+        assert_eq!(asked(), as_kept, "at the zoom it was kept at");
+        data.borrow_mut().screen.windows[0].zoom = None;
+        harness.run();
+        assert_eq!(asked(), as_kept, "none kept: as it reads, at any zoom");
+
+        WINDOW.with(|w| {
+            let info = &mut w.borrow_mut().0;
+            info.outer_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(100.0, 200.0),
+                egui::vec2(760.0, 488.0),
+            ));
+            info.inner_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(100.0, 228.0),
+                egui::vec2(760.0, 460.0),
+            ));
+        });
+        harness.run();
+        let kept = || data.borrow().screen.windows[0];
+        assert_eq!(kept().rect, Some([100.0, 200.0, 760.0, 460.0]));
+        assert_eq!(kept().zoom, Some(1.5), "the zoom its points are at");
+        // The same points at another zoom are another place: kept as that.
+        crate::usecases::ui::zoom_now(&harness.ctx, 2.0);
+        harness.run();
+        assert_eq!(kept().rect, Some([100.0, 200.0, 760.0, 460.0]));
+        assert_eq!(kept().zoom, Some(2.0));
+    }
+
+    /// ⌘+ pressed in a panel's window of its own asks for the zoom as in
+    /// the main window: taken in that window's pass.
+    #[test]
+    fn the_zoom_keys_are_taken_in_a_panels_window_of_its_own() {
+        let mut data = UIData::test_fixture();
+        data.screen = ScreenLayout::builtin(Builtin::Classic);
+        data.screen.open_in_window(Pane::Audio);
+        let (mut harness, _data) = harness_with_windows(data);
+        assert_eq!(harness.state().zoom, None);
+        WINDOW.with(|w| {
+            w.borrow_mut().1.push(egui::Event::Key {
+                key: egui::Key::Plus,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            });
+        });
+        harness.run();
+        assert_eq!(harness.state().zoom, Some(1.1));
     }
 
     /// A layout chosen asks a window already open to go where the layout

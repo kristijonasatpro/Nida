@@ -113,6 +113,14 @@ void main() {
                 + audio_bpm + audio_beat_phase) * 0.000001
                 + (TIMEDELTA + float(FRAMEINDEX) + DATE.x + DATE.y + DATE.z + DATE.w
                 + PHASE_TIME_1 + PHASE_TIME_2 + PHASE_TIME_3) * 0.000001;
+    // Kept in a branch never taken, so that none is stripped from the block
+    // the engine fills by position — and nowhere in the picture: added to
+    // it, however small its share, the frame count and the time of day made
+    // the picture brighter by the hour.
+    if (uv.x < -1.0) {
+        fragColor = vec4(keep);
+        return;
+    }
 
     if (PASSINDEX == 0) {
         // === Buffer A: raymarching + temporal accumulation ===
@@ -160,7 +168,7 @@ void main() {
                 ld = dot(reflect(ray, normal), vec3(0.0, 0.0, -1.0)) * 0.5 + 0.5;
                 light += vec3(0.4, 0.714, 0.145) * pow(ld, 0.5) * 0.5;
 
-                fragColor = vec4((tint + light) * pow(shade, 1.0) + keep, 1.0);
+                fragColor = vec4((tint + light) * pow(shade, 1.0), 1.0);
                 break;
             }
             dist *= 0.9 + 0.1 * rng;
@@ -175,6 +183,6 @@ void main() {
         // === Final pass: read buffer and output ===
         vec4 col = texture(sampler2D(bufferA, texSampler), uv);
         col.rgb = pow(max(col.rgb, vec3(0.0)), vec3(0.95));
-        fragColor = vec4(col.rgb + keep, col.a);
+        fragColor = vec4(col.rgb, col.a);
     }
 }

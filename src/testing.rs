@@ -107,6 +107,24 @@ pub fn reply_of(
     }
 }
 
+/// Break what draws a layer's copy as code values on this device (see
+/// `GpuContext::layer_copy`): a thread falls holding its lock, so it cannot
+/// be taken again — for the test that a frame then takes one sample.
+///
+/// # Panics
+///
+/// Not itself: the thread it starts is made to, and is waited for.
+pub fn break_layer_copy(context: &crate::renderer::GpuContext) {
+    let Some(copy) = context.layer_copy(context.compositing_format) else {
+        return;
+    };
+    let _ = std::thread::spawn(move || {
+        let _held = copy.lock();
+        panic!("a thread falls holding the lock (meant, by a test)");
+    })
+    .join();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

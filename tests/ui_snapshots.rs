@@ -514,6 +514,7 @@ fn broadcast_audio_mix(data: &UIData) -> varda::audio_mix::AudioMixSnapshot {
         input_devices: vec![],
         apps: vec![],
         stop_fade_secs: varda::audio_mix::DEFAULT_STOP_FADE_SECS,
+        live_starts_off: false,
         stopping: vec![],
     }
 }

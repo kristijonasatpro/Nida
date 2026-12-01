@@ -25,7 +25,13 @@ struct BlitParams {
     video_levels: u32,
     // 1 = the source is read as it was coded (sRGB code values, not light):
     // a screen or window captured, filtered so and made light after (see
-    // `light_of_coded`, scaled_sample.wgsl).
+    // `light_of_coded`, scaled_sample.wgsl) — or, premultiplied (3), a
+    // copy of one of Nida's own pictures as code values (see
+    // `coded_weighted` there).
+    // 2 = that copy is made: the source, light, written as its code values.
+    // 5 = the source is a picture's copy as an output shows it
+    // (`coded_as_shown`): filtered so and made light after — a recording, a
+    // stream or a Blackmagic output of another size than its picture.
     coded: u32,
 }
 
@@ -109,7 +115,19 @@ fn fs_main(
     let part = drawn_part(params.uv_scale, params.uv_offset);
     var color = sample_scaled(source_texture, texture_sampler, source_uv, covers, part);
     if (params.coded == 1u) {
-        color = light_of_coded(color);
+        if (params.premultiplied == 3u) {
+            color = light_of_coded_weighted(color);
+        } else {
+            color = light_of_coded(color);
+        }
+    } else if (params.coded == 2u) {
+        color = coded_weighted(color);
+    } else if (params.coded == 3u) {
+        color = coded_weighted_of_straight(color);
+    } else if (params.coded == 4u) {
+        color = coded_as_shown(color);
+    } else if (params.coded == 5u) {
+        color = light_of_coded_as_shown(color);
     }
     if (params.premultiplied == 1u) {
         // Premultiplied source: scale rgb and alpha together so opacity dims the

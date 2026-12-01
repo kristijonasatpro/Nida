@@ -457,10 +457,7 @@ fn make(
         "its screen does not take the control window's colours ({:?})",
         like.format
     );
-    let mut config = like.clone();
-    config.width = size.width.max(1);
-    config.height = size.height.max(1);
-    gpu.configure_surface(&surface, &config);
+    let config = configure_like(gpu, &surface, like, size);
     let state = egui_winit::State::new(
         ctx.clone(),
         id,
@@ -488,6 +485,29 @@ fn make(
         focused: false,
         occluded: false,
     })
+}
+
+/// Configure a panel's window's `surface`: as the control window's (`like`)
+/// at the window's own `size` — never none — and its picture tagged sRGB.
+///
+/// Untagged, a panel's window on a second screen was shown in two
+/// colourings in turn, frame by frame — its values as they were, and the
+/// same values matched from the main display's profile to that screen's —
+/// with the control window on the other screen (2026-11-19: a flicker of
+/// every panel's window there; see `renderer::context::show_as_srgb`). The
+/// tag is put on at a configure, so it is asked for before the first.
+fn configure_like(
+    gpu: &GpuContext,
+    surface: &wgpu::Surface<'_>,
+    like: &wgpu::SurfaceConfiguration,
+    size: winit::dpi::PhysicalSize<u32>,
+) -> wgpu::SurfaceConfiguration {
+    crate::renderer::context::show_as_srgb(surface);
+    let mut config = like.clone();
+    config.width = size.width.max(1);
+    config.height = size.height.max(1);
+    gpu.configure_surface(surface, &config);
+    config
 }
 
 /// Whether a window whose frame's top-left corner is at `at` (logical
@@ -596,6 +616,41 @@ fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panel's window's surface, configured as its window is made: the
+    /// control window's — its format, its `Immediate` — at the window's own
+    /// size, never none, and its layer tagged sRGB at once. (On a bare
+    /// layer: a window cannot be made in a test. `make` configures through
+    /// the same `configure_like` and nothing else.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_panels_window_shows_its_picture_as_srgb_from_its_first_frame() {
+        use crate::renderer::context::shown_as_srgb::{colour_space_of, drawable_size, layer_surface};
+        let gpu = GpuContext::new_headless().expect("a Mac's GPU");
+        let (surface, layer) = layer_surface(&gpu);
+        let like = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            width: 1920,
+            height: 1080,
+            present_mode: wgpu::PresentMode::Immediate,
+            alpha_mode: surface.get_capabilities(&gpu.adapter).alpha_modes[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        let faults = gpu.errors.fault_count();
+        let config = configure_like(&gpu, &surface, &like, winit::dpi::PhysicalSize::new(640, 0));
+        assert_eq!(drawable_size(layer), (640, 1), "its own size, never none");
+        assert_eq!(colour_space_of(layer).as_deref(), Some("kCGColorSpaceSRGB"));
+        let rest = wgpu::SurfaceConfiguration {
+            width: like.width,
+            height: like.height,
+            ..config
+        };
+        assert_eq!(rest, like, "the rest as the control window's");
+        assert_eq!(gpu.errors.fault_count(), faults, "no GPU fault");
+    }
 
     /// A place kept is used while a screen has it; a screen unplugged since
     /// leaves the window to open beside the control window.

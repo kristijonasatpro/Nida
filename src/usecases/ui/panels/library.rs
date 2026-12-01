@@ -431,8 +431,8 @@ pub(super) fn render_library_panel(ui: &mut egui::Ui, data: &UIData, actions: &m
             // === TAPS ===
             // Built from the live channel list rather than a device scan, so
             // there is nothing to rescan. See spec/program-tap.md § UI.
-            let tap_header =
-                egui::RichText::new(format!("🔁 Taps ({})", data.channels.len() + 1)).strong();
+            let taps = data.channels.len() + data.buses.len() + 1;
+            let tap_header = egui::RichText::new(format!("🔁 Taps ({taps})")).strong();
             egui::CollapsingHeader::new(tap_header)
                 .id_salt("lib_taps")
                 .default_open(false)
@@ -453,6 +453,17 @@ pub(super) fn render_library_panel(ui: &mut egui::Ui, data: &UIData, actions: &m
                             &ch.name,
                             crate::scene::TapSourceConfig::Channel {
                                 uuid: ch.uuid.clone(),
+                            },
+                        );
+                    }
+                    // A bus as it is shown: its region of the picture, a
+                    // fade and its lower thirds with it.
+                    for bus in &data.buses {
+                        tap_row(
+                            ui,
+                            &format!("Bus {}", bus.bus.name),
+                            crate::scene::TapSourceConfig::Bus {
+                                uuid: bus.bus.uuid.clone(),
                             },
                         );
                     }
@@ -1133,6 +1144,27 @@ mod tests {
         let _harness = egui_kittest::Harness::new_ui(|ui| {
             render_library_panel(ui, &data, &mut actions);
         });
+    }
+
+    /// The Taps list has a row for the master, for every input and for
+    /// every bus — a bus by its name, as "Bus …" (a bus and an input may
+    /// share a name) — and its heading counts them all.
+    #[test]
+    fn the_taps_list_has_a_row_for_every_bus() {
+        use egui_kittest::kittest::Queryable;
+        let data = UIData::test_fixture();
+        assert!(!data.buses.is_empty(), "the fixture has a bus");
+        let mut actions = UIActions::new();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(420.0, 2400.0))
+            .build_ui(|ui| render_library_panel(ui, &data, &mut actions));
+        let all = data.channels.len() + data.buses.len() + 1;
+        harness.get_by_label(&format!("🔁 Taps ({all})")).click();
+        harness.run();
+        harness.get_by_label("  🔁 Master Program");
+        for bus in &data.buses {
+            harness.get_by_label(&format!("  🔁 Bus {}", bus.bus.name));
+        }
     }
 
     #[test]

@@ -180,6 +180,24 @@ fn resolve_headless_presentation(
     )
 }
 
+/// Have what `surface` shows tagged sRGB from its next configure on, so
+/// macOS has one colour space to match its picture from — through Nida's
+/// wgpu-hal patch (vendor/wgpu-hal/NIDA-PATCH.md, where what was seen
+/// without it is told); elsewhere nothing. Asked for a panel's window only:
+/// the control window's and the outputs' layers stay as wgpu leaves them.
+pub fn show_as_srgb(surface: &wgpu::Surface<'_>) {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: only a setting read at the next configure is changed; the
+        // surface itself is not touched.
+        if let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
+            hal.set_srgb_tagged(true);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = surface;
+}
+
 /// Hold each frame presented to `surface` on screen at least `seconds`, or
 /// present each as soon as possible (`None`). macOS only: Metal's
 /// `presentDrawable:afterMinimumDuration:`, through Nida's wgpu-hal patch
@@ -267,7 +285,22 @@ pub struct GpuContext {
     /// Keeps every submit clear of a surface's configure, which wgpu refuses
     /// when another thread submits meanwhile. See `submit_gate`.
     pub submit_gate: super::submit_gate::SubmitGate,
+    /// The shader pipelines compiled on this device so far, each used again
+    /// rather than compiled again (see `pipeline::CompiledPipelines`).
+    pub pipelines: std::sync::Arc<super::pipeline::CompiledPipelines>,
+    /// The pictures shaders import, on this device, each read from its file
+    /// once (see `pictures::ImportedPictures`).
+    pub pictures: std::sync::Arc<super::pictures::ImportedPictures>,
+    /// What copies a layer's picture as its code values for an effect that
+    /// asks for it (see `GpuContext::layer_copy`), by the format it draws
+    /// into: one on this device for all such effects.
+    layer_copies: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<wgpu::TextureFormat, LayerCopy>>>,
 }
+
+/// What copies a layer's picture as its code values (see
+/// `GpuContext::layer_copy`), shared by the effects that use it: taken for
+/// each draw (a blit keeps a ring of its own that is not for sharing).
+pub(crate) type LayerCopy = std::sync::Arc<std::sync::Mutex<super::blit::BlitPipeline>>;
 
 /// Window surface for presentation — surface, swapchain config, and size.
 ///
@@ -428,6 +461,9 @@ impl GpuContext {
             errors,
             submits: super::submit_stats::SubmitCounter::new(),
             submit_gate: super::submit_gate::SubmitGate::new(),
+            pipelines: std::sync::Arc::default(),
+            pictures: std::sync::Arc::default(),
+            layer_copies: std::sync::Arc::default(),
         };
         gpu.configure_surface(&surface, &surface_config);
         let win_surface = WindowSurface {
@@ -565,6 +601,9 @@ impl GpuContext {
             errors,
             submits: super::submit_stats::SubmitCounter::new(),
             submit_gate: super::submit_gate::SubmitGate::new(),
+            pipelines: std::sync::Arc::default(),
+            pictures: std::sync::Arc::default(),
+            layer_copies: std::sync::Arc::default(),
         })
     }
 
@@ -610,6 +649,31 @@ impl GpuContext {
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         })
+    }
+
+    /// What copies a layer's own picture — its colour NOT weighted by how
+    /// solid it is — as its code values, weighted, into a target of
+    /// `format` (see `BlitPipeline::set_coded_copy_of_straight`, and
+    /// `copy_input_as_coded` in deck/effect.rs): one on this device for
+    /// every effect that asks, compiled when the first does. `None` if it
+    /// cannot be made.
+    pub(crate) fn layer_copy(&self, format: wgpu::TextureFormat) -> Option<LayerCopy> {
+        let mut made = self.layer_copies.lock().ok()?;
+        if let Some(copy) = made.get(&format) {
+            return Some(copy.clone());
+        }
+        let copy = match super::blit::BlitPipeline::new(&self.device, format) {
+            Ok(copy) => copy,
+            Err(e) => {
+                log::warn!("A frame's picture is filtered by one sample: {e}");
+                return None;
+            }
+        };
+        // Its settings never change: said once.
+        copy.set_coded_copy_of_straight(&self.queue);
+        let copy = std::sync::Arc::new(std::sync::Mutex::new(copy));
+        made.insert(format, copy.clone());
+        Some(copy)
     }
 
     /// Create a texture for compositing in linear-light space (`Rgba16Float`).
@@ -706,6 +770,10 @@ pub struct SurfaceRenderInfo<'a> {
     pub uuid: &'a str,
     /// The content texture to sample from
     pub content_view: &'a wgpu::TextureView,
+    /// Whether it holds code values — a picture's copy as a screen shows
+    /// it (see `app/screen_copies.rs`), for a screen that draws the picture
+    /// scaled: filtered so, and made light again.
+    pub coded: bool,
     /// Polygon vertices in normalized canvas coords [0..1] (primary contour)
     pub vertices: &'a [[f32; 2]],
     /// Additional disjoint contours for combined surfaces. Empty for simple
@@ -724,6 +792,29 @@ pub struct SurfaceRenderInfo<'a> {
     /// Flattened subtractive hole contours in surface uv space (8i.7). Empty =
     /// no holes.
     pub hole_uv_contours: Vec<Vec<[f32; 2]>>,
+}
+
+impl SurfaceRenderInfo<'_> {
+    /// This surface as the draw a window makes of it: its picture and what
+    /// it holds, the part of it shown, its zones and holes — with the
+    /// `homography` and `vertices` its warp comes to.
+    pub(crate) fn drawn(
+        &self,
+        homography: Option<[f32; 12]>,
+        vertices: Vec<super::blit::PolygonVertex>,
+    ) -> super::blit::PolygonDrawDesc<'_> {
+        super::blit::PolygonDrawDesc {
+            content_view: self.content_view,
+            uv_scale: self.uv_scale,
+            uv_offset: self.uv_offset,
+            homography,
+            overlap_zones: &self.overlap_zones,
+            coded: self.coded,
+            vertices,
+            mask_uuid: self.uuid,
+            mask_uv_contours: self.hole_uv_contours.clone(),
+        }
+    }
 }
 
 /// Membership of a surface in an output. Warp now lives on the `Surface`
@@ -1672,7 +1763,7 @@ impl OutputWindow {
     /// edges of the output for alignment against it to mean anything. Content
     /// should go through [`render_fit`](Self::render_fit) instead.
     pub fn render(&mut self, context: &GpuContext, content_view: &wgpu::TextureView) {
-        self.render_quad(context, content_view, [0.0, 0.0, 1.0, 1.0]);
+        self.render_quad(context, content_view, false, [0.0, 0.0, 1.0, 1.0]);
     }
 
     /// Render the routed content letterboxed to `content_aspect` (width ÷ height).
@@ -1683,10 +1774,14 @@ impl OutputWindow {
     /// black, so insetting the quad puts bars around the content rather than
     /// distorting it. A window that already matches the content aspect insets by
     /// nothing and renders exactly as before.
+    ///
+    /// `coded`: whether `content_view` holds code values (see
+    /// `SurfaceRenderInfo::coded`).
     pub fn render_fit(
         &mut self,
         context: &GpuContext,
         content_view: &wgpu::TextureView,
+        coded: bool,
         content_aspect: f32,
     ) {
         // Measured against the rotated dimensions: the surface pass draws into
@@ -1699,6 +1794,7 @@ impl OutputWindow {
         self.render_quad(
             context,
             content_view,
+            coded,
             aspect_fit_rect(content_aspect, ew, eh),
         );
     }
@@ -1709,6 +1805,7 @@ impl OutputWindow {
         &mut self,
         context: &GpuContext,
         content_view: &wgpu::TextureView,
+        coded: bool,
         rect: [f32; 4],
     ) {
         let [x, y, w, h] = rect;
@@ -1718,6 +1815,7 @@ impl OutputWindow {
             &[SurfaceRenderInfo {
                 uuid: "",
                 content_view,
+                coded,
                 vertices: &quad,
                 extra_contours: &[],
                 bounding_box: rect,
@@ -1866,16 +1964,7 @@ impl OutputWindow {
                     )
                 };
 
-                super::blit::PolygonDrawDesc {
-                    content_view: surf.content_view,
-                    uv_scale: surf.uv_scale,
-                    uv_offset: surf.uv_offset,
-                    homography,
-                    overlap_zones: &surf.overlap_zones,
-                    vertices,
-                    mask_uuid: surf.uuid,
-                    mask_uv_contours: surf.hole_uv_contours.clone(),
-                }
+                surf.drawn(homography, vertices)
             })
             .collect();
 
@@ -2547,6 +2636,29 @@ impl HeadlessOutput {
                 super::ReadbackFormat::Rgba8,
             ),
         }
+    }
+
+    /// Whether what an output of `target` hands on as `presentation` shows
+    /// no transparency: its picture's colours are then all there is of it.
+    /// One that keeps alpha — a recording with an alpha channel — hands on
+    /// colour weighted by it, for whoever reads it to un-weight, and is not
+    /// one. A recording is judged by its codec too, whatever its
+    /// presentation says: a stage undo puts a general one, opaque, back on
+    /// a recording that runs, while its encoder keeps the alpha it began
+    /// with.
+    pub(crate) fn shows_no_transparency(
+        target: &OutputTarget,
+        presentation: &ResolvedPresentation,
+    ) -> bool {
+        use crate::engine::value::render::RecordingCodec;
+        let records_alpha = matches!(
+            target,
+            OutputTarget::Recording {
+                codec: RecordingCodec::ProRes4444 | RecordingCodec::HapAlpha,
+                ..
+            }
+        );
+        !records_alpha && Self::readback_alpha_mode(presentation) == AlphaMode::Opaque
     }
 
     fn readback_alpha_mode(presentation: &ResolvedPresentation) -> AlphaMode {
@@ -3268,6 +3380,95 @@ mod macos_window {
 
 #[cfg(test)]
 mod tests {
+    /// An output shows no transparency unless what it hands on keeps alpha:
+    /// by its alpha mode, and — sixteen bits a channel with alpha — by its
+    /// pixel format, whatever the mode says.
+    #[test]
+    fn an_output_that_hands_alpha_on_is_not_one_that_shows_none() {
+        use crate::engine::value::render::{
+            AlphaMode, PresentationColorProfile, PresentationDepth, PresentationPixelFormat,
+            ResolvedPresentation,
+        };
+        use crate::engine::value::render::{OutputTarget, RecordingCodec};
+        let ndi = OutputTarget::NdiSend {
+            sender_name: "out".into(),
+        };
+        let none = |presentation: &ResolvedPresentation| {
+            super::HeadlessOutput::shows_no_transparency(&ndi, presentation)
+        };
+        let as_it_comes = ResolvedPresentation::default();
+        assert_eq!(as_it_comes.alpha_mode, AlphaMode::Opaque);
+        assert!(none(&as_it_comes), "an output as it comes");
+        // A recording is judged by its codec too, whatever its presentation
+        // says (an undo puts an opaque one back on a recording that runs).
+        for (codec, shows_none) in [
+            (RecordingCodec::H264, true),
+            (RecordingCodec::ProRes, true),
+            (RecordingCodec::Hap, true),
+            (RecordingCodec::ProRes4444, false),
+            (RecordingCodec::HapAlpha, false),
+        ] {
+            let recording = OutputTarget::Recording {
+                path: "take.mov".into(),
+                codec: codec.clone(),
+                audio_device: None,
+            };
+            assert_eq!(
+                super::HeadlessOutput::shows_no_transparency(&recording, &as_it_comes),
+                shows_none,
+                "a recording as {codec}"
+            );
+        }
+        let with = |pixel_format, alpha_mode| ResolvedPresentation {
+            requested: PresentationDepth::Sdr10,
+            resolved: PresentationDepth::Sdr10,
+            pixel_format,
+            color_profile: PresentationColorProfile::Rec709Limited,
+            alpha_mode,
+            dither: false,
+            fallback_reason: None,
+        };
+        let eight = || as_it_comes.pixel_format.clone();
+        assert!(!none(&with(eight(), AlphaMode::Premultiplied)), "colour weighted by alpha handed on");
+        assert!(!none(&with(eight(), AlphaMode::Straight)), "colour and alpha handed on apart");
+        assert!(
+            !none(&with(PresentationPixelFormat::Rgba16, AlphaMode::Opaque)),
+            "sixteen bits with alpha, whatever the mode says"
+        );
+    }
+
+    /// A surface's draw in a window carries what the surface was told of
+    /// its picture: that it holds code values (a copy, for a picture drawn
+    /// scaled), or not.
+    #[test]
+    fn a_surfaces_draw_carries_whether_its_picture_is_code_values() {
+        let Ok(gpu) = super::GpuContext::new_headless() else {
+            eprintln!("Skipping: no headless GPU available");
+            return;
+        };
+        let texture = gpu.create_compositing_texture(4, 4);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let quad = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        for coded in [true, false] {
+            let surface = super::SurfaceRenderInfo {
+                uuid: "s",
+                content_view: &view,
+                coded,
+                vertices: &quad,
+                extra_contours: &[],
+                bounding_box: [0.0, 0.0, 1.0, 1.0],
+                uv_scale: [0.5, 0.25],
+                uv_offset: [0.1, 0.2],
+                warp_mode: None,
+                overlap_zones: crate::renderer::edge_blend::SurfaceOverlapZones::default(),
+                hole_uv_contours: Vec::new(),
+            };
+            let drawn = surface.drawn(None, Vec::new());
+            assert_eq!(drawn.coded, coded);
+            assert_eq!((drawn.uv_scale, drawn.uv_offset), ([0.5, 0.25], [0.1, 0.2]));
+        }
+    }
+
     /// A screen says what it shows once a second's frames are said shown —
     /// a few as the window starts, then none, do not tell — and one found
     /// never to say stays so whatever comes.
@@ -3876,5 +4077,108 @@ mod tests {
             configured_target(&OutputTarget::Windowed, None),
             OutputTarget::Windowed
         );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod shown_as_srgb {
+    use super::*;
+    use objc2::runtime::AnyObject;
+
+    #[repr(C)]
+    struct CgSize {
+        width: f64,
+        height: f64,
+    }
+
+    // SAFETY: laid out as CoreGraphics' `CGSize`.
+    unsafe impl objc2::Encode for CgSize {
+        const ENCODING: objc2::Encoding =
+            objc2::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    /// A surface on a bare `CAMetalLayer` — a window's surface, without the
+    /// window — and the layer.
+    pub(crate) fn layer_surface(gpu: &GpuContext) -> (wgpu::Surface<'static>, *mut AnyObject) {
+        // SAFETY: a new layer, never released, so it outlives the surface.
+        unsafe {
+            let layer: *mut AnyObject = objc2::msg_send![objc2::class!(CAMetalLayer), new];
+            let surface = gpu
+                .instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer.cast()))
+                .expect("a surface on a CAMetalLayer");
+            (surface, layer)
+        }
+    }
+
+    /// The colour space of what `layer` shows, by name; `None` with none.
+    pub(crate) fn colour_space_of(layer: *mut AnyObject) -> Option<String> {
+        // SAFETY: `layer` is a live CAMetalLayer (see `layer_surface`), whose
+        // `colorspace` is a colour space it keeps, or nil.
+        let space: *const objc2_core_graphics::CGColorSpace = unsafe { objc2::msg_send![layer, colorspace] };
+        // SAFETY: nil or a colour space the layer holds on to.
+        let space = unsafe { space.as_ref() }?;
+        Some(objc2_core_graphics::CGColorSpace::name(Some(space))?.to_string())
+    }
+
+    /// The size of the pictures `layer` hands out: what a configure that
+    /// went through set (wgpu's own texture reports the size asked for
+    /// even where the configure was refused).
+    pub(crate) fn drawable_size(layer: *mut AnyObject) -> (u32, u32) {
+        // SAFETY: `layer` is a live CAMetalLayer (see `layer_surface`).
+        let size: CgSize = unsafe { objc2::msg_send![layer, drawableSize] };
+        (size.width as u32, size.height as u32)
+    }
+
+    /// A surface of `format` configured, and again at another size: the
+    /// colour space its layer has, the same both times — both configures
+    /// gone through, with no GPU fault.
+    fn configured(gpu: &GpuContext, format: wgpu::TextureFormat, as_srgb: bool) -> Option<String> {
+        let (surface, layer) = layer_surface(gpu);
+        if as_srgb {
+            show_as_srgb(&surface);
+        }
+        let caps = surface.get_capabilities(&gpu.adapter);
+        assert!(caps.formats.contains(&format), "{format:?} is one a Mac's surface has");
+        let faults = gpu.errors.fault_count();
+        let mut config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: 640,
+            height: 360,
+            present_mode: wgpu::PresentMode::Immediate,
+            alpha_mode: caps.alpha_modes[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        gpu.configure_surface(&surface, &config);
+        assert_eq!(drawable_size(layer), (640, 360), "configured");
+        let first = colour_space_of(layer);
+        config.width = 800;
+        gpu.configure_surface(&surface, &config);
+        assert_eq!(drawable_size(layer), (800, 360), "configured again: a resize");
+        assert_eq!(colour_space_of(layer), first, "the same at a configure after");
+        assert_eq!(gpu.errors.fault_count(), faults, "no GPU fault");
+        first
+    }
+
+    /// A surface asked to show as sRGB has its layer tagged sRGB — at its
+    /// first configure and at one after, in the format the control window
+    /// and so a panel's window has (`Bgra8UnormSrgb`) and in the plain one —
+    /// and a surface not asked is left as wgpu leaves it, with no colour
+    /// space: one made before another was asked, and one made after.
+    #[test]
+    fn a_surface_shown_as_srgb_has_its_layer_tagged_and_no_other_has() {
+        let gpu = GpuContext::new_headless().expect("a Mac's GPU");
+        for format in [wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Bgra8Unorm] {
+            assert_eq!(configured(&gpu, format, false), None, "{format:?}, not asked");
+            assert_eq!(
+                configured(&gpu, format, true).as_deref(),
+                Some("kCGColorSpaceSRGB"),
+                "{format:?}, asked"
+            );
+            assert_eq!(configured(&gpu, format, false), None, "{format:?}, not asked, after one that was");
+        }
     }
 }

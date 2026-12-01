@@ -41,7 +41,32 @@ impl super::Surface {
             minimum_present_duration: core::sync::atomic::AtomicU64::new(0),
             presented: alloc::sync::Arc::new(Mutex::new(alloc::collections::VecDeque::new())),
             occluded: core::sync::atomic::AtomicU8::new(0),
+            srgb_tagged: core::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Nida: tag what an sRGB surface shows as sRGB (`true`), from its next
+    /// `configure` on and at every one after, rather than leave its layer
+    /// with no colour space as wgpu does (`false`).
+    ///
+    /// With none, "no colormatching occurs" (CAMetalLayer.h). Seen
+    /// (2026-11-19, a window on a second screen whose frames were timed by
+    /// another screen): macOS showed the same untagged picture in two
+    /// colourings, frame by frame — its values as they were, and the same
+    /// values taken as the MAIN display's and matched to the screen's own
+    /// (measured: the pixels of one frame, converted from one display's
+    /// profile to the other's, were the next frame's). Why macOS took one
+    /// frame one way and the next the other is not known. Tagged, there is
+    /// one source space to match from. (wgpu itself tags sRGB surfaces
+    /// after 30.0: gfx-rs/wgpu#10286.)
+    pub fn set_srgb_tagged(&self, tagged: bool) {
+        self.srgb_tagged
+            .store(tagged, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// See [`Self::set_srgb_tagged`].
+    pub fn srgb_tagged(&self) -> bool {
+        self.srgb_tagged.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Nida: tell the surface whether its window is hidden (`None`: not
@@ -293,8 +318,13 @@ impl crate::Surface for super::Surface {
             wgt::SurfaceColorSpace::Auto => {
                 unreachable!("wgpu-core resolves `Auto` before configuring the surface")
             }
-            // Reset to the layer's default, which treats contents as sRGB.
-            wgt::SurfaceColorSpace::Srgb => None,
+            // wgpu: reset to the layer's default — no colour space (its
+            // comment had it "treats contents as sRGB"; CAMetalLayer.h: "if
+            // nil, no colormatching occurs"). Nida: or tagged sRGB, where
+            // asked (`set_srgb_tagged`).
+            wgt::SurfaceColorSpace::Srgb => self
+                .srgb_tagged()
+                .then(|| unsafe { objc2_core_graphics::kCGColorSpaceSRGB }),
             wgt::SurfaceColorSpace::ExtendedSrgbLinear => {
                 Some(unsafe { objc2_core_graphics::kCGColorSpaceExtendedLinearSRGB })
             }

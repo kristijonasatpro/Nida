@@ -2778,6 +2778,7 @@ mod tests {
         layer.tap = Some(crate::usecases::ui::TapUI {
             kind: "channel".into(),
             channel_uuid: Some(source),
+            bus_uuid: None,
             label: "Channel B".into(),
             bound: true,
         });

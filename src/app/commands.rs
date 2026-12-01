@@ -41,6 +41,19 @@ pub(super) fn wire_id(result: anyhow::Result<String>) -> CommandResult {
     }
 }
 
+/// As [`wire_id`], a failure said with all that led to it: an effect whose
+/// pipeline the GPU would not have says what the GPU said of it, not only
+/// that it could not be made.
+pub(super) fn wire_id_whole(result: anyhow::Result<String>) -> CommandResult {
+    match result {
+        Ok(uuid) => CommandResult::OkWithId { uuid },
+        Err(e) => CommandResult::Err {
+            code: classify(&e),
+            message: format!("{e:#}"),
+        },
+    }
+}
+
 /// Wire result for a resolution failure handled inline.
 fn not_found(err: &UnknownEntity) -> CommandResult {
     CommandResult::Err {
@@ -193,6 +206,10 @@ impl VardaApp {
             ModulationCommands, OutputCommands, SurfaceCommands,
         };
         use crate::modulation::ModulationSource;
+        // The sound mixer is told which layers show each live source at
+        // this moment: a source whose inputs an earlier command of the
+        // batch changed takes no strip command till the mixer has looked.
+        self.note_inputs_now();
         match cmd {
             // ── Mixer ────────────────────────────────────────
             EngineCommand::SetCrossfader(pos) => {
@@ -424,7 +441,7 @@ impl VardaApp {
             EngineCommand::AddEffect {
                 target,
                 shader_name,
-            } => wire_id(self.add_effect(target, &shader_name)),
+            } => wire_id_whole(self.add_effect(target, &shader_name)),
             EngineCommand::RemoveEffect { effect_uuid } => wire(self.remove_effect(&effect_uuid)),
             EngineCommand::ToggleEffect { effect_uuid } => wire(self.toggle_effect(&effect_uuid)),
             EngineCommand::MoveEffect {
@@ -665,10 +682,7 @@ impl VardaApp {
             EngineCommand::SetAudioBusCompressor { uuid, config } => {
                 self.cmd_set_audio_compressor(&uuid, true, config)
             }
-            EngineCommand::ResetAudioMeter { uuid, bus } => {
-                self.audio_mix.reset_meter(&uuid, bus);
-                CommandResult::Ok
-            }
+            EngineCommand::ResetAudioMeter { uuid, bus } => self.cmd_reset_audio_meter(&uuid, bus),
             EngineCommand::ResetAudioLoudness { uuid } => {
                 self.audio_mix.reset_loudness(&uuid);
                 CommandResult::Ok
@@ -797,7 +811,9 @@ impl VardaApp {
                 self.audio_mix.rescan_devices();
                 CommandResult::Ok
             }
-            EngineCommand::SetAudioSolo { uuid, solo } => self.cmd_set_audio_solo(&uuid, solo),
+            EngineCommand::SetAudioSolo { uuid, solo } => {
+                self.cmd_set_audio_solo(&uuid, solo)
+            }
             EngineCommand::SetAudioMonitorDevice {
                 device,
                 first_channel,
@@ -1182,6 +1198,10 @@ impl VardaApp {
             }
             EngineCommand::StopWithFade { deck_uuid, secs } => {
                 self.cmd_stop_with_fade(&deck_uuid, secs)
+            }
+            EngineCommand::SetLiveSoundStartsOff { off } => {
+                self.audio_mix.set_live_starts_off(off);
+                CommandResult::Ok
             }
             EngineCommand::SetStopFade { secs } => {
                 if self.audio_mix.set_stop_fade_secs(secs) {
@@ -2191,16 +2211,39 @@ impl VardaApp {
             }
             EngineCommand::RescanMidi => {
                 if let Some(ref mut midi) = self.input.midi_devices {
+                    // A scan numbers the controllers anew: each mapping
+                    // goes with its controller, by name — whatever comes
+                    // of the scan, or the mappings were left under numbers
+                    // that are another controller's now, or no one's.
+                    let before: std::collections::HashMap<crate::midi::DeviceId, String> = midi
+                        .devices
+                        .iter()
+                        .map(|(id, device)| (*id, device.name.clone()))
+                        .collect();
                     midi.load_user_profiles(&self.session.workspace.controller_profiles_dir());
-                    if let Err(e) = midi.scan_devices() {
+                    let scanned = midi.scan_devices();
+                    // Which mappings a save leaves out is asked of the
+                    // auto-map as it was, by the numbers they are under.
+                    let auto_map = &self.input.auto_map_engine;
+                    self.input.midi_mappings.rebind(&before, &midi.devices, |key| {
+                        auto_map.handles_key(key.device_id(), key)
+                    });
+                    // What is kept by a controller's number — its LEDs,
+                    // its auto-map — is made again from the list: kept, it
+                    // was whichever controller's has the number now. The
+                    // page a controller is turned to goes with it.
+                    self.input.controller_led_mgr.forget_devices();
+                    self.input.controller_led_mgr.sync_devices(midi);
+                    self.input.auto_map_engine.follow_rescan(&before, midi);
+                    if let Err(e) = scanned {
+                        self.tell_midi_mappings_waiting();
                         return CommandResult::Err {
                             code: ErrorCode::InternalError,
                             message: e.to_string(),
                         };
                     }
-                    self.input.controller_led_mgr.sync_devices(midi);
-                    self.input.auto_map_engine.sync_devices(midi);
                 }
+                self.tell_midi_mappings_waiting();
                 CommandResult::Ok
             }
             EngineCommand::RescanAudio => {
@@ -2307,7 +2350,7 @@ impl VardaApp {
                 wire_id(self.set_layer_mask(&deck_uuid, mask))
             }
             EngineCommand::SetLayerFrame { deck_uuid, frame } => {
-                wire_id(self.set_layer_frame(&deck_uuid, frame.as_deref()))
+                wire_id_whole(self.set_layer_frame(&deck_uuid, frame.as_deref()))
             }
             EngineCommand::SetEffectParam {
                 effect_uuid,
@@ -2331,10 +2374,16 @@ impl VardaApp {
                 match self.resolve_effect(&effect_uuid) {
                     Ok(loc) => {
                         if let Some(effect) = self.mixer.effect_at_mut(loc) {
+                            // As the effect comes — and no more the
+                            // operator's to take to the next frame.
                             if names.is_empty() {
                                 effect.params.reset_to_defaults();
+                                effect.carried.clear();
                             } else {
                                 effect.params.reset_named_to_defaults(&names);
+                                for name in &names {
+                                    effect.carried.remove(name);
+                                }
                             }
                         }
                         CommandResult::Ok
@@ -2459,6 +2508,9 @@ impl VardaApp {
                 CommandResult::OkWithData {
                     data: serde_json::json!({ "path": path, "secs": secs }),
                 }
+            }
+            EngineCommand::SaveStill { channel_uuid } => {
+                self.cmd_save_still(channel_uuid.as_deref())
             }
 
             // ── Presets ───────────────────────────────────────────
@@ -2622,6 +2674,7 @@ pub(crate) fn command_is_undoable(cmd: &EngineCommand) -> bool {
             | C::SetAudioSend { .. }
             | C::SetAudioFollow { .. }
             | C::SetAudioAuto { .. }
+            | C::SetLiveSoundStartsOff { .. }
             | C::SetAudioBalance { .. }
             | C::SetAudioSourceDelay { .. }
             | C::SetOutputAudioBus { .. }
@@ -2813,6 +2866,8 @@ pub(crate) fn command_is_undoable(cmd: &EngineCommand) -> bool {
             | C::SetNightShiftOff { .. }
             | C::StartPerfProfile { .. }
             | C::TracePresents { .. }
+            // A still is a file beside the show, no change to it.
+            | C::SaveStill { .. }
             // Param toggle is a live keyboard/shortcut affordance (SetParam edits
             // stay undoable; the two-value toggle does not pollute the timeline).
             | C::ToggleParam { .. }
@@ -3021,6 +3076,8 @@ mod tests {
         assert!(!command_is_undoable(&C::StartOutput {
             output_uuid: "o".into(),
         }));
+        // The mixer is a live console, its show-wide choices with it.
+        assert!(!command_is_undoable(&C::SetLiveSoundStartsOff { off: true }));
         assert!(!command_is_undoable(&C::CreateOutput));
         assert!(!command_is_undoable(&C::Undo));
         assert!(!command_is_undoable(&C::Redo));
@@ -3152,6 +3209,116 @@ mod tests {
     }
 
     /// The NDI senders held once a frame has been drawn.
+    /// Rescan numbers the controllers anew. Each mapping goes with its
+    /// controller; a controller's auto-map goes with it too, not with its
+    /// old number; what a controller sent under its old number is not
+    /// taken for another's; and a scan that fails loses no mapping.
+    #[test]
+    fn a_rescan_keeps_each_controllers_mappings_and_auto_map() {
+        use crate::engine::{CommandResult, EngineCommand as C};
+        use crate::midi::{MidiDeviceManager, MidiKey, MidiMessage};
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        let mut midi = MidiDeviceManager::detached();
+        midi.find_for_test(Ok(&["APC mini", "nanoKONTROL"]));
+        midi.scan_devices().unwrap();
+        app.input.auto_map_engine.forget_devices();
+        app.input.auto_map_engine.sync_devices(&midi);
+        app.input.controller_led_mgr.forget_devices();
+        app.input.controller_led_mgr.sync_devices(&midi);
+        assert_eq!(app.input.controller_led_mgr.device_count(), 1, "the APC's LEDs");
+        app.input.midi_devices = Some(midi);
+        // The APC's faders are its auto-map's; the other controller's
+        // knob of the same number is mapped by hand.
+        let knob = |device| MidiKey::CC(device, 0, 48);
+        assert!(app.input.auto_map_engine.handles_key(0, &knob(0)));
+        assert!(!app.input.auto_map_engine.handles_key(1, &knob(1)));
+        app.input.midi_mappings.set(knob(1), "ch/x/opacity".into());
+        // One read from an old show on a fader of the APC's: its auto-map
+        // takes the fader, and no save writes it.
+        app.input.midi_mappings.set(knob(0), "ch/old/opacity".into());
+        let saved = |app: &super::VardaApp| -> Vec<(String, String)> {
+            let devices = &app.input.midi_devices.as_ref().unwrap().devices;
+            app.input
+                .midi_mappings
+                .to_config(devices, &app.input.auto_map_engine)
+                .mappings
+                .into_iter()
+                .map(|m| (m.device_name, m.param_path))
+                .collect()
+        };
+        let by_hand = [("nanoKONTROL".to_string(), "ch/x/opacity".to_string())];
+        assert_eq!(saved(&app), by_hand);
+
+        // The APC unplugged, something it sent still on its way: the other
+        // controller has its number now.
+        let midi = app.input.midi_devices.as_mut().unwrap();
+        midi.inject(MidiMessage::ControlChange {
+            device_id: 0,
+            channel: 0,
+            cc: 48,
+            value: 99,
+        });
+        midi.find_for_test(Ok(&["nanoKONTROL"]));
+        let rescanned = app.execute_command(C::RescanMidi);
+        assert!(matches!(rescanned, CommandResult::Ok), "{rescanned:?}");
+        let bound = |app: &super::VardaApp, key| app.input.midi_mappings.get(&key).cloned();
+        assert_eq!(bound(&app, knob(0)).as_deref(), Some("ch/x/opacity"));
+        assert_eq!(app.input.midi_mappings.mappings.len(), 1);
+        assert!(
+            !app.input.auto_map_engine.handles_key(0, &knob(0)),
+            "the APC's auto-map is not the other controller's"
+        );
+        assert_eq!(saved(&app), by_hand, "saved, not left out as the APC's");
+        assert!(
+            app.input.midi_mappings.waiting.is_empty(),
+            "the one no save writes does not wait, to be saved"
+        );
+        assert_eq!(app.input.controller_led_mgr.device_count(), 0, "no LEDs of the APC's");
+        let midi = app.input.midi_devices.as_ref().unwrap();
+        assert!(midi.try_recv().is_none(), "what the APC sent is not the other's");
+
+        // A scan that fails: the mapping waits, saved under its name, said.
+        let midi = app.input.midi_devices.as_mut().unwrap();
+        midi.find_for_test(Err("no MIDI on this computer"));
+        let failed = app.execute_command(C::RescanMidi);
+        assert!(matches!(failed, CommandResult::Err { .. }), "{failed:?}");
+        assert!(app.input.midi_mappings.mappings.is_empty());
+        assert_eq!(saved(&app), by_hand);
+        let said: Vec<String> = app
+            .session
+            .notifications
+            .visible()
+            .iter()
+            .map(|n| n.message.clone())
+            .collect();
+        assert!(
+            said.iter().any(|m| m.starts_with("1 MIDI mapping waits for “nanoKONTROL”")),
+            "{said:?}"
+        );
+
+        // Found again, behind the APC: its mapping is its own again.
+        let midi = app.input.midi_devices.as_mut().unwrap();
+        midi.find_for_test(Ok(&["APC mini", "nanoKONTROL"]));
+        assert!(matches!(app.execute_command(C::RescanMidi), CommandResult::Ok));
+        assert_eq!(bound(&app, knob(1)).as_deref(), Some("ch/x/opacity"));
+        assert!(app.input.midi_mappings.waiting.is_empty());
+        assert!(app.input.auto_map_engine.handles_key(0, &knob(0)));
+        assert_eq!(saved(&app), by_hand);
+
+        // The two found the other way round, the APC turned to its second
+        // page: the page goes with it, not with its number.
+        app.input.auto_map_engine.turn_to_page_for_test(0, 1);
+        let midi = app.input.midi_devices.as_mut().unwrap();
+        midi.find_for_test(Ok(&["nanoKONTROL", "APC mini"]));
+        assert!(matches!(app.execute_command(C::RescanMidi), CommandResult::Ok));
+        assert_eq!(app.input.auto_map_engine.page_of(1), Some(1), "the APC's page");
+        assert_eq!(app.input.auto_map_engine.page_of(0), None, "no auto-map of the other's");
+        assert_eq!(bound(&app, knob(0)).as_deref(), Some("ch/x/opacity"));
+        assert_eq!(saved(&app), by_hand);
+    }
+
     fn senders_after_a_frame(app: &mut super::VardaApp) -> Vec<String> {
         app.advance_frame_state();
         app.render_mixer_frame();

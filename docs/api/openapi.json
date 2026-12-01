@@ -19960,7 +19960,7 @@
           "late_frames": {
             "type": "integer",
             "format": "int32",
-            "description": "Of those, frames started more than half a frame late: a screen\nshowing every frame showed the one before twice.",
+            "description": "Late frames in the last five seconds: the refreshes that showed no\nnew frame — those missed by frames started more than half a frame\nlate, or, where frames come evenly but too few, how many the show\nfell short of its rate by; the greater of the two.",
             "minimum": 0
           },
           "outputs": {
@@ -19983,6 +19983,14 @@
               "$ref": "#/components/schemas/SlowFrame"
             },
             "description": "The last frames (up to 20) that were busy for most of a frame's time,\nstarted half a frame after their refresh, or came half a frame late,\npart by part."
+          },
+          "tiles_resting": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Those of them left undrawn now, by index: off-air channels heavy to\ndraw, whose tiles' draws made frames start late — each is drawn for\nits tile again after a second, then two, four, eight, for as long\nas its draws keep doing so. Its tile shows its last picture."
           },
           "tiles_seen": {
             "type": "array",
@@ -22181,6 +22189,25 @@
                 "type": "string",
                 "enum": [
                   "channel"
+                ]
+              },
+              "uuid": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A bus's program as it is shown — a fade in flight and what is drawn\nover the bus included — at the bus's own region size, a frame late.",
+            "required": [
+              "uuid",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "bus"
                 ]
               },
               "uuid": {

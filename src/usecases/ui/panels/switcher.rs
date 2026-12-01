@@ -89,6 +89,43 @@ fn render_bus(ui: &mut egui::Ui, bus_ui: &BusUI, data: &UIData, actions: &mut UI
                         super::rename::open_bus(ui.ctx(), uuid, &bus.name);
                         ui.close();
                     }
+                    // Which part of the show's picture the bus is: typed in
+                    // the small window a name is, or back to all of it.
+                    if ui
+                        .button("Size and place…")
+                        .on_hover_text(format!(
+                            "{} × {} at {}, {} of the show's picture",
+                            bus.canvas.width,
+                            bus.canvas.height,
+                            bus.canvas.origin_x,
+                            bus.canvas.origin_y
+                        ))
+                        .clicked()
+                    {
+                        super::rename::open_bus_part(ui.ctx(), uuid);
+                        ui.close();
+                    }
+                    let whole = [data.render_width.max(1), data.render_height.max(1), 0, 0];
+                    let part = [
+                        bus.canvas.width,
+                        bus.canvas.height,
+                        bus.canvas.origin_x,
+                        bus.canvas.origin_y,
+                    ];
+                    if ui
+                        .add_enabled(part != whole, egui::Button::new("Whole picture"))
+                        .on_hover_text("Make the bus the whole picture — at once, on air too")
+                        .clicked()
+                    {
+                        actions.commands.push(EngineCommand::SetBusCanvasRegion {
+                            uuid: uuid.clone(),
+                            width: whole[0],
+                            height: whole[1],
+                            origin_x: 0,
+                            origin_y: 0,
+                        });
+                        ui.close();
+                    }
                     if ui.button("Remove bus").clicked() {
                         actions
                             .commands
@@ -862,6 +899,67 @@ mod tests {
         harness.get_by_label("Rename bus…").click();
         harness.run_steps(4);
         assert_eq!(super::super::rename::renaming(&harness.ctx), Some(bus.uuid));
+    }
+
+    /// A bus's menu has "Size and place…", which asks for the part of the
+    /// show's picture the bus is, and "Whole picture", which makes a bus
+    /// that is a part all of it again — not offered to one that is.
+    #[test]
+    fn a_buss_menu_has_its_size_and_place() {
+        use egui::accesskit::Role;
+        // A 1920 × 1080 show with one bus: an LED strip of it, or (`whole`)
+        // all of it.
+        let show = |whole: bool| {
+            let mut data = UIData::test_fixture();
+            (data.render_width, data.render_height) = (1920, 1080);
+            data.buses.truncate(1);
+            data.buses[0].bus.canvas = if whole {
+                crate::bus::BusCanvas::new(1920, 1080)
+            } else {
+                crate::bus::BusCanvas::new(1920, 512).at(0, 284)
+            };
+            data
+        };
+        let bus = show(false).buses[0].bus.clone();
+        let menu = |data: UIData, press: &str| {
+            let mut harness = harness_of(data, egui::vec2(700.0, 480.0));
+            harness.run_steps(2);
+            harness.get_by_label(&bus.name).click_secondary();
+            harness.run_steps(4);
+            let button = harness.get_by_role_and_label(Role::Button, press);
+            let offered = !button.accesskit_node().is_disabled();
+            button.click();
+            harness.run_steps(4);
+            let sent: Vec<serde_json::Value> = harness
+                .state()
+                .commands
+                .iter()
+                .map(|command| serde_json::to_value(command).unwrap())
+                .collect();
+            (offered, sent, super::super::rename::renaming(&harness.ctx))
+        };
+
+        let (offered, sent, asked) = menu(show(false), "Size and place…");
+        assert!(offered);
+        assert!(sent.is_empty(), "asked for, not sent");
+        assert_eq!(asked, Some(bus.uuid.clone()), "its small window");
+
+        let (offered, sent, asked) = menu(show(false), "Whole picture");
+        assert!(offered);
+        let whole = serde_json::to_value(EngineCommand::SetBusCanvasRegion {
+            uuid: bus.uuid.clone(),
+            width: 1920,
+            height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+        })
+        .unwrap();
+        assert_eq!(sent, [whole]);
+        assert_eq!(asked, None);
+
+        let (offered, sent, _) = menu(show(true), "Whole picture");
+        assert!(!offered, "the whole picture already");
+        assert!(sent.is_empty());
     }
 
     /// A connected Blackmagic device is one more screen in a bus's Screen:

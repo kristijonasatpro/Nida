@@ -48,6 +48,44 @@ pub fn always_dark(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
 }
 
+/// Put the windows at `zoom`, between frames: the one ⌘+ and ⌘− left their
+/// screen at — at start, or as the control window comes onto another
+/// screen. Put into egui's options, not asked of egui: asked, it takes the
+/// zoom up as the next frame starts — after that frame was sized for the
+/// zoom before — and at start rescales a window it has not been told the
+/// size of.
+pub fn zoom_now(ctx: &egui::Context, zoom: f32) {
+    ctx.options_mut(|o| o.zoom_factor = zoom);
+}
+
+/// The zoom ⌘+, ⌘− or ⌘0 pressed in this pass asks for: egui's own keys
+/// and steps, taken here — last in a window's pass, where egui takes them
+/// — rather than left to egui, which holds the change back until the next
+/// pass starts. Held so it is no screen's yet: the control window moved
+/// onto another meanwhile, it landed there and was kept as that screen's.
+/// Taken here it is the windows' at once ([`zoom_now`]), on the screen it
+/// was pressed on. egui's own turn at the keys comes after, and finds none.
+pub fn zoom_asked(ctx: &egui::Context) -> Option<f32> {
+    use super::window_choices::zoom_stepped;
+    use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
+    // Each taken, whichever is acted on: one left would be egui's.
+    let pressed = |keys: &egui::KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(keys));
+    let reset = pressed(&ZOOM_RESET);
+    let plus = pressed(&ZOOM_IN);
+    let equals = pressed(&ZOOM_IN_SECONDARY);
+    let minus = pressed(&ZOOM_OUT);
+    let now = ctx.zoom_factor();
+    if reset {
+        Some(1.0)
+    } else if minus {
+        Some(zoom_stepped(now, -0.1))
+    } else if plus || equals {
+        Some(zoom_stepped(now, 0.1))
+    } else {
+        None
+    }
+}
+
 impl UIActions {
     pub fn new() -> Self {
         Self {
@@ -224,5 +262,116 @@ mod tests {
         always_dark(&ctx);
         assert_eq!(after_a_switch_to_light(&ctx), egui::Theme::Dark);
         assert!(ctx.global_style().visuals.dark_mode);
+    }
+
+    /// A frame of a 800×600 window on a screen of two pixels a point: the
+    /// pixels a point it is drawn at, and the window it is laid out in.
+    fn a_frame(ctx: &egui::Context) -> (f32, egui::Rect) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(a_window()),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(2.0);
+        let mut laid_out_in = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| laid_out_in = ui.ctx().content_rect());
+        output.textures_delta.clear();
+        (output.pixels_per_point, laid_out_in)
+    }
+
+    fn a_window() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))
+    }
+
+    /// Nida starts at the zoom its screen was left at: there before a frame
+    /// — the runner sizes the first by it — and that frame is laid out at
+    /// it, in its window. Asked of egui as ⌘+ asks, it was neither. And so
+    /// for the frame after the control window comes onto another screen.
+    #[test]
+    fn the_first_frame_is_laid_out_at_the_zoom_nida_starts_at() {
+        let asked = egui::Context::default();
+        asked.set_zoom_factor(1.5);
+        assert_eq!(asked.zoom_factor(), 1.0, "precondition: not yet");
+        assert_ne!(a_frame(&asked).1, a_window(), "precondition");
+
+        let ctx = egui::Context::default();
+        zoom_now(&ctx, 1.5);
+        assert_eq!(ctx.zoom_factor(), 1.5);
+        assert_eq!(a_frame(&ctx), (3.0, a_window()));
+
+        zoom_now(&ctx, 0.5);
+        assert_eq!(ctx.zoom_factor(), 0.5);
+        assert_eq!(a_frame(&ctx), (1.0, a_window()));
+    }
+
+    /// A pass with `keys` pressed, ⌘ held: the zoom they ask for, taken
+    /// last in it.
+    fn zoom_asked_with(ctx: &egui::Context, keys: &[egui::Key]) -> Option<f32> {
+        let modifiers = egui::Modifiers::COMMAND;
+        let events = keys.iter().map(|&key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        let input = egui::RawInput {
+            events: events.collect(),
+            ..Default::default()
+        };
+        let mut asked = None;
+        ctx.run_ui(input, |ui| asked = zoom_asked(ui.ctx()))
+            .textures_delta
+            .clear();
+        asked
+    }
+
+    /// ⌘+ (and ⌘=), ⌘− and ⌘0 ask for a zoom in the pass they are pressed
+    /// in — egui's steps, within its range — and are not egui's after: it
+    /// holds no change back for the next pass, which would land on
+    /// whichever screen the control window is on by then.
+    #[test]
+    fn the_zoom_keys_are_taken_in_the_pass_they_are_pressed_in() {
+        use egui::Key::{Equals, Minus, Num0, Plus};
+        let ctx = egui::Context::default();
+        assert_eq!(zoom_asked_with(&ctx, &[]), None);
+        for (keys, from, asked) in [
+            (&[Plus][..], 1.0, 1.1),
+            (&[Equals], 1.0, 1.1),
+            (&[Plus, Equals], 1.0, 1.1),
+            (&[Minus], 1.0, 0.9),
+            (&[Num0], 1.7, 1.0),
+            (&[Plus, Minus], 1.5, 1.4),
+            (&[Plus, Minus, Num0], 1.5, 1.0),
+            (&[Plus], 5.0, 5.0),
+            (&[Minus], 0.2, 0.2),
+            (&[Plus], 1.23, 1.3),
+        ] {
+            zoom_now(&ctx, from);
+            assert_eq!(zoom_asked_with(&ctx, keys), Some(asked), "{keys:?} at {from}");
+            assert_eq!(ctx.zoom_factor(), from, "asked, not done here");
+            // egui's turn at the keys found none: nothing lands a pass on.
+            assert_eq!(zoom_asked_with(&ctx, &[]), None);
+            assert_eq!(ctx.zoom_factor(), from, "{keys:?}: none held back by egui");
+        }
+        // Precondition: left to egui, the change waits for the next pass.
+        zoom_now(&ctx, 1.0);
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Plus,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+        assert_eq!(ctx.zoom_factor(), 1.0);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        assert_eq!(ctx.zoom_factor(), 1.1);
     }
 }

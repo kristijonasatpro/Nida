@@ -226,6 +226,8 @@ struct Signal {
 struct SignalState {
     /// Frames the display clock has asked for.
     ticks: u64,
+    /// The clock whose asks are counted (see [`Signal::follow`]); 0: none.
+    following: u64,
     stop: bool,
 }
 
@@ -243,8 +245,25 @@ impl Signal {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn tick(&self) {
-        self.lock().ticks += 1;
+    /// Count the asks of the clock `clock` from now on, and no other's
+    /// (0: none's). A clock asks from a thread of its own, and its callback
+    /// may be anywhere in its course when the loop turns to another clock:
+    /// whose asks count is looked at under the lock the ask is counted
+    /// under, so once this returns the clock before can ask for nothing
+    /// more.
+    fn follow(&self, clock: u64) {
+        self.lock().following = clock;
+    }
+
+    /// The clock `clock` asks for a frame: counted, when it is the one
+    /// followed.
+    fn tick_of(&self, clock: u64) {
+        let mut state = self.lock();
+        if state.following != clock {
+            return;
+        }
+        state.ticks += 1;
+        drop(state);
         self.changed.notify_all();
     }
 
@@ -453,6 +472,102 @@ const TICK_TIMEOUT: Duration = Duration::from_millis(50);
 /// before coming back for it.
 const YIELD_PATIENCE: Duration = Duration::from_millis(4);
 
+/// How long the display clock may take to look at before the log says so.
+const SLOW_CLOCK: Duration = Duration::from_millis(50);
+
+/// What the frame loop asks of the display clock's maker: the screen the
+/// show goes to, the rate of frames wanted, the clock it has, and which
+/// look this is (see `EngineLoop::clock_look`).
+struct ClockAsk {
+    monitor: Option<winit::monitor::MonitorHandle>,
+    target_fps: u32,
+    have: Option<(u32, u32, f64)>,
+    look: u64,
+}
+
+/// What is to be done about the display clock (see [`clock_wanted`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClockWanted {
+    /// The clock there is, is the one wanted.
+    AsItIs,
+    /// None: no screen to follow, or none whose refreshes make the rate.
+    Timer,
+    /// Another: this screen, a frame every so many refreshes, at its rate.
+    Start(u32, u32, f64),
+}
+
+/// A clock made, quiet still, and what it asks the [`Signal`] as.
+struct MadeClock {
+    token: u64,
+    clock: vsync::DisplayClock,
+}
+
+/// What the maker found, and made.
+enum ClockFound {
+    AsItIs,
+    Timer,
+    /// Another clock — or none, when it would not start.
+    Another(Option<MadeClock>),
+}
+
+/// The maker's answer to the look it was asked at.
+struct ClockMade {
+    look: u64,
+    found: ClockFound,
+}
+
+type ClockMaker = super::clock_maker::Maker<ClockAsk, vsync::DisplayClock, ClockMade>;
+
+/// What is to be done about the clock the loop `have`s, the screen to
+/// follow asking for `wanted` (screen, refreshes a frame, rate).
+fn clock_wanted(wanted: Option<(u32, u32, f64)>, have: Option<(u32, u32, f64)>) -> ClockWanted {
+    match (wanted, have) {
+        (Some(wanted), Some(have)) if vsync::same_clock(have, wanted) => ClockWanted::AsItIs,
+        (Some((id, every, hz)), _) => ClockWanted::Start(id, every, hz),
+        (None, _) => ClockWanted::Timer,
+    }
+}
+
+/// What a clock calls to ask for a frame, as the clock `token`.
+fn clock_wake(signal: &Arc<Signal>, token: u64) -> impl Fn() + Send + Sync + 'static {
+    let signal = Arc::clone(signal);
+    move || signal.tick_of(token)
+}
+
+/// Look at the screen to follow and make its clock, when it is another
+/// than the loop has — on the maker's thread: everything here asks macOS,
+/// and waits for it while the screens are being changed.
+fn make_clock(signal: &Arc<Signal>, ask: ClockAsk) -> ClockMade {
+    /// Each clock made asks as itself (0 is no clock).
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let began = Instant::now();
+    let wanted = ask.monitor.and_then(|m| {
+        let hz = f64::from(m.refresh_rate_millihertz()?) / 1000.0;
+        let every = vsync::refreshes_per_frame(hz, ask.target_fps)?;
+        Some((display_id(&m)?, every, hz))
+    });
+    let found = match clock_wanted(wanted, ask.have) {
+        ClockWanted::AsItIs => ClockFound::AsItIs,
+        ClockWanted::Timer => ClockFound::Timer,
+        ClockWanted::Start(id, every, hz) => {
+            let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let clock = vsync::DisplayClock::start_quiet(id, every, hz, clock_wake(signal, token));
+            ClockFound::Another(clock.map(|clock| MadeClock { token, clock }))
+        }
+    };
+    let took = began.elapsed();
+    if took >= SLOW_CLOCK {
+        log::info!(
+            "The display clock took {:.0} ms to look at (the screens being changed?); the show went on meanwhile",
+            took.as_secs_f64() * 1000.0
+        );
+    }
+    ClockMade {
+        look: ask.look,
+        found,
+    }
+}
+
 /// The engine thread's frame loop: what starts each frame, and the frame.
 struct EngineLoop {
     signal: Arc<Signal>,
@@ -463,6 +578,18 @@ struct EngineLoop {
     /// The screen refresh frames are started on, when there is one to
     /// follow; else the timer.
     display_clock: Option<vsync::DisplayClock>,
+    /// Looks at the screen to follow, makes the clock and lets go of it,
+    /// on a thread of its own (see `clock_maker`).
+    clock_maker: ClockMaker,
+    /// Which look at the screen to follow counts: one more each time the
+    /// rate of frames wanted changes, or a screen's mode. What the maker
+    /// found at a look before is not gone by.
+    clock_look: u64,
+    /// The rate of frames this look is for.
+    clock_wanted_for: u32,
+    /// Since when the clock in hand is in doubt — a screen's mode changed,
+    /// and the maker has not yet looked.
+    clock_doubted: Option<Instant>,
     /// When the screen to follow was last looked for.
     clock_checked: Option<Instant>,
     /// What starts frames, as last told to the engine.
@@ -499,12 +626,20 @@ impl EngineLoop {
         gpu: crate::renderer::context::GpuContext,
         wake_ui: Box<dyn Fn() + Send>,
     ) -> Self {
+        let clock_maker = {
+            let signal = Arc::clone(&signal);
+            ClockMaker::new(move |ask| make_clock(&signal, ask))
+        };
         Self {
             signal,
             phase,
             gpu,
             wake_ui,
             display_clock: None,
+            clock_maker,
+            clock_look: 0,
+            clock_wanted_for: 0,
+            clock_doubted: None,
             clock_checked: None,
             clock_reported: None,
             ticks_seen: 0,
@@ -660,7 +795,7 @@ impl EngineLoop {
         let target_fps = varda.target_fps();
         // A screen's mode changed: its clock looked at again now.
         if varda.take_clock_recheck() {
-            self.clock_checked = None;
+            self.doubt_clock();
         }
         if target_fps > 0 {
             self.check_display_clock(varda, target_fps);
@@ -770,36 +905,112 @@ impl EngineLoop {
     /// refreshes makes the target frame rate; looked at again every two
     /// seconds (an output opened, or moved to another screen). The screens
     /// are as the main thread last saw them.
+    ///
+    /// Looked at, made and let go of on the clock maker's thread, never
+    /// here: each of those asks macOS, which answers when it has done
+    /// changing the screens — and this thread's wait is the show's. The
+    /// loop goes on with the clock it has, or the timer, and takes what
+    /// was made at the frame after.
     fn check_display_clock(&mut self, varda: &VardaApp, target_fps: u32) {
+        if let Some(made) = self.clock_maker.made() {
+            self.take_clock(made);
+        }
+        // Another rate of frames: the clock there is asks for them at the
+        // old one, so the timer starts them until its own is made — and
+        // what is being made for the old rate is not wanted.
+        if self.clock_wanted_for != target_fps {
+            self.clock_wanted_for = target_fps;
+            self.look_anew();
+        }
+        // In doubt for as long as a clock that has stopped is waited for:
+        // the timer has the frames, and the clock is made anew.
+        if self
+            .clock_doubted
+            .is_some_and(|since| since.elapsed() >= vsync::STOPPED)
+        {
+            self.look_anew();
+        }
         let now = Instant::now();
         if !clock_check_due(self.clock_checked, self.clock_checked_for, target_fps, now) {
             return;
         }
-        self.clock_checked = Some(now);
-        self.clock_checked_for = target_fps;
-        let monitor = varda.clock_monitor().or_else(|| varda.control_monitor());
-        let wanted = monitor.and_then(|m| {
-            let hz = f64::from(m.refresh_rate_millihertz()?) / 1000.0;
-            let every = vsync::refreshes_per_frame(hz, target_fps)?;
-            Some((display_id(&m)?, every, hz))
-        });
-        match (wanted, &self.display_clock) {
-            (Some((id, every, hz)), Some(clock)) if clock.is(id, every, hz) => {}
-            (Some((id, every, hz)), _) => {
-                self.display_clock = None;
+        let ask = ClockAsk {
+            monitor: varda.clock_monitor().or_else(|| varda.control_monitor()),
+            target_fps,
+            have: self.display_clock.as_ref().map(vsync::DisplayClock::asked),
+            look: self.clock_look,
+        };
+        // Not taken while the ask before is unanswered: due still, and
+        // asked again at the next frame.
+        if self.clock_maker.ask(ask) {
+            self.clock_checked = Some(now);
+            self.clock_checked_for = target_fps;
+        }
+    }
+
+    /// The clock in hand is put aside and the screen to follow looked at
+    /// from nothing, now: what the maker found before is not gone by, and
+    /// the timer starts the frames until it has made the clock anew.
+    fn look_anew(&mut self) {
+        self.clock_look += 1;
+        self.clock_checked = None;
+        self.put_clock_aside();
+    }
+
+    /// A screen's mode changed: looked at again now, what was found before
+    /// is not gone by, and the clock in hand is in doubt until the maker
+    /// has looked — its refreshes may be coming at another rate. It goes
+    /// on asking for frames meanwhile, for as long as a stopped clock is
+    /// waited for (see `check_display_clock`): the maker's answer is a
+    /// frame away, unless macOS keeps it waiting.
+    fn doubt_clock(&mut self) {
+        self.clock_checked = None;
+        self.clock_look += 1;
+        if self.display_clock.is_some() && self.clock_doubted.is_none() {
+            self.clock_doubted = Some(Instant::now());
+        }
+    }
+
+    /// Take what the clock's maker made.
+    fn take_clock(&mut self, made: ClockMade) {
+        if made.look != self.clock_look {
+            // Found before the rate of frames or a screen's mode changed:
+            // not gone by. Asked again already, or at the next frame.
+            if let ClockFound::Another(Some(made)) = made.found {
+                self.clock_maker.let_go(made.clock);
+            }
+            return;
+        }
+        match made.found {
+            // The one wanted still: in doubt no more.
+            ClockFound::AsItIs => self.clock_doubted = None,
+            ClockFound::Timer => self.put_clock_aside(),
+            ClockFound::Another(made) => {
+                self.put_clock_aside();
                 // Told again even when screen, refreshes and rate of frames
                 // are as before (a screen's Hz changed): the new clock can
                 // be running before it is next reported.
                 self.clock_reported = None;
-                let signal = Arc::clone(&self.signal);
-                self.display_clock =
-                    vsync::DisplayClock::start(id, every, hz, move || signal.tick());
-                match &self.display_clock {
-                    Some(clock) => log::info!("Frames follow {}", clock.describe()),
+                match made {
+                    Some(MadeClock { token, clock }) => {
+                        self.signal.follow(token);
+                        clock.speak();
+                        log::info!("Frames follow {}", clock.describe());
+                        self.display_clock = Some(clock);
+                    }
                     None => log::info!("Frames follow the timer: no display clock"),
                 }
             }
-            (None, _) => self.display_clock = None,
+        }
+    }
+
+    /// The clock frames follow, put aside: it can ask for nothing more
+    /// from here on, and is stopped on the maker's thread.
+    fn put_clock_aside(&mut self) {
+        self.clock_doubted = None;
+        if let Some(clock) = self.display_clock.take() {
+            self.signal.follow(0);
+            self.clock_maker.let_go(clock);
         }
     }
 
@@ -822,6 +1033,14 @@ impl EngineLoop {
             _ => format!("timer at {target_fps} fps"),
         };
         varda.set_frame_clock(description, now.0);
+    }
+}
+
+impl Drop for EngineLoop {
+    /// The clock in hand is stopped on the maker's thread, as one put
+    /// aside is: not here, where quitting would wait for macOS.
+    fn drop(&mut self) {
+        self.put_clock_aside();
     }
 }
 
@@ -1074,6 +1293,357 @@ mod tests {
         }
     }
 
+    /// What is done about the display clock: left as it is when it is the
+    /// one wanted, another started for another screen, rate or number of
+    /// refreshes — and when there is none yet — and the timer when no
+    /// screen is to be followed.
+    #[test]
+    fn another_clock_is_started_only_for_another_screen_or_rate() {
+        let have = Some((2, 1, 60.0));
+        assert_eq!(clock_wanted(Some((2, 1, 60.0)), have), ClockWanted::AsItIs);
+        assert_eq!(clock_wanted(Some((2, 1, 59.94)), have), ClockWanted::AsItIs);
+        assert_eq!(
+            clock_wanted(Some((4, 1, 60.0)), have),
+            ClockWanted::Start(4, 1, 60.0),
+            "another screen"
+        );
+        assert_eq!(
+            clock_wanted(Some((2, 2, 60.0)), have),
+            ClockWanted::Start(2, 2, 60.0),
+            "another rate of frames"
+        );
+        assert_eq!(
+            clock_wanted(Some((2, 1, 60.0)), None),
+            ClockWanted::Start(2, 1, 60.0),
+            "none yet"
+        );
+        assert_eq!(clock_wanted(None, have), ClockWanted::Timer);
+        assert_eq!(clock_wanted(None, None), ClockWanted::Timer);
+    }
+
+    /// Only the clock followed asks for frames: one not followed yet, or
+    /// no more, is not counted — whenever its callback comes.
+    #[test]
+    fn only_the_clock_followed_asks_for_frames() {
+        let signal = Signal::default();
+        let mut seen = 0;
+        let mut asked = |signal: &Signal| {
+            matches!(signal.wait_tick(&mut seen, Duration::ZERO), Woken::Ticks(_))
+        };
+        signal.tick_of(1);
+        assert!(!asked(&signal), "no clock is followed");
+        signal.follow(1);
+        signal.tick_of(2);
+        assert!(!asked(&signal), "another clock's");
+        signal.tick_of(1);
+        assert!(asked(&signal));
+        signal.follow(2);
+        signal.tick_of(1);
+        assert!(!asked(&signal), "the clock before went on asking");
+        signal.tick_of(2);
+        assert!(asked(&signal));
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// A frame loop, and a maker in place of its own whose answers wait to
+    /// be let through, one by one: each says `found(look)`.
+    fn held_loop(
+        app: &VardaApp,
+        signal: &Arc<Signal>,
+        found: impl Fn(u64) -> ClockFound + Send + 'static,
+    ) -> (EngineLoop, std::sync::mpsc::Sender<()>) {
+        let mut engine = EngineLoop::new(
+            Arc::clone(signal),
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            app.gpu_context().clone(),
+            Box::new(|| {}),
+        );
+        let (let_through, gate) = std::sync::mpsc::channel::<()>();
+        engine.clock_maker = ClockMaker::new(move |ask: ClockAsk| {
+            let _ = gate.recv_timeout(PATIENCE);
+            ClockMade {
+                look: ask.look,
+                found: found(ask.look),
+            }
+        });
+        (engine, let_through)
+    }
+
+    /// A clock as the maker makes one, with the test giving its refreshes.
+    fn made_clock(signal: &Arc<Signal>, token: u64) -> (MadeClock, vsync::Manual) {
+        let (clock, refreshes) = vsync::DisplayClock::manual(2, 1, 60.0, clock_wake(signal, token));
+        (MadeClock { token, clock }, refreshes)
+    }
+
+    /// The loop takes `made` as what its maker made at this look.
+    fn take(engine: &mut EngineLoop, made: MadeClock) {
+        engine.take_clock(ClockMade {
+            look: engine.clock_look,
+            found: ClockFound::Another(Some(made)),
+        });
+    }
+
+    /// As a loop that has looked at the screen for `fps` frames a second,
+    /// and has no ask out.
+    fn looked(engine: &mut EngineLoop, fps: u32) {
+        engine.clock_wanted_for = fps;
+        engine.clock_checked_for = fps;
+    }
+
+    /// Whether a frame has been asked for since this was last asked.
+    fn asked(signal: &Signal, seen: &mut u64) -> bool {
+        matches!(signal.wait_tick(seen, Duration::ZERO), Woken::Ticks(_))
+    }
+
+    /// Look at the clock, frame after frame, until `done`.
+    fn frames_until(engine: &mut EngineLoop, app: &VardaApp, fps: u32, done: impl Fn(&EngineLoop) -> bool) {
+        let began = Instant::now();
+        while !done(engine) {
+            assert!(began.elapsed() < PATIENCE, "never came");
+            std::thread::sleep(Duration::from_millis(2));
+            engine.check_display_clock(app, fps);
+        }
+    }
+
+    /// Says on which thread it was let go of.
+    struct Teller(std::sync::mpsc::Sender<std::thread::ThreadId>);
+
+    impl Drop for Teller {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+
+    /// A clock that says on which thread it was let go of: what it calls
+    /// goes when the clock does, and the teller with it.
+    fn telling_clock(token: u64) -> (MadeClock, std::sync::mpsc::Receiver<std::thread::ThreadId>) {
+        let (said, where_) = std::sync::mpsc::channel();
+        let teller = Teller(said);
+        let (clock, refreshes) = vsync::DisplayClock::manual(2, 1, 60.0, move || {
+            let _ = &teller;
+        });
+        drop(refreshes);
+        (MadeClock { token, clock }, where_)
+    }
+
+    /// A clock made asks for no frame until the loop takes it, and from
+    /// its next refresh on does; put aside it asks for nothing more at
+    /// once — though its link is only stopped when the maker's thread
+    /// comes to it, which while the screens change may be a while.
+    #[test]
+    fn a_clock_asks_for_frames_only_while_the_loop_has_it() {
+        let Some(app) = engine() else {
+            return;
+        };
+        let signal = Arc::new(Signal::default());
+        let (mut engine, _held) = held_loop(&app, &signal, |_| ClockFound::Timer);
+        let mut seen = 0;
+        let (made, refreshes) = made_clock(&signal, 7);
+        refreshes.refresh();
+        assert!(!asked(&signal, &mut seen), "asked before the loop took it");
+
+        take(&mut engine, made);
+        assert!(!asked(&signal, &mut seen), "asked by a refresh from before");
+        refreshes.refresh();
+        assert!(asked(&signal, &mut seen), "taken, and asks for nothing");
+
+        // The maker is held: the clock put aside waits to be stopped.
+        assert!(engine.clock_maker.ask(ClockAsk {
+            monitor: None,
+            target_fps: 60,
+            have: None,
+            look: engine.clock_look,
+        }));
+        engine.put_clock_aside();
+        assert!(engine.display_clock.is_none());
+        refreshes.refresh();
+        assert!(!asked(&signal, &mut seen), "put aside, it went on asking");
+    }
+
+    /// What the maker found at a look before — the rate of frames or a
+    /// screen's mode has changed since — is not gone by: a clock made then
+    /// is not taken, and is let go of on the maker's thread.
+    #[test]
+    fn a_clock_made_at_a_look_before_is_not_taken() {
+        let Some(app) = engine() else {
+            return;
+        };
+        let signal = Arc::new(Signal::default());
+        let (mut engine, _held) = held_loop(&app, &signal, |_| ClockFound::Timer);
+        let (made, where_) = telling_clock(7);
+        engine.clock_look = 5;
+        engine.clock_reported = Some((None, 0, 60));
+        engine.take_clock(ClockMade {
+            look: 4,
+            found: ClockFound::Another(Some(made)),
+        });
+        assert!(engine.display_clock.is_none());
+        assert_eq!(engine.clock_reported, Some((None, 0, 60)), "told of it");
+        let on = where_.recv_timeout(PATIENCE).expect("let go of");
+        assert_ne!(on, std::thread::current().id());
+    }
+
+    /// Another rate of frames: the clock in hand, which asks for them at
+    /// the old rate, is put aside at once — the maker still busy with the
+    /// look before. That look, not asked, stays due; what the maker then
+    /// says for the old rate is not gone by, and the new rate is asked.
+    #[test]
+    fn another_rate_of_frames_puts_the_clock_aside_at_once() {
+        let Some(app) = engine() else {
+            return;
+        };
+        let signal = Arc::new(Signal::default());
+        let (mut engine, let_through) = held_loop(&app, &signal, |_| ClockFound::Timer);
+        let mut seen = 0;
+        engine.check_display_clock(&app, 60);
+        assert_eq!(engine.clock_checked_for, 60, "the first look, asked");
+        let (made, refreshes) = made_clock(&signal, 7);
+        take(&mut engine, made);
+        refreshes.refresh();
+        assert!(asked(&signal, &mut seen));
+
+        engine.check_display_clock(&app, 30);
+        assert!(engine.display_clock.is_none(), "kept, at the old rate");
+        refreshes.refresh();
+        assert!(!asked(&signal, &mut seen), "asked for frames at the old rate");
+        assert_eq!(engine.clock_checked_for, 60, "looked at, with the maker busy");
+
+        // Back to 60 before the maker has answered: the look is due at
+        // once, not when its two seconds are up.
+        engine.check_display_clock(&app, 60);
+        assert!(engine.clock_checked.is_none(), "the look waits its two seconds");
+
+        // The first look answered ("the timer"): not gone by — the clock
+        // taken since would be put aside by it — and the look now asked.
+        let (made, refreshes) = made_clock(&signal, 8);
+        take(&mut engine, made);
+        let_through.send(()).unwrap();
+        frames_until(&mut engine, &app, 60, |engine| engine.clock_checked.is_some());
+        assert!(engine.display_clock.is_some(), "put aside by a look from before");
+        refreshes.refresh();
+        assert!(asked(&signal, &mut seen));
+    }
+
+    /// A screen's mode changed: the clock in hand goes on asking for
+    /// frames while the maker looks, and found to be the one wanted still
+    /// it is kept — by a look made since the change, not by one from
+    /// before it.
+    #[test]
+    fn a_clock_in_doubt_asks_on_while_the_maker_looks() {
+        let Some(app) = engine() else {
+            return;
+        };
+        let signal = Arc::new(Signal::default());
+        let (mut engine, let_through) = held_loop(&app, &signal, |_| ClockFound::AsItIs);
+        let mut seen = 0;
+        looked(&mut engine, 60);
+        let (made, refreshes) = made_clock(&signal, 7);
+        take(&mut engine, made);
+
+        engine.doubt_clock();
+        assert!(engine.clock_doubted.is_some());
+        // (In doubt since "just now", however long this test is kept
+        // waiting.)
+        engine.clock_doubted = Some(Instant::now() + Duration::from_secs(3600));
+        engine.check_display_clock(&app, 60);
+        assert!(engine.clock_checked.is_some(), "not looked at, at once");
+        refreshes.refresh();
+        assert!(asked(&signal, &mut seen), "put aside at once");
+
+        // The mode changes once more, the maker still at that look: what
+        // it then says ("as it is") is of before this change, and the
+        // doubt stays until the look after it.
+        engine.doubt_clock();
+        let_through.send(()).unwrap();
+        frames_until(&mut engine, &app, 60, |engine| engine.clock_checked.is_some());
+        assert!(engine.clock_doubted.is_some(), "out of doubt by a look from before");
+
+        let_through.send(()).unwrap();
+        frames_until(&mut engine, &app, 60, |engine| engine.clock_doubted.is_none());
+        assert!(engine.display_clock.is_some());
+        refreshes.refresh();
+        assert!(asked(&signal, &mut seen));
+    }
+
+    /// In doubt for as long as a stopped clock is waited for — the maker
+    /// kept waiting by macOS — the clock is put aside: the timer has the
+    /// frames. What the maker then says of the clock that was ("as it
+    /// is") is not gone by; asked anew, it makes another, which is taken.
+    #[test]
+    fn a_clock_in_doubt_for_long_gives_way_to_the_timer_and_is_made_anew() {
+        let Some(app) = engine() else {
+            return;
+        };
+        let signal = Arc::new(Signal::default());
+        let (handles, handed) = std::sync::mpsc::channel();
+        let makers = Arc::clone(&signal);
+        // The first answer is of the clock that was; the one after is
+        // another clock.
+        let (mut engine, let_through) = held_loop(&app, &signal, move |look| {
+            if look < 2 {
+                return ClockFound::AsItIs;
+            }
+            let (made, refreshes) = made_clock(&makers, 8);
+            let _ = handles.send(refreshes);
+            ClockFound::Another(Some(made))
+        });
+        let mut seen = 0;
+        looked(&mut engine, 60);
+        let (made, refreshes) = made_clock(&signal, 7);
+        take(&mut engine, made);
+
+        engine.doubt_clock();
+        engine.clock_doubted = Some(Instant::now() + Duration::from_secs(3600));
+        engine.check_display_clock(&app, 60);
+        assert_eq!(engine.clock_look, 1);
+        assert!(engine.display_clock.is_some());
+
+        // In doubt for as long as a stopped clock is waited for.
+        engine.clock_doubted = Instant::now().checked_sub(vsync::STOPPED);
+        assert!(engine.clock_doubted.is_some());
+        engine.check_display_clock(&app, 60);
+        assert!(engine.display_clock.is_none(), "kept, in doubt");
+        refreshes.refresh();
+        assert!(!asked(&signal, &mut seen), "still asking, in doubt");
+        assert!(engine.clock_checked.is_none(), "looked at, with the maker busy");
+
+        // "As it is", of the clock put aside: not gone by. Asked anew.
+        let_through.send(()).unwrap();
+        frames_until(&mut engine, &app, 60, |engine| engine.clock_checked.is_some());
+        assert!(engine.display_clock.is_none());
+        assert!(engine.clock_doubted.is_none());
+
+        let_through.send(()).unwrap();
+        frames_until(&mut engine, &app, 60, |engine| engine.display_clock.is_some());
+        let anew = handed.recv_timeout(PATIENCE).expect("another clock made");
+        refreshes.refresh();
+        assert!(!asked(&signal, &mut seen), "the clock put aside asks again");
+        anew.refresh();
+        assert!(asked(&signal, &mut seen));
+    }
+
+    /// Quitting, the clock in hand is stopped on the maker's thread — not
+    /// on the one that quits, which would wait for macOS.
+    #[test]
+    fn quitting_the_clock_in_hand_is_let_go_of_on_the_makers_thread() {
+        let Some(app) = engine() else {
+            return;
+        };
+        let signal = Arc::new(Signal::default());
+        let mut engine = EngineLoop::new(
+            Arc::clone(&signal),
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            app.gpu_context().clone(),
+            Box::new(|| {}),
+        );
+        let (made, where_) = telling_clock(7);
+        take(&mut engine, made);
+        drop(engine);
+        let on = where_.recv_timeout(PATIENCE).expect("let go of");
+        assert_ne!(on, std::thread::current().id());
+    }
+
     #[test]
     fn a_tick_wakes_the_waiting_engine_thread_and_merged_ones_are_counted() {
         let signal = Signal::default();
@@ -1082,8 +1652,9 @@ mod tests {
             signal.wait_tick(&mut seen, Duration::from_millis(5)),
             Woken::TimedOut
         );
-        signal.tick();
-        signal.tick();
+        signal.follow(1);
+        signal.tick_of(1);
+        signal.tick_of(1);
         assert_eq!(
             signal.wait_tick(&mut seen, Duration::from_millis(5)),
             Woken::Ticks(2)

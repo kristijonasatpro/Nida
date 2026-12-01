@@ -1012,3 +1012,35 @@ fn twenty_decks_in_one_pass_keep_their_own_params() {
     assert_eq!(merged_passes, 1);
     assert!(merged == apart, "the same picture, bit for bit");
 }
+
+/// A layer waiting for its clip's end has the count of the clip's ends from
+/// the moment it began to play, and at every look since: an end is found by
+/// the count having moved on since the last look — once — and a look that
+/// follows none, or none for a long while, only takes the count.
+#[test]
+fn a_clips_end_is_found_by_the_count_having_moved_on() {
+    let began = std::time::Instant::now();
+    let after = |secs: f64| began + std::time::Duration::from_secs_f64(secs);
+    let mut transition = DeckAutoTransition::new();
+    transition.begin_playing(Some(3), began);
+    assert!(matches!(transition.phase, DeckTransitionPhase::Playing { .. }));
+    let look = |transition: &mut DeckAutoTransition, ends, secs| {
+        super::clip_ended(&mut transition.clip_ends, ends, after(secs))
+    };
+    assert!(!look(&mut transition, Some(3), 0.02), "no end since it began");
+    assert!(look(&mut transition, Some(4), 0.04), "an end since the last look");
+    assert!(!look(&mut transition, Some(4), 0.06), "found once");
+    assert!(look(&mut transition, Some(5), 4.9), "a look that came late finds it still");
+    transition.begin_playing(Some(5), after(5.0));
+    assert!(
+        look(&mut transition, Some(6), 5.02),
+        "an end between its beginning and its first look"
+    );
+    // Not looked at for a long while: the ends of that time are not its.
+    assert!(!look(&mut transition, Some(9), 11.0), "a look after a long while takes the count");
+    assert!(look(&mut transition, Some(10), 11.02), "and the next finds an end");
+    assert!(!look(&mut transition, None, 11.04), "no clip to look at");
+    assert!(!look(&mut transition, Some(11), 11.06), "a look that follows none takes the count");
+    transition.begin_playing(None, after(12.0));
+    assert!(!look(&mut transition, Some(11), 12.02), "begun with no clip to count");
+}

@@ -1,4 +1,7 @@
 use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use wgpu::util::DeviceExt;
 
 /// ISF shader uniforms (automatic variables)
@@ -76,22 +79,154 @@ pub struct UnifiedPipeline {
     pub surface_format: wgpu::TextureFormat,
 }
 
-impl UnifiedPipeline {
-    /// Create a unified pipeline from SPIR-V bytecode.
-    ///
-    /// - `has_input_image`: true for filters (binding for inputImage texture)
-    /// - `num_pass_buffers`: number of persistent/pass buffer textures
-    /// - `num_imported_textures`: number of ISF IMPORTED image textures
-    /// - `num_preprocessor_textures`: number of preprocessor texture bindings
-    /// - `surface_format`: target texture format — always `COLOR_PATH_FORMAT`
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the SPIR-V fails to parse, fails naga validation, or
-    /// cannot be transpiled to WGSL.
+/// What of a shader's pipeline is the same wherever the shader is used:
+/// what the GPU compiles. Making it is what adding an effect or an input
+/// costs — tens of milliseconds on the thread that asked, the show waiting
+/// when that is the show's.
+#[derive(Clone)]
+struct Compiled {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    /// The binding index where user params live
+    user_params_binding: u32,
+}
+
+/// What a pipeline is compiled from: of the same, the same pipeline.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Recipe {
+    spirv: Arc<[u32]>,
+    format: wgpu::TextureFormat,
+    has_input_image: bool,
+    pass_buffers: usize,
+    imported_textures: usize,
+    preprocessor_textures: usize,
+}
+
+/// The pipelines compiled so far on a device, kept to be used again (see
+/// [`UnifiedPipeline::kept`]). Crop and Transform are on every layer, and a
+/// frame or an effect is on many: each is compiled the first time it is
+/// used, and every use after that takes the pipeline from here — its own
+/// buffers and bind groups, which are what differs between two uses, made
+/// for it as before.
+#[derive(Default)]
+pub struct CompiledPipelines {
+    kept: Mutex<HashMap<Recipe, Compiled>>,
+    compiled: AtomicUsize,
+}
+
+/// More kept than any show's shaders come to — a shader edited over and
+/// over while Nida runs: begun again, rather than grown without end.
+const MOST_KEPT: usize = 1024;
+
+/// Compiling ahead stops at this many kept: the rest of the room is the
+/// show's, and what was compiled ahead is not let go of to make it.
+const MOST_AHEAD: usize = MOST_KEPT / 2;
+
+impl CompiledPipelines {
+    /// How many pipelines have been compiled: not found here, and made.
+    pub fn compiled(&self) -> usize {
+        self.compiled.load(Ordering::Relaxed)
+    }
+
+    /// Keep `compiled` for `recipe`, compiled ahead — when there is still
+    /// room to compile ahead in, and no other has kept one for the recipe
+    /// meanwhile: nothing kept is let go of for it, as [`Self::keep`] lets
+    /// go of all when the show's own use fills the room. Says whether it
+    /// was kept.
+    fn keep_ahead(&self, recipe: Recipe, compiled: Compiled) -> bool {
+        let not_kept = {
+            let mut kept = self.kept();
+            if kept.len() < MOST_AHEAD && !kept.contains_key(&recipe) {
+                kept.insert(recipe, compiled);
+                None
+            } else {
+                Some(compiled)
+            }
+        };
+        // Given back to the GPU once the lock is let go of.
+        not_kept.is_none()
+    }
+
+    /// Whether one more may be compiled ahead (see
+    /// [`UnifiedPipeline::compile_ahead`]).
+    pub fn room_ahead(&self) -> bool {
+        self.kept().len() < MOST_AHEAD
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, HashMap<Recipe, Compiled>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep `compiled` for `recipe`. What that lets go of — all that was
+    /// kept, when there is no room for one more; another's pipeline for
+    /// the same recipe, compiled at the same moment — is let go of once
+    /// the lock is: giving a pipeline back to the GPU is not held against
+    /// a thread that only wants to take one.
+    fn keep(&self, recipe: Recipe, compiled: Compiled) {
+        let let_go = {
+            let mut kept = self.kept();
+            let all = if kept.len() >= MOST_KEPT && !kept.contains_key(&recipe) {
+                std::mem::take(&mut *kept)
+            } else {
+                HashMap::new()
+            };
+            (all, kept.insert(recipe, compiled))
+        };
+        drop(let_go);
+    }
+}
+
+impl Compiled {
+    /// As [`Self::new`], and an error when the GPU would not have it. Its
+    /// errors on this thread while the pipeline is made are taken here —
+    /// wgpu's error scopes are each thread's own — rather than left to the
+    /// device's handler: a pipeline that is none is never handed on to be
+    /// drawn with, nor kept to be handed on again.
     // Pipeline construction takes many distinct GPU descriptors; no shared invariant to bundle.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    fn checked(
+        device: &wgpu::Device,
+        spirv: &[u32],
+        surface_format: wgpu::TextureFormat,
+        has_input_image: bool,
+        num_pass_buffers: usize,
+        num_imported_textures: usize,
+        num_preprocessor_textures: usize,
+    ) -> Result<Self> {
+        let scopes = [
+            wgpu::ErrorFilter::Validation,
+            wgpu::ErrorFilter::OutOfMemory,
+            wgpu::ErrorFilter::Internal,
+        ]
+        .map(|errors| device.push_error_scope(errors));
+        let compiled = Self::new(
+            device,
+            spirv,
+            surface_format,
+            has_input_image,
+            num_pass_buffers,
+            num_imported_textures,
+            num_preprocessor_textures,
+        );
+        let mut refused = None;
+        // Popped in the reverse of the order they were pushed in.
+        for scope in scopes.into_iter().rev() {
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                refused.get_or_insert(error);
+            }
+        }
+        let compiled = compiled?;
+        match refused {
+            Some(error) => Err(anyhow::anyhow!(
+                "The GPU would not have the shader's pipeline: {error}"
+            )),
+            None => Ok(compiled),
+        }
+    }
+
+    // Pipeline construction takes many distinct GPU descriptors; no shared invariant to bundle.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
         device: &wgpu::Device,
         spirv: &[u32],
         surface_format: wgpu::TextureFormat,
@@ -117,14 +252,6 @@ impl UnifiedPipeline {
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ISF Unified Shader Module"),
             source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        });
-
-        // Create uniform buffer
-        let uniforms = ISFUniforms::default();
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ISF Uniform Buffer"),
-            contents: bytemuck::cast_slice(&[uniforms]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
         let has_textures = has_input_image
@@ -156,30 +283,15 @@ impl UnifiedPipeline {
         // Always filtering: Rgba16Float is a filterable format, so pass buffers no
         // longer force NonFiltering/Nearest on every input the way Rgba32Float did.
         // Multipass shaders keep bilinear filtering. See spec/unified-color-pipeline.md.
-        let sampler = if has_textures {
-            let sampler_type = wgpu::SamplerBindingType::Filtering;
+        if has_textures {
             layout_entries.push(wgpu::BindGroupLayoutEntry {
                 binding: next_binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(sampler_type),
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             });
             next_binding += 1;
-
-            let filter_mode = wgpu::FilterMode::Linear;
-            Some(device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("ISF Sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: filter_mode,
-                min_filter: filter_mode,
-                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-                ..Default::default()
-            }))
-        } else {
-            None
-        };
+        }
 
         // Input image texture (for filters).
         //
@@ -265,15 +377,6 @@ impl UnifiedPipeline {
             entries: &layout_entries,
         });
 
-        // Default user params buffer
-        let default_user_params = [0u8; 256];
-        let default_user_params_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Default User Params Buffer"),
-                contents: &default_user_params,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-
         // Pipeline layout
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ISF Unified Pipeline Layout"),
@@ -335,6 +438,225 @@ impl UnifiedPipeline {
         Ok(Self {
             pipeline,
             bind_group_layout,
+            user_params_binding,
+        })
+    }
+}
+
+impl UnifiedPipeline {
+    /// Create a unified pipeline from SPIR-V bytecode, compiled here and
+    /// now. [`Self::kept`] is the one to use where a `GpuContext` is at
+    /// hand: it compiles a shader once.
+    ///
+    /// - `has_input_image`: true for filters (binding for inputImage texture)
+    /// - `num_pass_buffers`: number of persistent/pass buffer textures
+    /// - `num_imported_textures`: number of ISF IMPORTED image textures
+    /// - `num_preprocessor_textures`: number of preprocessor texture bindings
+    /// - `surface_format`: target texture format — always `COLOR_PATH_FORMAT`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SPIR-V fails to parse, fails naga validation, or
+    /// cannot be transpiled to WGSL — or if the GPU will not have the
+    /// pipeline made of it.
+    // Pipeline construction takes many distinct GPU descriptors; no shared invariant to bundle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        device: &wgpu::Device,
+        spirv: &[u32],
+        surface_format: wgpu::TextureFormat,
+        has_input_image: bool,
+        num_pass_buffers: usize,
+        num_imported_textures: usize,
+        num_preprocessor_textures: usize,
+    ) -> Result<Self> {
+        let compiled = Compiled::checked(
+            device,
+            spirv,
+            surface_format,
+            has_input_image,
+            num_pass_buffers,
+            num_imported_textures,
+            num_preprocessor_textures,
+        )?;
+        Ok(Self::of(
+            device,
+            compiled,
+            surface_format,
+            has_input_image,
+            num_pass_buffers,
+            num_imported_textures,
+            num_preprocessor_textures,
+        ))
+    }
+
+    /// As [`Self::new`], the compiled part taken from those kept for
+    /// `context`'s device when this shader has been used on it before — for
+    /// the same format, with as many textures of each kind — and compiled
+    /// and kept when it has not. One the GPU would not have is an error,
+    /// and not kept: the next use compiles it again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    // Pipeline construction takes many distinct GPU descriptors; no shared invariant to bundle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kept(
+        context: &super::context::GpuContext,
+        spirv: &[u32],
+        surface_format: wgpu::TextureFormat,
+        has_input_image: bool,
+        num_pass_buffers: usize,
+        num_imported_textures: usize,
+        num_preprocessor_textures: usize,
+    ) -> Result<Self> {
+        let recipe = Recipe {
+            spirv: spirv.into(),
+            format: surface_format,
+            has_input_image,
+            pass_buffers: num_pass_buffers,
+            imported_textures: num_imported_textures,
+            preprocessor_textures: num_preprocessor_textures,
+        };
+        let pipelines = &context.pipelines;
+        // Not held while compiling: two threads may compile the same shader
+        // at once — a show's inputs are loaded on several — and either's
+        // pipeline will do.
+        let found = pipelines.kept().get(&recipe).cloned();
+        let compiled = if let Some(compiled) = found {
+            compiled
+        } else {
+            pipelines.compiled.fetch_add(1, Ordering::Relaxed);
+            let compiled = Compiled::checked(
+                &context.device,
+                spirv,
+                surface_format,
+                has_input_image,
+                num_pass_buffers,
+                num_imported_textures,
+                num_preprocessor_textures,
+            )?;
+            pipelines.keep(recipe, compiled.clone());
+            compiled
+        };
+        Ok(Self::of(
+            &context.device,
+            compiled,
+            surface_format,
+            has_input_image,
+            num_pass_buffers,
+            num_imported_textures,
+            num_preprocessor_textures,
+        ))
+    }
+
+    /// Compile ahead what [`Self::kept`] will ask for with the same of
+    /// everything, and keep it: the pipeline alone — no buffers, no
+    /// sampler, nothing uploaded — so that the first use of the shader
+    /// finds it there. For a thread that is not the show's (see
+    /// `deck::warm`). Says whether it was compiled now: not, when it was
+    /// there already, or there is no more room to compile ahead in.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`]: a pipeline the GPU will not have is an error here,
+    /// taken on this thread, and not kept — nothing of it reaches what the
+    /// show is drawing meanwhile.
+    // Pipeline construction takes many distinct GPU descriptors; no shared invariant to bundle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_ahead(
+        context: &super::context::GpuContext,
+        spirv: &[u32],
+        surface_format: wgpu::TextureFormat,
+        has_input_image: bool,
+        num_pass_buffers: usize,
+        num_imported_textures: usize,
+        num_preprocessor_textures: usize,
+    ) -> Result<bool> {
+        let recipe = Recipe {
+            spirv: spirv.into(),
+            format: surface_format,
+            has_input_image,
+            pass_buffers: num_pass_buffers,
+            imported_textures: num_imported_textures,
+            preprocessor_textures: num_preprocessor_textures,
+        };
+        let pipelines = &context.pipelines;
+        if pipelines.kept().contains_key(&recipe) || !pipelines.room_ahead() {
+            return Ok(false);
+        }
+        pipelines.compiled.fetch_add(1, Ordering::Relaxed);
+        let compiled = Compiled::checked(
+            &context.device,
+            spirv,
+            surface_format,
+            has_input_image,
+            num_pass_buffers,
+            num_imported_textures,
+            num_preprocessor_textures,
+        )?;
+        Ok(pipelines.keep_ahead(recipe, compiled))
+    }
+
+    /// A pipeline of `compiled` and what is one use's own: its uniforms,
+    /// its sampler, its default user params.
+    // The parts are distinct GPU resources; no shared invariant to bundle.
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        device: &wgpu::Device,
+        compiled: Compiled,
+        surface_format: wgpu::TextureFormat,
+        has_input_image: bool,
+        num_pass_buffers: usize,
+        num_imported_textures: usize,
+        num_preprocessor_textures: usize,
+    ) -> Self {
+        // Create uniform buffer
+        let uniforms = ISFUniforms::default();
+        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ISF Uniform Buffer"),
+            contents: bytemuck::cast_slice(&[uniforms]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let has_textures = has_input_image
+            || num_pass_buffers > 0
+            || num_imported_textures > 0
+            || num_preprocessor_textures > 0;
+
+        // Sampler — present when the shader has textures; filtering, as the
+        // layout says (see `Compiled::new`).
+        let sampler = has_textures.then(|| {
+            let filter_mode = wgpu::FilterMode::Linear;
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("ISF Sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: filter_mode,
+                min_filter: filter_mode,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                ..Default::default()
+            })
+        });
+
+        // Default user params buffer
+        let default_user_params = [0u8; 256];
+        let default_user_params_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Default User Params Buffer"),
+                contents: &default_user_params,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let Compiled {
+            pipeline,
+            bind_group_layout,
+            user_params_binding,
+        } = compiled;
+        Self {
+            pipeline,
+            bind_group_layout,
             uniform_buffer,
             sampler,
             has_input_image,
@@ -344,7 +666,7 @@ impl UnifiedPipeline {
             default_user_params_buffer,
             user_params_binding,
             surface_format,
-        })
+        }
     }
 
     /// Create a bind group for rendering.

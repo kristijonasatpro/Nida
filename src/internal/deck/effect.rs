@@ -23,6 +23,29 @@ impl Effect {
         Self::new_with_format(context, shader, context.compositing_format)
     }
 
+    /// Compile ahead the pipeline [`Self::new`] will ask for `shader` as an
+    /// effect's — the pipeline alone: no buffers, no pass textures, no
+    /// picture read (see `UnifiedPipeline::compile_ahead`, which says what
+    /// comes back).
+    ///
+    /// # Errors
+    ///
+    /// When the shader cannot be compiled, or the GPU will not have it.
+    pub fn compile_ahead(context: &GpuContext, shader: &ISFShader) -> Result<bool> {
+        let spirv = compile_glsl_to_spirv(&shader.fragment_source, &shader.name())
+            .context("Failed to compile filter shader to SPIR-V")?;
+        let passes = shader.metadata.passes.iter().flatten();
+        UnifiedPipeline::compile_ahead(
+            context,
+            &spirv,
+            context.compositing_format,
+            true,
+            passes.filter(|pass| pass.target.is_some()).count(),
+            super::source::imported_ahead(&shader.metadata, shader.file_path.as_deref())?,
+            shader.metadata.preprocessors.len(),
+        )
+    }
+
     /// Create a new effect with a specific target format
     ///
     /// # Errors
@@ -42,7 +65,7 @@ impl Effect {
 
         // Load ISF IMPORTED images
         let imported_textures =
-            load_imported_textures(&shader.metadata, shader.file_path.as_deref(), context);
+            load_imported_textures(&shader.metadata, shader.file_path.as_deref(), context)?;
 
         // Create preprocessor texture slots from ISF PREPROCESSORS declarations
         let preprocessor_textures: Vec<crate::deck::PreprocessorSlot> = shader
@@ -78,8 +101,8 @@ impl Effect {
             })
             .collect();
 
-        let pipeline = UnifiedPipeline::new(
-            &context.device,
+        let pipeline = UnifiedPipeline::kept(
+            context,
             &spirv,
             target_format,
             true, // has_input_image — it's a filter
@@ -100,8 +123,18 @@ impl Effect {
                 None => continue,
             };
 
-            let pass_width = Deck::parse_size_expression(pass.width.as_deref(), width);
-            let pass_height = Deck::parse_size_expression(pass.height.as_deref(), height);
+            // A target that is the effect's input as code values is one
+            // texture, a single clear texel till it is wanted and then the
+            // input's size (see `copy_input_as_coded`).
+            let coded_input = pass.coded_input == Some(true);
+            let (pass_width, pass_height) = if coded_input {
+                (1, 1)
+            } else {
+                (
+                    Deck::parse_size_expression(pass.width.as_deref(), width),
+                    Deck::parse_size_expression(pass.height.as_deref(), height),
+                )
+            };
             let is_persistent = pass.persistent.unwrap_or(false);
 
             // Pass buffers follow the effect's own target format so a deck,
@@ -129,7 +162,11 @@ impl Effect {
             // Double-buffered whether persistent or not — see the note in
             // source.rs: a single-textured pass target aliases COLOR_TARGET with
             // RESOURCE in its own pass and wgpu rejects it.
-            let (tex_b, view_b) = {
+            let (tex_b, view_b) = if coded_input {
+                // (Never bound in the pass that writes it: that pass is the
+                // engine's own.)
+                (None, None)
+            } else {
                 let tex = context.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some(&format!("Effect Pass Buffer B: {target_name}")),
                     size: wgpu::Extent3d {
@@ -194,6 +231,25 @@ impl Effect {
         let uuid = crate::deck::generate_short_uuid();
         let param_prefix = format!("fx_{uuid}");
         let pointwise = shader.is_pointwise();
+        // What draws a `CODED_INPUT` target is taken with the effect (the
+        // device's one, compiled for the first such effect), not in the
+        // frame its settings first want it.
+        let coded_copy = passes
+            .iter()
+            .any(|pass| pass.coded_input == Some(true))
+            .then(|| context.layer_copy(target_format))
+            .flatten();
+        let bundled_transform = is_bundled_transform(&shader);
+        let bundled_crop = is_bundled_crop(&shader);
+        if matches!(shader.name().as_str(), "crop" | "transform") && !bundled_transform && !bundled_crop {
+            log::warn!(
+                "[SHADERS] {name}.fs in use ({path}) is not the one this Nida was built with: it is \
+                 run as it is written (one sample a pixel), never left out at rest or done by the \
+                 pass that draws the picture",
+                name = shader.name(),
+                path = shader.file_path.as_deref().unwrap_or("no file")
+            );
+        }
 
         Ok(Self {
             uuid,
@@ -212,10 +268,16 @@ impl Effect {
             pass_uniform_buffers,
             runs: 0,
             pointwise,
+            bundled_transform,
+            bundled_crop,
+            coded_copy,
+            coded_input: crate::deck::coded_input_said(),
+            on_layer: false,
             mask: None,
             mask_pass: None,
             show_path: None,
             offline: None,
+            carried: std::collections::BTreeSet::new(),
         })
     }
 
@@ -275,8 +337,10 @@ impl Effect {
 
     /// Whether this is crop or transform with nothing modulating it: a pure
     /// function of its settings, so its output only changes when they do.
+    /// Nida's own two only: a workspace's shader of either name may do
+    /// anything — tint the picture at rest, move as time goes.
     pub fn is_static_framing(&self, modulation: &crate::modulation::ModulationEngine) -> bool {
-        matches!(self.shader.name().as_str(), "crop" | "transform")
+        (self.bundled_crop || self.bundled_transform)
             && !self.is_modulated(modulation)
             && self.mask.is_none()
     }
@@ -388,7 +452,7 @@ impl Effect {
         &self,
         modulation: &crate::modulation::ModulationEngine,
     ) -> Option<([f32; 2], [f32; 2], f32, bool)> {
-        if self.shader.name() != "transform" || self.is_modulated(modulation) {
+        if !self.bundled_transform || self.is_modulated(modulation) {
             return None;
         }
         let scale = self.float("scale")?;
@@ -429,7 +493,7 @@ impl Effect {
         &self,
         modulation: &crate::modulation::ModulationEngine,
     ) -> Option<crate::renderer::placed_picture::Crop> {
-        if self.shader.name() != "crop" || self.is_modulated(modulation) || self.mask.is_some() {
+        if !self.bundled_crop || self.is_modulated(modulation) || self.mask.is_some() {
             return None;
         }
         if self.float("invert_crop")? > 0.5 {
@@ -480,7 +544,7 @@ impl Effect {
             return None;
         }
         if self.shader.name() == "crop" {
-            if self.is_modulated(modulation) || self.float("invert_crop")? > 0.5 {
+            if !self.bundled_crop || self.is_modulated(modulation) || self.float("invert_crop")? > 0.5 {
                 return None;
             }
             // Past the feather, and inside the rounded corners. A circle's
@@ -528,18 +592,26 @@ impl Effect {
         if within.is_empty() {
             return Some(within);
         }
-        *fringe = *fringe * scale[0].max(scale[1]) + 1.0;
+        // A sample of the picture is solid only where the pixels it lies
+        // between both are: an edge soft or clear in the picture reaches a
+        // pixel of the PICTURE further in, which is as many pixels here as
+        // the picture is drawn bigger. (One pixel here was allowed whatever
+        // the scale: zoomed in five times, what lay under the picture's
+        // soft edge was not drawn at all.)
+        *fringe = (*fringe + 1.0) * scale[0].max(scale[1]) + 1.0;
         Some(Area::around(within.corners().map(place)))
     }
 
     /// The parts of its input this effect reads to put out `areas` (UV) —
     /// the same for a pointwise filter, moved back through a transform on
-    /// a frame `aspect` wide per unit high — or `None` when it may read
-    /// anywhere.
+    /// a frame `aspect` wide per unit high, `size` in pixels, and as far
+    /// round as its filter reaches (see [`transform_reach`]) — or `None`
+    /// when it may read anywhere.
     pub(crate) fn input_needed(
         &self,
         areas: &[crate::renderer::region::Area],
         aspect: f32,
+        size: (u32, u32),
         modulation: &crate::modulation::ModulationEngine,
     ) -> Option<Vec<crate::renderer::region::Area>> {
         use crate::renderer::region::Area;
@@ -566,11 +638,18 @@ impl Effect {
                 mirrored(d[1] / scale[1] + 0.5, 1),
             ]
         };
+        let reach = transform_reach(scale);
+        #[allow(clippy::cast_precision_loss)]
+        let (dx, dy) = (reach / size.0.max(1) as f32, reach / size.1.max(1) as f32);
         Some(
             areas
                 .iter()
                 .filter(|area| !area.is_empty())
-                .map(|area| Area::around(area.corners().map(back)).intersect(&Area::FRAME))
+                .map(|area| {
+                    Area::around(area.corners().map(back))
+                        .shrunk(-dx, -dy)
+                        .intersect(&Area::FRAME)
+                })
                 .filter(|area| !area.is_empty())
                 .collect(),
         )
@@ -717,6 +796,72 @@ impl Effect {
         Ok(())
     }
 
+    /// Whether this is one of Nida's frames with nothing moving it — no
+    /// modulation, no mask — and how much of its layer's box its window
+    /// then is: its Size, where the window keeps the box's shape; 1 where
+    /// it is another shape, whose place no rectangle says better than the
+    /// box itself. A frame sits round what its layer shows and leaves it
+    /// where it was — what a Merge needs to know to move a framed layer
+    /// (see `mixer::main_transition::layer_rect`), which it took for a layer
+    /// that might be anywhere and only faded.
+    ///
+    /// One of Nida's: named frame_…, with the picture's copy among its
+    /// passes (`CODED_INPUT`) and a Size and a Shape among its settings.
+    pub(crate) fn frame_window(&self, modulation: &crate::modulation::ModulationEngine) -> Option<f32> {
+        use crate::params::ParamValue;
+        if !self.shader.name().starts_with("frame_")
+            || !self.passes.iter().any(|pass| pass.coded_input == Some(true))
+            || self.mask.is_some()
+            || self.is_modulated(modulation)
+        {
+            return None;
+        }
+        let Some(ParamValue::Float(window)) = self.params.values.get("window") else {
+            return None;
+        };
+        let Some(ParamValue::Long(shape)) = self.params.values.get("shape") else {
+            return None;
+        };
+        Some(if *shape == 0 { window.clamp(0.0, 1.0) } else { 1.0 })
+    }
+
+    /// Whether a pass is wanted at the effect's settings: not, where every
+    /// setting its `SKIPPED_AT` names has the value given there and nothing
+    /// modulates one of them (it may be anywhere any frame). A pass that
+    /// names none always is.
+    fn pass_wanted(
+        &self,
+        pass_idx: usize,
+        modulation: Option<&crate::modulation::ModulationEngine>,
+    ) -> bool {
+        use crate::params::ParamValue;
+        let Some(plain) = self.passes[pass_idx].skipped_at.as_ref() else {
+            return true;
+        };
+        let moved = |engine: &crate::modulation::ModulationEngine| {
+            engine.assignments.iter().any(|(target, mods)| {
+                !mods.is_empty()
+                    && target
+                        .strip_prefix(self.param_prefix.as_str())
+                        .and_then(|rest| rest.strip_prefix(':'))
+                        .is_some_and(|name| plain.contains_key(name))
+            })
+        };
+        if modulation.is_some_and(moved) {
+            return true;
+        }
+        plain.iter().any(|(name, at)| {
+            let now = match self.params.values.get(name) {
+                Some(ParamValue::Float(value)) => f64::from(*value),
+                Some(ParamValue::Bool(value)) => f64::from(u8::from(*value)),
+                Some(ParamValue::Long(value)) => f64::from(*value),
+                // A setting it does not know: wanted, to be safe.
+                _ => return true,
+            };
+            (now - at).abs() > 1e-6
+        })
+    }
+
     /// The effect's own passes, from `input_view` into `output_view`.
     #[allow(clippy::too_many_arguments)]
     fn apply_passes(
@@ -773,6 +918,26 @@ impl Effect {
                     Some(name) => name.clone(),
                     None => continue, // Final pass handled below
                 };
+
+                if pass.coded_input == Some(true) {
+                    // Not the shader's to draw: the input as code values.
+                    let wanted =
+                        self.coded_input && self.on_layer && self.pass_wanted(pass_idx, modulation);
+                    let in_turn = self.pass_uniform_buffers.get(pass_idx).is_some();
+                    if let Some(buffer) = self.pass_buffers.get_mut(&target_name) {
+                        copy_input_as_coded(
+                            context,
+                            input_view,
+                            buffer,
+                            &mut self.coded_copy,
+                            self.target_format,
+                            wanted,
+                            in_turn,
+                            cmd_buffers,
+                        );
+                    }
+                    continue;
+                }
 
                 let iterations = 1;
 
@@ -971,6 +1136,154 @@ impl Effect {
     }
 }
 
+/// A `CODED_INPUT` target (`buffer`): the effect's input as its code values
+/// (sRGB), each colour weighted by how solid it is, the input's own size —
+/// for the shader to filter with the GPU's own samples where it draws the
+/// picture at another size than it is (a frame, its picture fitted inside
+/// it). A shader's own pass could not make it: an effect's pass targets are
+/// 1920×1080's measure whatever the layer's size, two textures each, and
+/// drawn whether wanted or not.
+///
+/// The input is a layer's picture among its effects: its colour NOT
+/// weighted by how solid it is (the copy weights it; the shader un-weights
+/// what its filter comes to).
+///
+/// One texture: made when first `wanted` and whenever the input's size
+/// changes, and let go while it is not — a single clear texel in its place,
+/// by which the shader knows there is none. `copy` draws it (taken with
+/// the effect; here if there was none then). `in_turn`: it is drawn in its
+/// turn among this frame's draws (see `Effect::apply_passes`), after the
+/// stage whose picture it reads.
+#[allow(clippy::too_many_arguments)]
+fn copy_input_as_coded(
+    context: &GpuContext,
+    input_view: &wgpu::TextureView,
+    buffer: &mut super::PassBuffer,
+    copy: &mut Option<crate::renderer::context::LayerCopy>,
+    format: wgpu::TextureFormat,
+    wanted: bool,
+    in_turn: bool,
+    cmd_buffers: &mut Vec<wgpu::CommandBuffer>,
+) {
+    // What draws the copy, before the target is made its size: could it not
+    // be had (it always can, today), the target stays the single texel and
+    // the shader takes one sample — not a copy the input's size with
+    // nothing drawn in it.
+    if wanted && copy.is_none() {
+        *copy = context.layer_copy(format);
+    }
+    let copy = if wanted {
+        copy.as_ref().and_then(|copy| copy.lock().ok())
+    } else {
+        None
+    };
+    let source = input_view.texture();
+    let size = if copy.is_some() {
+        (source.width(), source.height())
+    } else {
+        (1, 1)
+    };
+    if (buffer.texture_a.width(), buffer.texture_a.height()) != size {
+        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Effect Input As Coded"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        buffer.view_a = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        buffer.texture_a = texture;
+        buffer.read_idx = 0;
+    }
+    let Some(copy) = copy else {
+        return;
+    };
+    let bind = copy.create_bind_group(&context.device, input_view);
+    let mut encoder = context
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Effect Input As Coded Encoder"),
+        });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Effect Input As Coded"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &buffer.view_a,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        copy.render(&mut pass, &bind);
+    }
+    if in_turn {
+        cmd_buffers.push(encoder.finish());
+    } else {
+        context.submit(std::iter::once(encoder.finish()));
+    }
+}
+
+/// The Transform Nida comes with.
+const TRANSFORM: &str = include_str!("../../../shaders/transform.fs");
+
+/// Whether `shader` is that Transform: named so, its lines those very
+/// lines, and its header that header — every setting, default and range.
+/// A workspace's or a user's shader of the same name is used in its place
+/// (see the shader registry), and may do anything; or the same from other
+/// defaults, and "at rest" is said of a shader at its defaults.
+fn is_bundled_transform(shader: &crate::isf::ISFShader) -> bool {
+    shader.name() == "transform" && same_shader(shader, TRANSFORM)
+}
+
+/// Whether `shader` is, lines and header, the shader the file `ours` holds.
+fn same_shader(shader: &crate::isf::ISFShader, ours: &str) -> bool {
+    let Ok(ours) = crate::isf::ISFShader::from_string(ours) else {
+        return false;
+    };
+    let header = |shader: &crate::isf::ISFShader| serde_json::to_value(&shader.metadata).ok();
+    match (header(&ours), header(shader)) {
+        (Some(a), Some(b)) => a == b && ours.fragment_source == shader.fragment_source,
+        _ => false,
+    }
+}
+
+/// The Crop Nida comes with.
+const CROP: &str = include_str!("../../../shaders/crop.fs");
+
+/// Whether `shader` is that Crop, as `is_bundled_transform` for Transform.
+fn is_bundled_crop(shader: &crate::isf::ISFShader) -> bool {
+    shader.name() == "crop" && same_shader(shader, CROP)
+}
+
+/// How many of its input's pixels round a point a Transform reads to draw
+/// the picture at `scale`, by the placing pass's filter (see
+/// `scaled_sample.wgsl`): its bicubic's — two and a half each way — or,
+/// drawn smaller, half the pixels the one drawn covers and one more (four
+/// samples each way at most, each standing for its share of them). One
+/// bilinear sample reached a pixel, which the margin every part is drawn
+/// with covered; a part drawn from too little of its input held what the
+/// frame before left there.
+pub(crate) fn transform_reach(scale: [f32; 2]) -> f32 {
+    let covers = 1.0 / scale[0].min(scale[1]).max(1e-4);
+    (covers / 2.0 + 1.0).max(2.5)
+}
+
 impl PassBuffer {
     /// Get the current read texture view
     pub fn read_view(&self) -> &wgpu::TextureView {
@@ -1000,5 +1313,99 @@ impl PassBuffer {
     /// what the ISF key actually means — not the buffering strategy.
     pub fn swap(&mut self) {
         self.read_idx = 1 - self.read_idx;
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::transform_reach;
+    use crate::renderer::region::Area;
+
+    /// To put out a part of its picture a Transform reads that part of its
+    /// input taken back through its place and scale — and as far round it
+    /// as its filter reaches (`transform_reach`, in pixels of the layer),
+    /// each way, no further than the frame's edge. Nothing is read for a
+    /// part of no size. (No picture tells whether the reach is there: each
+    /// part is drawn with a margin of two pixels, read in its turn, and
+    /// what that takes of the input covers a Transform's filter at every
+    /// scale. This is the reckoning itself.)
+    #[test]
+    fn a_transform_reads_round_the_part_it_puts_out() {
+        let Ok(ctx) = crate::renderer::GpuContext::new_headless() else {
+            return;
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/transform.fs");
+        let shader = crate::isf::ISFShader::from_file(path).expect("the shader");
+        let mut transform = crate::deck::Effect::new(&ctx, shader).expect("an effect");
+        let modulation = crate::modulation::ModulationEngine::new();
+        let (wide, high) = (640_u32, 360_u32);
+        let aspect = wide as f32 / high as f32;
+        let near = |got: &Area, want: [f32; 4]| {
+            [got.x0, got.y0, got.x1, got.y1]
+                .iter()
+                .zip(&want)
+                .all(|(g, w)| (g - w).abs() < 1e-5)
+        };
+        // At half its size in the bottom-right quarter: the part from 0.6
+        // to 0.8 of the frame is the picture's 0.2 to 0.6, and two and a
+        // half pixels more each way.
+        transform.params.set_float("scale", 0.5);
+        transform.params.set_float("pos_x", 0.25);
+        transform.params.set_float("pos_y", 0.25);
+        let part = Area {
+            x0: 0.6,
+            y0: 0.6,
+            x1: 0.8,
+            y1: 0.8,
+        };
+        let needed = transform
+            .input_needed(&[part], aspect, (wide, high), &modulation)
+            .expect("a Transform that moves and scales");
+        let (dx, dy) = (2.5 / wide as f32, 2.5 / high as f32);
+        assert_eq!(needed.len(), 1);
+        assert!(near(&needed[0], [0.2 - dx, 0.2 - dy, 0.6 + dx, 0.6 + dy]), "{:?}", needed[0]);
+        // At a tenth of its size its filter reaches six pixels: the part
+        // from 0.74 to 0.76 is the picture's 0.4 to 0.6.
+        transform.params.set_float("scale", 0.1);
+        let part = Area {
+            x0: 0.74,
+            y0: 0.74,
+            x1: 0.76,
+            y1: 0.76,
+        };
+        let needed = transform
+            .input_needed(&[part], aspect, (wide, high), &modulation)
+            .expect("a Transform that moves and scales");
+        let (dx, dy) = (6.0 / wide as f32, 6.0 / high as f32);
+        assert!(near(&needed[0], [0.4 - dx, 0.4 - dy, 0.6 + dx, 0.6 + dy]), "{:?}", needed[0]);
+        // No further than the frame's edge; and nothing for a part of no size.
+        let all = transform
+            .input_needed(&[Area::FRAME], aspect, (wide, high), &modulation)
+            .expect("a Transform that moves and scales");
+        assert!(near(&all[0], [0.0, 0.0, 1.0, 1.0]), "{:?}", all[0]);
+        let none = Area {
+            x0: 0.5,
+            y0: 0.5,
+            x1: 0.5,
+            y1: 0.7,
+        };
+        let needed = transform
+            .input_needed(&[none], aspect, (wide, high), &modulation)
+            .expect("a Transform that moves and scales");
+        assert!(needed.is_empty(), "{needed:?}");
+    }
+
+    /// At its own size and bigger a Transform reads its bicubic's two and a
+    /// half pixels round a point; drawn smaller, half of what a pixel
+    /// covers and one — by the smaller of its two scales.
+    #[test]
+    fn transform_reads_as_far_as_its_filter_reaches() {
+        assert!((transform_reach([1.0, 1.0]) - 2.5).abs() < 1e-6);
+        assert!((transform_reach([2.0, 2.0]) - 2.5).abs() < 1e-6);
+        assert!((transform_reach([0.5, 0.5]) - 2.5).abs() < 1e-6);
+        assert!((transform_reach([0.25, 0.25]) - 3.0).abs() < 1e-6);
+        assert!((transform_reach([0.1, 0.1]) - 6.0).abs() < 1e-4);
+        assert!((transform_reach([1.0, 0.125]) - 5.0).abs() < 1e-5);
+        assert!(transform_reach([0.0, 1.0]).is_finite());
     }
 }

@@ -372,6 +372,32 @@ fn a_merge_moves_a_tap_into_a_duplicated_channel() {
     assert!(behind[3] < 0.02, "gone from where it was: {behind:?}");
 }
 
+/// `channel` on Main, and frames drawn till it shows something `across` its
+/// middle line: a clip's first frame is some moments in coming — more on a
+/// machine busy with other work — and a take begun before it is there
+/// moves nothing. Twenty seconds at most.
+fn on_main_till_it_shows(app: &mut VardaApp, channel: &str, across: f32) {
+    send_cmd(
+        app,
+        EngineCommand::TakeToMain {
+            source: MainSource::Channel(channel.into()),
+            fade: false,
+        },
+    );
+    let began = std::time::Instant::now();
+    loop {
+        app.render_mixer_frame();
+        let texture = app.mixer_ref().composite_texture();
+        let (w, h) = (texture.width(), texture.height());
+        let pixels = frame_pixels(app.gpu_context(), texture);
+        if at(&pixels, w, h, across, 0.5)[3] > 0.98 {
+            return;
+        }
+        assert!(began.elapsed().as_secs() < 20, "nothing of it shows in twenty seconds");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// The same moving picture in two inputs — a generator, or a clip — small
 /// in the middle of one, to the left in the next: the operator found a merge
 /// moved a still but faded a clip or a generator. `add` puts the layer in a
@@ -388,6 +414,10 @@ fn merge_moving_layer(
         set(app, &transform, "pos_x", Float(pos_x));
         set(app, &transform, "pos_y", Float(0.0));
     }
+    // (Each shows its picture before the take: in the middle, and what is
+    // left in frame of the one to the left.)
+    on_main_till_it_shows(app, &channels[1], 0.08);
+    on_main_till_it_shows(app, &channels[0], 0.5);
     taken_at(app, &channels[0], &channels[1], MainTransition::Merge, 0.5)
 }
 
@@ -514,10 +544,8 @@ fn a_merge_moves_a_tapped_clip_channel_between_its_places() {
         set(&mut app, &transform, "pos_y", Float(0.0));
     }
     // Let the clip load and show a frame before the take.
-    for _ in 0..20 {
-        app.render_mixer_frame();
-        std::thread::sleep(std::time::Duration::from_millis(16));
-    }
+    on_main_till_it_shows(&mut app, left, 0.08);
+    on_main_till_it_shows(&mut app, centred, 0.5);
     let (pixels, w, h) = taken_at(&mut app, centred, left, MainTransition::Merge, 0.5);
     let inside = at(&pixels, w, h, 0.45, 0.5);
     assert!(inside[3] > 0.98, "whole where it is halfway: {inside:?}");
@@ -2154,4 +2182,83 @@ fn a_layer_with_a_colour_effect_still_moves() {
     let (pixels, w, h) = taken_at(&mut app, &small, &whole, MainTransition::Merge, 0.5);
     assert!(cyan(at(&pixels, w, h, 0.6, 0.6)), "{:?}", at(&pixels, w, h, 0.6, 0.6));
     assert!(at(&pixels, w, h, 0.85, 0.85)[3] < 0.02);
+}
+
+/// A layer in a frame moves in a merge as one without: the frame sits
+/// round the layer where it is, and the layer's place is its place. (A
+/// frame was an effect a Merge knew nothing of: it took the layer to be
+/// anywhere, moved nothing, and the two inputs only faded across.)
+#[test]
+fn a_layer_in_a_frame_still_moves() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).unwrap();
+    let (small, whole, layer) = small_then_whole(&mut app, dir.path());
+    let r = send_cmd(
+        &mut app,
+        EngineCommand::SetLayerFrame {
+            deck_uuid: layer,
+            frame: Some("frame_neon_tube".into()),
+        },
+    );
+    assert!(!matches!(r, CommandResult::Err { .. }), "{r:?}");
+    // Halfway from the top-left quarter to the whole frame the picture is
+    // three quarters of the frame from its top-left corner: its cyan
+    // quarter round (0.56, 0.56), nothing past (0.75, 0.75).
+    let (pixels, w, h) = taken_at(&mut app, &small, &whole, MainTransition::Merge, 0.5);
+    assert!(cyan(at(&pixels, w, h, 0.6, 0.6)), "{:?}", at(&pixels, w, h, 0.6, 0.6));
+    assert!(at(&pixels, w, h, 0.85, 0.85)[3] < 0.02, "{:?}", at(&pixels, w, h, 0.85, 0.85));
+}
+
+/// An input shown small and in a frame in the next one grows into, or
+/// shrinks to, that layer's place — the frame coming with the layer's side
+/// of it. (It only faded across: the operator's slides full on one input,
+/// small in a neon frame over a background on the next, 29 Nov.)
+#[test]
+fn an_input_shown_framed_in_the_next_shrinks_into_its_place() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).unwrap();
+    let channels = empty_show(&mut app, 2);
+    let picture = quarters(dir.path());
+    id(send_cmd(
+        &mut app,
+        EngineCommand::AddImageDeck {
+            channel_uuid: channels[0].clone(),
+            path: picture,
+        },
+    ));
+    let layer = id(send_cmd(
+        &mut app,
+        EngineCommand::AddTapDeck {
+            channel_uuid: channels[1].clone(),
+            source: varda::scene::TapSourceConfig::Channel {
+                uuid: channels[0].clone(),
+            },
+        },
+    ));
+    let r = send_cmd(
+        &mut app,
+        EngineCommand::SetLayerFrame {
+            deck_uuid: layer.clone(),
+            frame: Some("frame_neon_tube".into()),
+        },
+    );
+    assert!(!matches!(r, CommandResult::Err { .. }), "{r:?}");
+    let transform = effect(&app, &layer, "transform");
+    set(&mut app, &transform, "scale", Float(0.5));
+    set(&mut app, &transform, "pos_x", Float(0.25));
+    set(&mut app, &transform, "pos_y", Float(0.25));
+    // Whole, to the bottom-right quarter: halfway, from a quarter of the
+    // way in each way to the far corner. Its first quarter, red, well
+    // inside the frame's lines; nothing before it.
+    let (pixels, w, h) = taken_at(&mut app, &channels[0], &channels[1], MainTransition::Merge, 0.5);
+    let red = at(&pixels, w, h, 0.42, 0.42);
+    assert!(red[0] > 0.7 && red[1] < 0.2 && red[3] > 0.9, "its first quarter there: {red:?}");
+    let before = at(&pixels, w, h, 0.15, 0.15);
+    assert!(before[3] < 0.02, "nothing before it: {before:?}");
 }

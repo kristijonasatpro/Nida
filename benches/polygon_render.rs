@@ -72,6 +72,7 @@ fn bench_prepare(c: &mut Criterion) {
                 let draws: Vec<PolygonDrawDesc<'_>> = (0..n)
                     .map(|_| PolygonDrawDesc {
                         content_view: &content_view,
+                        coded: false,
                         uv_scale: [1.0, 1.0],
                         uv_offset: [0.0, 0.0],
                         homography: None,
@@ -114,6 +115,7 @@ fn bench_render(c: &mut Criterion) {
                 let draws: Vec<PolygonDrawDesc<'_>> = (0..n)
                     .map(|_| PolygonDrawDesc {
                         content_view: &content_view,
+                        coded: false,
                         uv_scale: [1.0, 1.0],
                         uv_offset: [0.0, 0.0],
                         homography: None,
@@ -191,6 +193,7 @@ fn bench_render_pipelined(c: &mut Criterion) {
                     let draws: Vec<PolygonDrawDesc<'_>> = (0..n)
                         .map(|_| PolygonDrawDesc {
                             content_view: &content_view,
+                            coded: false,
                             uv_scale: [1.0, 1.0],
                             uv_offset: [0.0, 0.0],
                             homography: None,

@@ -678,6 +678,9 @@ pub struct Surface {
     /// Nida: whether the window is hidden, as the app's main thread last
     /// heard (0: not told, 1: showing, 2: hidden). See `Surface::set_occluded`.
     occluded: atomic::AtomicU8,
+    /// Nida: an sRGB surface's layer is tagged sRGB rather than left with no
+    /// colour space. See `Surface::set_srgb_tagged`.
+    srgb_tagged: atomic::AtomicBool,
 }
 
 /// Nida: at most this many on-screen times are kept between reads.

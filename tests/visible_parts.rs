@@ -283,6 +283,39 @@ fn a_zoomed_turned_background_under_a_cropped_bordered_picture() {
     );
 }
 
+/// A fine pattern drawn by two Transforms in a row — each scaling it and
+/// moving it by part of a pixel — under a picture that covers part of it.
+/// A Transform reads the sixteen pixels round a point, and more where it
+/// draws the pattern smaller, so the parts drawn before it reach as far:
+/// drawn from one sample's reach, the pattern beside the picture held what
+/// the frame before had left there.
+#[test]
+fn a_background_scaled_between_pixels_twice_under_a_picture() {
+    let Some(ctx) = headless_gpu() else {
+        return;
+    };
+    for (first, second) in [(0.93_f32, 0.96_f32), (0.37, 1.0), (1.0, 0.3), (2.6, 0.9), (1.0, 1.0)] {
+        let mut background = checker(&ctx, 9.0);
+        for (i, scale) in [first, second].into_iter().enumerate() {
+            background.add_effect(effect(&ctx, "transform"));
+            let params = &mut background.effects[i].params;
+            params.set_float("scale", scale);
+            params.set_float("pos_x", if i == 0 { 0.31 } else { 0.0 } + 0.25 / W as f32);
+            params.set_float("pos_y", 0.25 / H as f32);
+        }
+        let picture = framed(&ctx, solid(&ctx, [0.9, 0.6, 0.1, 1.0]), |c, t| {
+            c.set_float("crop_left", 0.23);
+            c.set_float("crop_right", 0.91);
+            c.set_float("crop_bottom", 0.1);
+            c.set_float("crop_top", 0.83);
+            t.set_float("scale", 0.9);
+            t.set_float("pos_x", -0.03);
+            t.set_float("pos_y", 0.02);
+        });
+        same_either_way(&ctx, vec![background, picture], |_| {});
+    }
+}
+
 /// A flipped picture, cropped off to one side, covers the mirrored part of
 /// the frame: the background is drawn where the picture's hole went, not
 /// where it was before the flip.
@@ -529,6 +562,26 @@ fn an_opaque_picture_covers_where_it_is_fitted() {
         shares[1] >= 1.0,
         "the picture itself is drawn whole: {shares:?}"
     );
+
+    // Zoomed in five times, its left edge a tenth of a pixel into one: the
+    // picture is solid only from the middle of its first column on, five
+    // pixels to the right of where it begins — the background shows
+    // through till there, and is drawn there (one pixel was allowed for
+    // the edge whatever the zoom).
+    for (zoom, moved) in [(5.0_f32, 0.0_f32), (5.0, 0.37), (3.2, 0.11), (7.5, 0.83)] {
+        let zoomed = framed(
+            &ctx,
+            Deck::new_from_image(&ctx, &path, W, H).expect("png"),
+            |_, t| {
+                t.set_float("scale", zoom);
+                // The fitted picture's left edge is 100.5 pixels in: brought
+                // to about 60 pixels in, and on by part of a pixel.
+                let edge = (100.5 - W as f32 / 2.0) * zoom + W as f32 / 2.0;
+                t.set_float("pos_x", (60.1 + moved - edge) / W as f32);
+            },
+        );
+        same_either_way(&ctx, vec![checker(&ctx, 9.0), zoomed], |_| {});
+    }
 }
 
 /// A masked effect is still one pixel at a time: a layer under a picture,
@@ -586,6 +639,43 @@ fn a_layer_at_half_resolution_is_drawn_in_parts_too() {
     });
     let shares = same_either_way(&ctx, vec![background, pip], |_| {});
     assert!(shares[0] < 0.8, "{shares:?}");
+}
+
+/// A layer at half or a quarter of the show's size, scaled far down by its
+/// Transform, under a picture: the composite draws such a layer bigger
+/// with a filter two of its pixels wide, so the pixels round each part are
+/// read too — and those come from input of their own, ten times as far
+/// out. Drawn from the part's own input alone, the layer beside the
+/// picture held what the frame before had left there.
+#[test]
+fn a_layer_at_reduced_size_scaled_far_down_under_a_picture() {
+    let Some(ctx) = headless_gpu() else {
+        return;
+    };
+    for (size, scale, moved) in [
+        (DeckRenderScale::Half, 0.1_f32, 0.25_f32),
+        (DeckRenderScale::Half, 0.33, 0.6),
+        (DeckRenderScale::Quarter, 0.1, 0.4),
+        (DeckRenderScale::Quarter, 0.5, 0.75),
+        (DeckRenderScale::Half, 2.3, 0.5),
+    ] {
+        let mut background = checker(&ctx, 5.0);
+        background.set_render_scale(&ctx, size);
+        background.add_effect(effect(&ctx, "transform"));
+        let params = &mut background.effects[0].params;
+        params.set_float("scale", scale);
+        // Its middle on the left edge of the picture over it (171.6
+        // pixels in), so half of it shows beside the picture, however
+        // small it is drawn.
+        params.set_float("pos_x", 0.02 + moved / W as f32);
+        params.set_float("pos_y", moved / H as f32);
+        let pip = framed(&ctx, solid(&ctx, [0.1, 0.2, 0.9, 1.0]), |_, t| {
+            t.set_float("scale", 0.3);
+            t.set_float("pos_x", 0.17);
+        });
+        let shares = same_either_way(&ctx, vec![background, pip], |_| {});
+        assert!(shares[0] > 0.0, "{size:?} at {scale}: some of it shows: {shares:?}");
+    }
 }
 
 /// A picture that moves uncovers background its last render left out: the

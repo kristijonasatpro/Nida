@@ -63,6 +63,7 @@ fn channel_on_air(
 pub(crate) fn build_mixer_snapshot(app: &VardaApp) -> MixerSnapshot {
     let mixer = &app.mixer;
     let channel_labels = app.channel_labels();
+    let bus_labels = app.bus_labels();
     let on_air = app.on_air();
 
     let channels = mixer
@@ -213,17 +214,23 @@ pub(crate) fn build_mixer_snapshot(app: &VardaApp) -> MixerSnapshot {
                             kind: match t.source {
                                 TapSource::MasterProgram => "master_program".into(),
                                 TapSource::Channel(_) => "channel".into(),
+                                TapSource::Bus(_) => "bus".into(),
                             },
                             channel_uuid: match &t.source {
-                                TapSource::MasterProgram => None,
                                 TapSource::Channel(uuid) => Some(uuid.clone()),
+                                TapSource::MasterProgram | TapSource::Bus(_) => None,
                             },
-                            label: t.source.label(&channel_labels),
+                            bus_uuid: match &t.source {
+                                TapSource::Bus(uuid) => Some(uuid.clone()),
+                                TapSource::MasterProgram | TapSource::Channel(_) => None,
+                            },
+                            label: t.source.label(&channel_labels, &bus_labels),
                             bound: match &t.source {
                                 TapSource::MasterProgram => true,
                                 TapSource::Channel(uuid) => {
                                     channel_labels.iter().any(|(u, _)| u == uuid)
                                 }
+                                TapSource::Bus(uuid) => bus_labels.iter().any(|(u, _)| u == uuid),
                             },
                         }
                     });
@@ -693,6 +700,7 @@ pub(crate) fn build_midi_snapshot(app: &VardaApp) -> MidiSnapshot {
     MidiSnapshot {
         devices,
         mappings,
+        waiting: app.input.midi_mappings.waiting_for(),
         learn_active: app.input.midi_mappings.learn_mode,
         learn_target: app.input.midi_mappings.learn_target.clone(),
     }
@@ -926,11 +934,6 @@ fn build_pacing_snapshot(app: &VardaApp) -> crate::engine::PacingSnapshot {
     let count = intervals.len().max(1) as f32;
     let mean = intervals.iter().sum::<f32>() / count;
     let variance = intervals.iter().map(|ms| (ms - mean).powi(2)).sum::<f32>() / count;
-    let frame_ms = if app.target_fps > 0 {
-        1000.0 / app.target_fps as f32
-    } else {
-        mean
-    };
     let outputs = app
         .output
         .outputs
@@ -963,6 +966,7 @@ fn build_pacing_snapshot(app: &VardaApp) -> crate::engine::PacingSnapshot {
     crate::engine::PacingSnapshot {
         clock: stats.clock.clone(),
         tiles_seen: app.tile_channels().to_vec(),
+        tiles_resting: app.mixer.tiles_resting(),
         frames_in_flight: app.frames_in_flight(),
         frame_pacing: app.frame_pacing(),
         interval_mean_ms: mean,
@@ -974,8 +978,7 @@ fn build_pacing_snapshot(app: &VardaApp) -> crate::engine::PacingSnapshot {
             .min(mean),
         interval_max_ms: intervals.iter().copied().fold(0.0, f32::max),
         intervals: u32::try_from(intervals.len()).unwrap_or(u32::MAX),
-        late_frames: u32::try_from(intervals.iter().filter(|ms| **ms > frame_ms * 1.5).count())
-            .unwrap_or(u32::MAX),
+        late_frames: super::late_frames(&stats.intervals, app.target_fps),
         outputs,
         inputs,
         parts: stats.parts.stats(),

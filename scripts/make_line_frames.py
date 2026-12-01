@@ -64,6 +64,17 @@ float fr_portion(float x, float tail) {
     float f = fract(x);
     return exp(-f / max(tail * 0.45, 1e-3)) + exp(-sq((f - 1.0) / 0.010));
 }
+// The light at a place `along` the way round the window (0–1): a portion
+// of it going round, two going opposite ways, three, all of it breathing,
+// or none.
+float fr_light(int anim, float turn, float t, float tail, float along) {
+    float light = anim == 0 ? fr_portion(turn - along, tail)
+        : anim == 1 ? fr_portion((turn - along) * 2.0, tail * 1.4)
+        : anim == 2 ? fr_portion(turn - along, tail * 0.6) + fr_portion(along + turn + 0.5, tail * 0.6)
+        : anim == 3 ? fr_portion((turn - along) * 3.0, tail)
+        : anim == 4 ? 0.5 + 0.5 * sin(t * 1.3) : 0.0;
+    return clamp(light, 0.0, 1.0);
+}
 """
 HELPERS = HELPERS.replace("// ---- end of helpers", DRAW.strip("\n") + "\n// ---- end of helpers")
 
@@ -80,8 +91,9 @@ layout(set = 0, binding = 2) uniform texture2D inputImage;
 layout(set = 0, binding = 3) uniform texture2D fr_cols;
 layout(set = 0, binding = 4) uniform texture2D fr_rows;
 layout(set = 0, binding = 5) uniform texture2D fr_box;
+layout(set = 0, binding = 6) uniform texture2D fr_coded;
 
-layout(set = 0, binding = 6) uniform UserParams {"""
+layout(set = 0, binding = 7) uniform UserParams {"""
 
 # What a frame holds is what shows of the layer's picture: its box, found
 # from the picture's own alpha each time, in three small passes before the
@@ -95,6 +107,13 @@ PASSES = [
     {"TARGET": "fr_cols", "WIDTH": "$WIDTH/2", "HEIGHT": "1", "FLOAT": True},
     {"TARGET": "fr_rows", "WIDTH": "1", "HEIGHT": "$HEIGHT/2", "FLOAT": True},
     {"TARGET": "fr_box", "WIDTH": "1", "HEIGHT": "1", "FLOAT": True},
+    # The layer's picture as its code values, the layer's size: what the
+    # last pass filters where it draws the picture at another size (see
+    # scaled_picture.glsl). Nida's own to make, not the shader's
+    # (CODED_INPUT), and not made at all while the frame draws the picture
+    # as it is: not inside the frame, in a window the layer's size and
+    # shape (SKIPPED_AT).
+    {"TARGET": "fr_coded", "CODED_INPUT": True, "SKIPPED_AT": {"inside": 0, "window": 1.0, "shape": 0}},
     {},
 ]
 BOX = """
@@ -254,32 +273,69 @@ START = """
     float shape_w = shape == 1 ? 1.7777778 : shape == 2 ? 1.3333333 : shape == 3 ? 1.0 : shape == 4 ? 0.5625 : aspect;
     vec2 hs = 0.5 * window * min(1.0, aspect / shape_w) * vec2(shape_w, 1.0);
     float unit = 2.0 * hs.y;
+    // Frame size: the measure all of the frame is drawn in — its lines,
+    // their glow, how far in from the window's edge they sit. As it comes
+    // at a half; three tenths of that at 0, two and a half times at 1 —
+    // and no larger than the window has room for: in a narrow one a frame
+    // at its largest would leave the picture no opening.
+    float size = weight < 0.5 ? mix(0.3, 1.0, weight * 2.0) : mix(1.0, 2.5, weight * 2.0 - 1.0);
+    size = min(size, max(1.0, 5.0 * min(hs.x, hs.y) / unit));
+SIZE_LIMIT    unit *= size;
     vec2 p = q / unit;
     vec2 hn = hs / unit;
     // About a pixel and a half, in window heights: the soft edge of a line.
     float px = 1.5 / (res * unit);
     // Seconds, at Speed 1.
     float t = PHASE_TIME_0 * 10.0;
-    float lw = mix(0.0020, 0.0075, weight);
-    // How far round the window a point is (0–1, clockwise from the top left).
+    // (The width of a line at Frame size a half: the size is the unit's.)
+    float lw = 0.00475;
+    // How far round the window a point is (0–1, clockwise from the top
+    // left): by each of the window's sides — top, right, bottom, left —
+    // and by the nearest of them.
     vec2 edge = abs(p) - hn;
-DEEP    float ul;
-    if (edge.x > edge.y) {
-        ul = p.x > 0.0 ? 2.0 * hn.x + (p.y + hn.y) : 4.0 * hn.x + 2.0 * hn.y + (hn.y - p.y);
-    } else {
-        ul = p.y < 0.0 ? p.x + hn.x : 2.0 * hn.x + 2.0 * hn.y + (hn.x - p.x);
-    }
-    float along = ul / (4.0 * (hn.x + hn.y));
-    // The light: a portion of it going round, two going opposite ways,
-    // three, all of it breathing, or none.
+DEEP    float way_round = 4.0 * (hn.x + hn.y);
+    vec4 round_by = vec4(p.x + hn.x, 2.0 * hn.x + (p.y + hn.y), 2.0 * hn.x + 2.0 * hn.y + (hn.x - p.x),
+        4.0 * hn.x + 2.0 * hn.y + (hn.y - p.y)) / way_round;
+    float along = edge.x > edge.y ? (p.x > 0.0 ? round_by.y : round_by.w) : (p.y < 0.0 ? round_by.x : round_by.z);
+    // The light there, by the nearest side — and where the nearest side
+    // is another (across a corner's diagonal; along the middle of a
+    // narrow window, between its left and its right, or of a low one
+    // with a large frame, between its top and its bottom) the one side's
+    // light going over into the other's, 0.03 either way. (By the nearest
+    // side alone it had an edge there while the light's head went by: at
+    // a corner, a wedge of light over the picture.) One side is asked for
+    // but in those bands.
     float tail = mix(0.04, 0.55, light_size);
     float turn = t * 0.085;
-    float light = anim == 0 ? fr_portion(turn - along, tail)
-        : anim == 1 ? fr_portion((turn - along) * 2.0, tail * 1.4)
-        : anim == 2 ? fr_portion(turn - along, tail * 0.6) + fr_portion(along + turn + 0.5, tail * 0.6)
-        : anim == 3 ? fr_portion((turn - along) * 3.0, tail)
-        : anim == 4 ? 0.5 + 0.5 * sin(t * 1.3) : 0.0;
-    light = clamp(light, 0.0, 1.0);
+    float light = 0.0;
+    if (anim >= 4) {
+        // All of it, or none: the same all round.
+        light = fr_light(anim, turn, t, tail, along);
+    } else {
+        float sides = smoothstep(-0.03, 0.03, edge.x - edge.y);
+        if (sides > 0.0) {
+            float rightward = smoothstep(-0.03, 0.03, p.x);
+            float of_sides = 0.0;
+            if (rightward < 1.0) {
+                of_sides += (1.0 - rightward) * fr_light(anim, turn, t, tail, round_by.w);
+            }
+            if (rightward > 0.0) {
+                of_sides += rightward * fr_light(anim, turn, t, tail, round_by.y);
+            }
+            light += sides * of_sides;
+        }
+        if (sides < 1.0) {
+            float downward = smoothstep(-0.03, 0.03, p.y);
+            float of_ends = 0.0;
+            if (downward < 1.0) {
+                of_ends += (1.0 - downward) * fr_light(anim, turn, t, tail, round_by.x);
+            }
+            if (downward > 0.0) {
+                of_ends += downward * fr_light(anim, turn, t, tail, round_by.z);
+            }
+            light += (1.0 - sides) * of_ends;
+        }
+    }
     // The lines' own colour at a point, and how white-hot their core is.
     vec3 fc = frame_colour.rgb;
     float hot = 0.0;
@@ -296,7 +352,10 @@ DEEP    float ul;
 DEEP = """    if (inside == 0u && -max(edge.x, edge.y) > REACH + 3.0 * px) {
         float deep_scale = fill != 0u ? max(hs.x / (0.5 * aspect), hs.y / 0.5) : min(hs.x / (0.5 * aspect), hs.y / 0.5);
         vec2 deep_at = q / (max(deep_scale, 1e-4) * vec2(aspect, 1.0)) + 0.5;
-        vec4 deep_pic = textureLod(sampler2D(inputImage, texSampler), kept_lo + clamp(deep_at, 0.0, 1.0) * kept_size, 0.0);
+        // (How many of the picture's pixels one of the frame's covers: the
+        // picture is the frame's size, drawn at `deep_scale` of it.)
+        vec2 deep_covers = vec2(textureSize(sampler2D(inputImage, texSampler), 0)) / (max(deep_scale, 1e-4) * max(RENDERSIZE, vec2(1.0)));
+        vec4 deep_pic = sp_picture(kept_lo + clamp(deep_at, 0.0, 1.0) * kept_size, deep_covers);
         vec2 deep_in = clamp((0.5 - abs(deep_at - 0.5)) * 2.0 * max(RENDERSIZE * kept_size, vec2(1.0)) + 0.5, 0.0, 1.0);
         deep_pic.a *= deep_in.x * deep_in.y;
         fragColor = deep_pic.a > 0.0 ? deep_pic : vec4(0.0);
@@ -310,14 +369,26 @@ FINISH = """
     vec2 room = inside != 0u ? (ob - vec2(lw)) * unit : hs;
     float scale = fill != 0u ? max(room.x / (0.5 * aspect), room.y / 0.5) : min(room.x / (0.5 * aspect), room.y / 0.5);
     vec2 at = (q - (inside != 0u ? open_mid * unit : vec2(0.0))) / (max(scale, 1e-4) * vec2(aspect, 1.0)) + 0.5;
-    vec4 pic = textureLod(sampler2D(inputImage, texSampler), kept_lo + clamp(at, 0.0, 1.0) * kept_size, 0.0);
+    // Fitted at another size than it is, it is drawn with a filter that
+    // keeps it sharp (see `sp_picture`), not one sample: a slide fitted
+    // inside its frame at 0.98 of its size was soft in bands and pale.
+    vec2 pic_covers = vec2(textureSize(sampler2D(inputImage, texSampler), 0)) / (max(scale, 1e-4) * max(RENDERSIZE, vec2(1.0)));
     vec2 texel = 0.5 / max(RENDERSIZE * kept_size, vec2(1.0));
     vec2 in_pic = clamp((0.5 - abs(at - 0.5)) / texel + 0.5, 0.0, 1.0);
-    pic.a *= in_pic.x * in_pic.y;
     vec2 out_edge = edge * res * unit;
     float in_window = clamp(0.5 - max(out_edge.x, out_edge.y), 0.0, 1.0);
     // Inside the outline (soft at its line).
     float in_o = clamp(0.5 + (inside_o > 0.5 ? d : -d) * res * unit, 0.0, 1.0);
+    // (Where nothing of it shows — past its own edges, outside the window
+    // or, inside the frame, outside the outline — one sample does: the
+    // filter's several are for what is seen.)
+    vec4 pic;
+    if (in_pic.x * in_pic.y * (inside != 0u ? in_o : in_window) > 0.0) {
+        pic = sp_picture(kept_lo + clamp(at, 0.0, 1.0) * kept_size, pic_covers);
+    } else {
+        pic = textureLod(sampler2D(inputImage, texSampler), kept_lo + clamp(at, 0.0, 1.0) * kept_size, 0.0);
+    }
+    pic.a *= in_pic.x * in_pic.y;
     if (inside != 0u) {
         pic.a *= in_o;
     } else {
@@ -331,7 +402,11 @@ FINISH = """
     vec3 line_col = mix(mix(fc, vec3(1.0), clamp(hot, 0.0, 1.0)), mix(lc, vec3(1.0), 0.35) * 1.25, clamp(lit, 0.0, 1.0));
     line_col = mix(line_col, vec3(0.012, 0.013, 0.016), clamp(dark, 0.0, 1.0));
     vec3 glow_col = mix(fc, lc, clamp(lit, 0.0, 1.0));
-    float glow_a = clamp(soft * mix(0.0, 0.85, glow), 0.0, 1.0) * in_window;
+    // The glow is gone before the window's edge: it is wider than the
+    // room the lines leave it there, and was cut off at the edge in a
+    // straight line — a faint plate round the frame, wherever the layer
+    // does not fill the screen.
+    float glow_a = clamp(soft * mix(0.0, 0.85, glow), 0.0, 1.0) * smoothstep(0.0, GLOW_ROOM, -max(edge.x, edge.y));
     float line_a = clamp(lines, 0.0, 1.0) * in_window;
     // Outside the outline the frame has a backing: a dark plate behind its
     // lines and marks, so the frame is a thing that holds the picture and
@@ -351,9 +426,13 @@ FINISH = """
 GLSL = {"float": "float", "long": "int", "color": "vec4", "bool": "uint"}
 
 
-def line_frame(name, description, frame_colour, light_colour, body, reach=None, **more):
+def line_frame(name, description, frame_colour, light_colour, body, reach=None, deep_by_window=False, size_limit="",
+               glow_room="pad", **more):
     """reach: how far in from the window's edge the frame draws anything (window
-    heights), its glow included; None for one that draws elsewhere too."""
+    heights), its glow included; None for one that draws elsewhere too.
+    glow_room: how far its outermost line is from the window's edge (the
+    marks of the HUD lines, the Stepped neon's tab, the Electric frame's
+    strands thrown out, the ring's second line are nearer than `pad`)."""
     inputs = line_inputs(frame_colour, light_colour, **more)
     header = {
         "DESCRIPTION": description,
@@ -375,8 +454,17 @@ def line_frame(name, description, frame_colour, light_colour, body, reach=None, 
     assert "inputImage" in uniforms
     src += uniforms
     src += HELPERS
-    start = START.replace("DEEP", DEEP.replace("REACH", f"{reach:.3f}") if reach else "")
-    src += "\nvoid main() {" + KEEP_ALIVE.replace("KEEP_PARAMS", keep) + (BOX if USE_BOX else BOX_FROM_CROP) + start + body + FINISH + "}\n"
+    if USE_BOX:
+        # How a frame draws its picture where it shows at another size than
+        # it is: the lines every frame has for it, word for word.
+        src += "\n" + (HERE / "scaled_picture.glsl").read_text()
+    else:
+        src += "\nvec4 sp_picture(vec2 at, vec2 covers) {\n    return textureLod(sampler2D(inputImage, texSampler), at, 0.0);\n}\n"
+    # (`deep_by_window`: what reaches in does so by the window's measure,
+    # which a smaller Frame size does not shrink.)
+    depth = "" if not reach else f"{reach:.3f} / min(size, 1.0)" if deep_by_window else f"{reach:.3f}"
+    start = START.replace("DEEP", DEEP.replace("REACH", depth) if reach else "").replace("SIZE_LIMIT", size_limit)
+    src += "\nvoid main() {" + KEEP_ALIVE.replace("KEEP_PARAMS", keep) + (BOX if USE_BOX else BOX_FROM_CROP) + start + body + FINISH.replace("GLOW_ROOM", glow_room) + "}\n"
     (REPO / "shaders" / f"frame_{name}.fs").write_text(src)
     print("wrote", f"frame_{name}.fs")
 
@@ -395,9 +483,10 @@ line_frame("hud_lines", "HUD lines — an outline of light with cut corners and 
     if (inside != 0u && fill == 0u) {
         ob.x = min(ob.x, (ob.y - lw) * aspect + lw);
     }
-    float cutc = 0.045;
-    float dent = 0.017;
-    float sdent = 0.013;
+    // (No larger than a small opening has room for: its corners would cross.)
+    float cutc = min(0.045, min(0.63 * ob.x, 0.5 * ob.y));
+    float dent = min(0.017, 0.12 * ob.x);
+    float sdent = min(0.013, min(0.5 * ob.x, 0.5 * ob.y));
     // A quarter of the outline (the rest its mirror), from the middle of
     // the top to the middle of the side: fine and set in across the middle,
     // a step out, thick to the cut corner and down the side, a step in,
@@ -462,7 +551,7 @@ line_frame("hud_lines", "HUD lines — an outline of light with cut corners and 
     float dm = min(d, fine + (1.0 - there));
     float soft = 0.75 * exp(-sq(dm / 0.008)) + 0.5 * exp(-sq(d / 0.022)) * (0.35 + 1.4 * light)
         + 0.35 * max(ticks, bars);
-""", marks=True, inside=True, reach=0.21)
+""", marks=True, inside=True, reach=0.21, glow_room="0.006")
 
 line_frame("neon_double", "Neon double — two neon rectangles leaning against each other, each its own colour, small rings in two corners",
            "FF4D6D", "FFFFFF", """
@@ -505,7 +594,10 @@ line_frame("neon_double", "Neon double — two neon rectangles leaning against e
     float d = abs(max(sa, sb));
     float inside_o = max(sa, sb) < 0.0 ? 1.0 : 0.0;
     vec2 ob = b - vec2(hn.y, hn.x) * most;
-""", second="4DA6FF", reach=0.21)
+""", second="4DA6FF", reach=0.21, deep_by_window=True, size_limit="""    // (Its rectangles lean: in a very wide or very tall window the lean
+    // takes most of the short side, and what is left bounds the size.)
+    size = min(size, max(1.0, min(hs.y - hs.x * sin(radians(1.95)), hs.x - hs.y * sin(radians(1.95))) / unit / 0.029));
+""")
 
 line_frame("neon_two", "Two-tone neon — a fine rounded line, half one colour and half another, a bright portion of each going round",
            "3D6BFF", "FFFFFF", """
@@ -566,7 +658,7 @@ line_frame("neon_steps", "Stepped neon — two outlines with steps at their side
     float d = xi;
     float inside_o = si < 0.0 ? 1.0 : 0.0;
     vec2 ob = bi;
-""", inside=True, reach=0.25)
+""", inside=True, reach=0.25, glow_room="0.022")
 
 line_frame("neon_arrows", "Neon arrows — a neon rectangle, an arrow pointing out of a gap in each side",
            "FF7A1E", "FFE9B0", """
@@ -579,12 +671,15 @@ line_frame("neon_arrows", "Neon arrows — a neon rectangle, an arrow pointing o
     float sd = sdbox(p, ob);
     float d = abs(sd);
     float inside_o = sd < 0.0 ? 1.0 : 0.0;
-    // No line across the gap in each side; an arrow stands in it.
+    // No line across the gap in each side: beside the gap the line's ends
+    // are the nearest of it. (Taken out of a box round the gap, the line's
+    // glow ended at that box in straight lines — a patch round the arrow.)
+    // An arrow stands in the gap.
     float notch = 0.085;
-    float in_gap = step(abs(p.y), notch) * step(ob.x - 0.02, abs(p.x));
     vec2 a = vec2(abs(p.x) - ob.x, abs(p.y));
+    float line_d = a.y < notch ? min(length(vec2(a.x, notch - a.y)), length(vec2(max(a.x, 0.0), a.y - ob.y))) : d;
     float arrow = seg(a, vec2(0.042, 0.0), vec2(-0.010, notch * 0.74));
-    float x = min(d + in_gap, arrow);
+    float x = min(line_d, arrow);
     float pulse = 0.85 + 0.15 * sin(t * 1.1);
     float lines = stroke(x, lw * 0.9 * (1.0 + 0.5 * light), px);
     hot = 0.85 * stroke(x, lw * 0.34, px);
@@ -671,7 +766,7 @@ line_frame("electric", "Electric — a rounded edge that crackles, one colour ru
     hot = 0.7 * stroke(s1, lw * 0.14, px) * flick;
     float lit = light * 0.7;
     float soft = (exp(-sq(s1 / 0.006)) + 0.45 * exp(-sq(d / 0.030))) * flick * (0.8 + 0.9 * light);
-""", second="FF3DD4", reach=0.16)
+""", second="FF3DD4", reach=0.16, glow_room="(pad - 0.009 - 0.9 * reach)")
 
 line_frame("deco_silver", "Silver deco — fine double lines, a square in each corner, arrowheads on the sides, glints that twinkle",
            "DDE3EA", "FFFFFF", """
@@ -721,7 +816,8 @@ line_frame("deco_silver", "Silver deco — fine double lines, a square in each c
             + exp(-dot(g, g) / sq(0.0045));
         glint += star * tw;
     }
-    glint *= mix(0.4, 1.0, glow);
+    // (Light as the glow is: gone, like it, before the window's edge.)
+    glint *= mix(0.4, 1.0, glow) * smoothstep(0.0, pad, -max(edge.x, edge.y));
     hot = clamp(0.25 * stroke(x, lw * 0.15, px) + glint, 0.0, 1.0);
     lines = max(lines, clamp(glint, 0.0, 1.0));
     float lit = light * 0.8;
@@ -731,7 +827,7 @@ line_frame("deco_silver", "Silver deco — fine double lines, a square in each c
 line_frame("overlay", "Stream overlay — a bold frame with two cut corners, one colour running into another, a tab below for a name",
            "2E6BFF", "FFFFFF", """
     float pad = 0.010;
-    float thin = mix(0.006, 0.016, weight);
+    float thin = 0.011;
     float thick = thin * 2.6;
     if (inside != 0u && fill == 0u) {
         hn.x = min(hn.x, pad + thin + (hn.y - pad - (thin + thick) * 0.5) * aspect);
@@ -805,4 +901,4 @@ line_frame("ring", "Neon ring — the picture in a circle, two neon rings round 
     float d = abs(max(sa, sb));
     float inside_o = max(sa, sb) < 0.0 ? 1.0 : 0.0;
     vec2 ob = vec2(rad - 0.008);
-""", second="5F9BFF", inside=True, fill=True, backing=0.0)
+""", second="5F9BFF", inside=True, fill=True, backing=0.0, glow_room="(0.018 + lw)")

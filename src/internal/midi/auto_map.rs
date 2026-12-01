@@ -143,6 +143,55 @@ impl AutoMapEngine {
         self.devices.remove(&device_id);
     }
 
+    /// Forget every device. [`Self::sync_devices`] registers them again.
+    pub fn forget_devices(&mut self) {
+        self.devices.clear();
+    }
+
+    /// The controllers have been looked for again and numbered anew (a
+    /// rescan): what is kept by a controller's number is made again from
+    /// the list — kept, it was whichever controller's has the number now.
+    /// The page each controller is turned to goes with it, by its name and
+    /// which of that name it is (`before` has the names by the old
+    /// numbers): turned back to the first, its faders moved other channels
+    /// than the ones it showed. What was held, and what was last sent or
+    /// received, is not kept.
+    pub fn follow_rescan(&mut self, before: &HashMap<DeviceId, String>, mgr: &MidiDeviceManager) {
+        let were = super::which_of_their_name(before.iter().map(|(id, name)| (*id, name.as_str())));
+        let pages: HashMap<(&str, u32), usize> = self
+            .devices
+            .iter()
+            .filter_map(|(id, state)| Some((*were.get(id)?, state.page_offset)))
+            .collect();
+        self.devices.clear();
+        self.sync_devices(mgr);
+        let are = super::which_of_their_name(
+            mgr.devices
+                .iter()
+                .map(|(id, device)| (*id, device.name.as_str())),
+        );
+        for (id, state) in &mut self.devices {
+            if let Some(page) = are.get(id).and_then(|named| pages.get(named)) {
+                state.page_offset = *page;
+            }
+        }
+    }
+
+    /// The page the controller numbered `device_id` is turned to.
+    #[cfg(test)]
+    pub(crate) fn page_of(&self, device_id: DeviceId) -> Option<usize> {
+        self.devices.get(&device_id).map(|state| state.page_offset)
+    }
+
+    /// Turn the controller numbered `device_id` to `page`, as its page
+    /// buttons do.
+    #[cfg(test)]
+    pub(crate) fn turn_to_page_for_test(&mut self, device_id: DeviceId, page: usize) {
+        if let Some(state) = self.devices.get_mut(&device_id) {
+            state.page_offset = page;
+        }
+    }
+
     /// Sync with current device manager state — register new devices, remove stale ones.
     pub fn sync_devices(&mut self, mgr: &MidiDeviceManager) {
         // Remove devices no longer present

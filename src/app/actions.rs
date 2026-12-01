@@ -82,6 +82,14 @@ impl VardaApp {
                         "Window not picked"
                     })
                 }
+                // An effect or a frame that cannot be made — a shader the GPU
+                // will not have — is not put on: what it was picked for
+                // stays as it is, and nothing else would say so.
+                EngineCommand::AddEffect { .. } => Some("Effect not added"),
+                // A camera button pressed with too many pictures on their
+                // way: no file comes, and no other notice.
+                EngineCommand::SaveStill { .. } => Some("📷 Not saved"),
+                EngineCommand::SetLayerFrame { .. } => Some("Frame not set"),
                 // A step not taken says so itself, wherever the press came
                 // from; these are the window's alone to say.
                 EngineCommand::AddRundownStep { .. } => Some("Step not added"),

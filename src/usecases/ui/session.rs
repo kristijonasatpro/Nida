@@ -19,6 +19,13 @@ pub enum ShowAction {
     SaveAs,
     /// Show the show's folder in Finder.
     Reveal,
+    /// Save this show, keep it as a copy, and bring it back as it was
+    /// opened when the copy of this name was made — the show in `show`, the
+    /// one the copy was picked in, and no other.
+    BringBack {
+        show: std::path::PathBuf,
+        copy: String,
+    },
 }
 
 /// Where a new deck goes: a channel, and the deck in it that it goes
@@ -171,6 +178,9 @@ pub struct UISession {
     /// Choices made in windows to keep for every show — where the Input
     /// Settings window puts its controls (see `window_choices`).
     pub window_choices: Option<crate::usecases::ui::window_choices::WindowChoices>,
+    /// The zoom ⌘+, ⌘− or ⌘0 asked for in this frame, in the control
+    /// window or a panel's own (see `zoom_asked`): the windows' at once.
+    pub zoom: Option<f32>,
     /// Fold this channel to a strip in the Inputs panel, or open it out.
     pub toggle_collapsed_channel: Option<String>,
     /// Save workspace requested (Ctrl+S / Cmd+S). Layout-coupled runner trigger
@@ -251,6 +261,7 @@ impl UISession {
             save_layout_as: None,
             delete_saved_layout: None,
             window_choices: None,
+            zoom: None,
             toggle_collapsed_channel: None,
             save_requested: false,
             show_action: None,

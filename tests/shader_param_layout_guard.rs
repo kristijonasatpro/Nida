@@ -158,3 +158,187 @@ fn every_shader_user_params_block_matches_engine_layout() {
         failures.join("\n")
     );
 }
+
+/// `text` without its comments: `//` to the line's end, `/* … */`.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("//") {
+            rest = after.find('\n').map_or("", |at| &after[at..]);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.find("*/").map_or("", |at| &after[at + 2..]);
+        } else {
+            let mut chars = rest.chars();
+            out.push(chars.next().expect("not empty"));
+            rest = chars.as_str();
+        }
+    }
+    out
+}
+
+/// Where `text` names `name` as a whole word.
+fn named_at(text: &str, name: &str) -> Vec<usize> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name)
+        .filter(|(at, _)| {
+            !text[..*at].chars().next_back().is_some_and(word)
+                && !text[at + name.len()..].chars().next().is_some_and(word)
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The uses, anywhere in a shader, of its "keeper" outside a branch never
+/// taken — each as the statement it stands in.
+///
+/// A keeper is the sum of every built-in a shader does not otherwise read,
+/// made so that none is stripped from the block the engine fills by
+/// position: told here by its naming the date together with the frame
+/// count or the frame's time (no picture is made of the year plus the
+/// frames drawn), or all four parts of the date at once — and whatever is
+/// worked out from it. It belongs in a branch never taken, `if (uv.x <
+/// -1.0) { … return; }` — one asked nothing more that could make it taken.
+fn keeper_in_the_picture(source: &str) -> Vec<String> {
+    let text = without_comments(source);
+    let body = text.as_str();
+    // The branches never taken, as ranges of `body`.
+    let mut never: Vec<(usize, usize)> = Vec::new();
+    for at in named_at(body, "if") {
+        let Some(open) = body[at..].find('{').map(|i| at + i) else {
+            continue;
+        };
+        // (However it is spaced: `if (uv.x < -1.0) {`, `… && uv.y < -1.0) {`.)
+        let asked: String = body[at + 2..open].split_whitespace().collect();
+        if !asked.starts_with("(uv.x<-1.0") || asked.contains("||") {
+            continue;
+        }
+        let mut depth = 0_i32;
+        for (i, c) in body[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                never.push((at, open + i));
+                break;
+            }
+        }
+    }
+    let taken = |at: usize| !never.iter().any(|(from, to)| (*from..=*to).contains(&at));
+    // What stands between two `;`: (where it starts, where its last brace
+    // ends, its text) — a statement is what follows that brace.
+    let mut chunks: Vec<(usize, usize, &str)> = Vec::new();
+    let mut start = 0;
+    for (at, _) in body.match_indices(';') {
+        let chunk = &body[start..at];
+        let cut = chunk.rfind(['{', '}']).map_or(0, |i| i + 1);
+        chunks.push((start, cut, chunk));
+        start = at + 1;
+    }
+    // A declaration's name and what it is made from.
+    let declared = |statement: &str| -> Option<(String, String)> {
+        let statement = statement.trim();
+        let rest = ["float ", "vec2 ", "vec3 ", "vec4 "]
+            .iter()
+            .find_map(|kind| statement.strip_prefix(kind))?;
+        let (name, from) = rest.split_once('=')?;
+        let name = name.trim();
+        (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            .then(|| (name.to_string(), from.to_string()))
+    };
+    let mut keepers: Vec<String> = Vec::new();
+    for _ in 0..4 {
+        for (start, cut, chunk) in &chunks {
+            let Some((name, from)) = declared(&chunk[*cut..]) else {
+                continue;
+            };
+            let a_sum = (from.contains("DATE.")
+                && (from.contains("FRAMEINDEX") || from.contains("TIMEDELTA")))
+                || ["DATE.x", "DATE.y", "DATE.z", "DATE.w"]
+                    .iter()
+                    .all(|part| from.contains(part));
+            if taken(start + cut)
+                && !keepers.contains(&name)
+                && (a_sum || keepers.iter().any(|keeper| !named_at(&from, keeper).is_empty()))
+            {
+                keepers.push(name);
+            }
+        }
+    }
+    let mut found: Vec<String> = Vec::new();
+    for (start, cut, chunk) in &chunks {
+        let its_own = declared(&chunk[*cut..]).is_some_and(|(name, _)| keepers.contains(&name));
+        let used = keepers.iter().any(|keeper| {
+            named_at(chunk, keeper)
+                .into_iter()
+                .any(|at| taken(start + at) && !(its_own && at >= *cut))
+        });
+        if used {
+            let said = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
+            let said = said.trim_start_matches(['{', '}', ' ']).to_string();
+            if !found.contains(&said) {
+                found.push(said);
+            }
+        }
+    }
+    found
+}
+
+/// No shipped shader lets its keeper into its picture. Seven did — added to
+/// the colour times a millionth, or a hundred-millionth: "epsilon values
+/// that don't visibly affect output". But the keeper holds the frame count
+/// and the seconds of the day: a millionth of them is a fifth of white
+/// after an hour at 60 frames a second, and a twelfth at the day's end. A
+/// generator's black rose by the hour, and a test of one failed from
+/// midnight (UTC) on.
+#[test]
+fn no_shader_adds_its_keeper_to_its_picture() {
+    let mut found = Vec::new();
+    for path in shader_paths() {
+        if path.extension().and_then(|e| e.to_str()) != Some("fs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("a shader");
+        for statement in keeper_in_the_picture(&source) {
+            found.push(format!(
+                "{}: {statement}",
+                path.file_name().unwrap().to_string_lossy()
+            ));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "a keeper outside a branch never taken:\n{}",
+        found.join("\n")
+    );
+}
+
+/// The check itself sees a keeper added to a colour, one handed on through
+/// another name, and leaves alone one kept in its branch, a clock that
+/// reads the seconds, and a name that only looks like the keeper's.
+#[test]
+fn the_keeper_check_tells_a_keeper_in_the_picture_from_one_in_its_branch() {
+    let added = "void main() {\n    float keep = (audio_level + TIMEDELTA + float(FRAMEINDEX)\n        + DATE.x + DATE.y + DATE.z + DATE.w) * 0.000001;\n    vec3 col = vec3(0.5);\n    fragColor = vec4(col + keep, 1.0); // tiny\n}\n";
+    assert_eq!(keeper_in_the_picture(added), ["fragColor = vec4(col + keep, 1.0)"]);
+    let handed_on = "void main() {\n    float timeSum = DATE.x + DATE.y + DATE.z + DATE.w;\n    float keep = timeSum * 1e-8;\n    fragColor = vec4(vec3(keep), 1.0);\n}\n";
+    assert_eq!(keeper_in_the_picture(handed_on), ["fragColor = vec4(vec3(keep), 1.0)"]);
+    let in_its_branch = "void main() {\n    float keep = DATE.x + DATE.y + DATE.z + DATE.w;\n    if (uv.x < -1.0) {\n        fragColor = vec4(keep);\n        return;\n    }\n    float keeper = 0.5;\n    fragColor = vec4(keeper);\n}\n";
+    assert!(keeper_in_the_picture(in_its_branch).is_empty());
+    let declared_in_it = "void main() {\n    if (uv.x < -1.0) {\n        float k = DATE.x + DATE.y + DATE.z + DATE.w;\n        fragColor = vec4(k);\n        return;\n    }\n    int k = 0;\n    k++;\n    fragColor = vec4(float(k));\n}\n";
+    assert!(keeper_in_the_picture(declared_in_it).is_empty());
+    let a_clock = "void main() {\n    float seconds = DATE.w;\n    fragColor = vec4(fract(seconds / 60.0));\n}\n";
+    assert!(keeper_in_the_picture(a_clock).is_empty());
+    let closely_written = "void main() {\n    float timeSum=DATE.x+DATE.y+DATE.z+DATE.w;\n    if (uv.x<-1.0) { fragColor=vec4(timeSum); return; }\n    fragColor = vec4(0.5);\n}\n";
+    assert!(keeper_in_the_picture(closely_written).is_empty());
+    // A branch that CAN be taken is no keeping place; nor is a question
+    // asked of the keeper; and the frame count with the year is a keeper
+    // though the rest of the date is not named.
+    let taken_after_all = "void main() {\n    float keep = DATE.x + DATE.y + DATE.z + DATE.w;\n    if (uv.x < -1.0 || PASSINDEX == 0) {\n        fragColor = vec4(keep);\n        return;\n    }\n    fragColor = vec4(0.5);\n}\n";
+    assert_eq!(keeper_in_the_picture(taken_after_all).len(), 1);
+    let asked_of = "void main() {\n    float keep = DATE.x + DATE.y + DATE.z + DATE.w;\n    vec3 col = vec3(0.5);\n    if (keep > 0.0) { col += 0.1; }\n    fragColor = vec4(col, 1.0);\n}\n";
+    assert_eq!(keeper_in_the_picture(asked_of).len(), 1);
+    let the_year_and_the_frames = "float bias() {\n    float k = (float(FRAMEINDEX) + DATE.x) * 1e-6;\n    return k;\n}\nvoid main() {\n    fragColor = vec4(bias());\n}\n";
+    assert_eq!(keeper_in_the_picture(the_year_and_the_frames), ["return k"]);
+}

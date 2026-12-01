@@ -119,8 +119,10 @@ pub struct PacingSnapshot {
     pub interval_max_ms: f32,
     /// Frames counted in those figures.
     pub intervals: u32,
-    /// Of those, frames started more than half a frame late: a screen
-    /// showing every frame showed the one before twice.
+    /// Late frames in the last five seconds: the refreshes that showed no
+    /// new frame — those missed by frames started more than half a frame
+    /// late, or, where frames come evenly but too few, how many the show
+    /// fell short of its rate by; the greater of the two.
     pub late_frames: u32,
     /// Each output window's presents since it opened.
     pub outputs: Vec<OutputPacing>,
@@ -171,6 +173,12 @@ pub struct PacingSnapshot {
     /// only while it is seen.
     #[serde(default)]
     pub tiles_seen: Vec<usize>,
+    /// Those of them left undrawn now, by index: off-air channels heavy to
+    /// draw, whose tiles' draws made frames start late — each is drawn for
+    /// its tile again after a second, then two, four, eight, for as long
+    /// as its draws keep doing so. Its tile shows its last picture.
+    #[serde(default)]
+    pub tiles_resting: Vec<usize>,
     /// How busy the GPU is (0–100), as the OS reports it (macOS: the
     /// accelerator's "Device Utilization %"); absent where it does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1339,6 +1347,9 @@ pub struct MonitorSnapshot {
 pub struct MidiSnapshot {
     pub devices: Vec<MidiDeviceSnapshot>,
     pub mappings: Vec<MidiMappingSnapshot>,
+    /// The show's mappings of controllers that are not connected: each
+    /// controller's name, and how many wait for it.
+    pub waiting: Vec<(String, usize)>,
     pub learn_active: bool,
     pub learn_target: Option<String>,
 }
@@ -1432,14 +1443,18 @@ pub struct ScreenCaptureDeckSnapshot {
 /// See spec/program-tap.md.
 #[derive(Clone, Serialize, utoipa::ToSchema)]
 pub struct TapDeckSnapshot {
-    /// `"master_program"` or `"channel"`.
+    /// `"master_program"`, `"channel"` or `"bus"`.
     pub kind: String,
     /// Channel UUID when `kind` is `"channel"`.
     pub channel_uuid: Option<String>,
+    /// Bus UUID when `kind` is `"bus"`: the layer shows that bus's program
+    /// as it is shown, a frame late. (Left out for any other kind.)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bus_uuid: Option<String>,
     /// Resolved display name for the tap point.
     pub label: String,
-    /// False when the tapped channel no longer exists. The deck keeps its
-    /// effects and mappings and renders black.
+    /// False when the tapped channel or bus no longer exists. The deck keeps
+    /// its effects and mappings and renders black.
     pub bound: bool,
 }
 
@@ -1629,6 +1644,7 @@ mod tests {
             midi: MidiSnapshot {
                 devices: vec![],
                 mappings: vec![],
+                waiting: vec![],
                 learn_active: false,
                 learn_target: None,
             },
@@ -1738,6 +1754,7 @@ mod tests {
             midi: MidiSnapshot {
                 devices: vec![],
                 mappings: vec![],
+                waiting: vec![],
                 learn_active: false,
                 learn_target: None,
             },

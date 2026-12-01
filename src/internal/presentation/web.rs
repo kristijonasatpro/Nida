@@ -140,6 +140,103 @@ pub fn is_page_program(path: &str) -> bool {
             .is_some_and(|name| name == "com.apple.WebKit.WebContent")
 }
 
+/// A rectangle as the screens are laid out, in points: (x, y, width,
+/// height), y upwards.
+type Rect = (f64, f64, f64, f64);
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+/// How much of `window` lies on `screen`, in square points.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn area_on(window: Rect, screen: Rect) -> f64 {
+    let wide = (window.0 + window.2).min(screen.0 + screen.2) - window.0.max(screen.0);
+    let high = (window.1 + window.3).min(screen.1 + screen.3) - window.1.max(screen.1);
+    if wide > 0.0 && high > 0.0 {
+        wide * high
+    } else {
+        0.0
+    }
+}
+
+/// Whether two lengths, or places, are the same to within half a point.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.5
+}
+
+/// The places — each its bottom-left corner — where a web talk's window of
+/// `size` has `sliver` points of itself, each way, in a corner of screen
+/// `home` of `screens` and the rest of itself on no screen at all: the
+/// bottom corners before the top ones, the right before the left. None,
+/// when every corner of that screen has another screen beside it. (A
+/// screen that mirrors `home` — the same rectangle — is `home`.)
+///
+/// A window wholly off every screen is not drawn by the window server of
+/// every Mac: on an M5 Max with three displays (2026-11-16) `ScreenCaptureKit`
+/// gave nothing at all of such a window — no sample of any kind, stream
+/// after stream — and a web talk never came on, where a Mac mini with one
+/// display gives sixty frames a second. Tried there: with one pixel of the
+/// window on a screen it comes on. The rest of it stays out of sight.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn corner_places(screens: &[Rect], home: usize, size: (f64, f64), sliver: f64) -> Vec<(f64, f64)> {
+    let Some(&(x, y, w, h)) = screens.get(home) else {
+        return Vec::new();
+    };
+    let (wide, high) = size;
+    // A sliver that is one: some of the window, less than all of it, and
+    // no more than the screen has.
+    if !(sliver > 0.0 && sliver < wide.min(high) && sliver <= w.min(h)) {
+        return Vec::new();
+    }
+    let mirrors = |other: Rect| near(other.0, x) && near(other.1, y) && near(other.2, w) && near(other.3, h);
+    let (right, left) = (x + w - sliver, x - (wide - sliver));
+    let (below, above) = (y - (high - sliver), y + h - sliver);
+    [(right, below), (left, below), (right, above), (left, above)]
+        .into_iter()
+        .filter(|&(at_x, at_y)| {
+            screens
+                .iter()
+                .all(|&other| mirrors(other) || !overlap((at_x, at_y, wide, high), other))
+        })
+        .collect()
+}
+
+/// Where a web talk's window goes, among `screens` — the first of them the
+/// one preferred — and on which: `sizes` says how large it is on each (so
+/// many pixels are fewer points on a Retina screen). Where it is (`now`),
+/// while that is still such a corner of a screen, at that screen's size —
+/// a window is not moved about for nothing; else the first corner of the
+/// first screen that has one. `None` when there is no such place: every
+/// screen hemmed in, or no screen at all.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn window_place(
+    screens: &[Rect],
+    sizes: &[(f64, f64)],
+    sliver: f64,
+    now: Option<Rect>,
+) -> Option<(usize, (f64, f64))> {
+    let on = |screen: usize| {
+        let size = sizes.get(screen).copied()?;
+        Some((size, corner_places(screens, screen, size, sliver)))
+    };
+    if let Some(now) = now {
+        // The place itself, not where the window happens to be near it.
+        let still = (0..screens.len()).find_map(|screen| {
+            let (size, places) = on(screen)?;
+            let fits = near(size.0, now.2) && near(size.1, now.3);
+            let at = places.into_iter().find(|at| near(at.0, now.0) && near(at.1, now.1))?;
+            fits.then_some((screen, at))
+        });
+        if still.is_some() {
+            return still;
+        }
+    }
+    (0..screens.len()).find_map(|screen| Some((screen, on(screen)?.1.into_iter().next()?)))
+}
+
 /// How many steps on from the first a walk to slide `n` takes, at most.
 fn walk(n: u32) -> u32 {
     n.clamp(1, MAX_WALK) - 1
@@ -237,7 +334,9 @@ mod mac {
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     use super::{
-        go_to_js, is_page_program, key_of, restore_js, step_js, walk, WebEngine, WebEvent,
+area_on, go_to_js, is_page_program, key_of, near, restore_js, step_js, walk, window_place,
+        Rect,
+        WebEngine, WebEvent,
         LOAD_TIMEOUT, POSITION_JS, READY_JS, SETTLED_JS,
     };
     use crate::engine::value::presentation::Go;
@@ -248,6 +347,142 @@ mod mac {
 
     /// Where web talks' windows are: off every screen.
     const OFF_SCREEN: f64 = -40_000.0;
+
+    /// How much of a web talk's window lies in a screen's corner, each
+    /// way, in points (see `corner_places`).
+    const SLIVER: f64 = 2.0;
+
+    /// `NSWindowCollectionBehavior`: on the screen whichever Space it
+    /// shows, also beside a window in full screen and in another program's
+    /// set — the page is drawn wherever the operator goes; hidden from
+    /// Mission Control; not one of the windows Command-backquote goes
+    /// round.
+    /// (`CanJoinAllSpaces | Transient | IgnoresCycle | FullScreenAuxiliary
+    /// | CanJoinAllApplications`.)
+    const OUT_OF_THE_WAY: usize = 1 | (1 << 3) | (1 << 6) | (1 << 8) | (1 << 18);
+
+    fn rect_of(frame: NSRect) -> Rect {
+        (
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        )
+    }
+
+    /// A place asked for by hand, for a Mac where a web talk does not come
+    /// on with a corner of its window on a screen: `NIDA_WEB_TALK_AT=x,y`,
+    /// the window's bottom-left corner in `AppKit`'s coordinates.
+    fn asked_place() -> Option<NSPoint> {
+        let at = std::env::var("NIDA_WEB_TALK_AT").ok()?;
+        let point = at
+            .split_once(',')
+            .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
+        if let Some((x, y)) = point {
+            return Some(NSPoint::new(x, y));
+        }
+        log::warn!("NIDA_WEB_TALK_AT={at}: not `x,y` — left to Nida");
+        None
+    }
+
+    /// Where a web talk's window for a picture of `pixels` goes, how large
+    /// it is there and at how many pixels to a point: a sliver of it in a
+    /// corner of a screen — the one with the menu bar before the others,
+    /// which does not change as the operator clicks about — and the rest
+    /// of it on no screen (see `corner_places`), at that screen's pixels
+    /// to a point. Kept where it is (`now`) while that still holds. Off
+    /// every screen, as it used to be, only when no screen has such a
+    /// corner.
+    fn plan(mtm: MainThreadMarker, pixels: (u32, u32), now: Option<NSRect>) -> (NSPoint, NSSize, f64) {
+        let screens = NSScreen::screens(mtm);
+        let scales: Vec<f64> = screens
+            .iter()
+            .map(|screen| screen.backingScaleFactor().max(1.0))
+            .collect();
+        let first = scales.first().copied().unwrap_or(1.0);
+        let rects: Vec<Rect> = screens.iter().map(|screen| rect_of(screen.frame())).collect();
+        let sizes: Vec<(f64, f64)> = scales
+            .iter()
+            .map(|scale| {
+                let size = points(pixels, *scale);
+                (size.width, size.height)
+            })
+            .collect();
+        if let Some(asked) = asked_place() {
+            // At the pixels to a point of the screen it is then on: the
+            // one most of it lies on, as AppKit has it.
+            let on = (0..rects.len())
+                .map(|i| (i, area_on((asked.x, asked.y, sizes[i].0, sizes[i].1), rects[i])))
+                .filter(|(_, area)| *area > 0.0)
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            let scale = on.map_or(first, |(i, _)| scales[i]);
+            return (asked, points(pixels, scale), scale);
+        }
+        if let Some((screen, (x, y))) = window_place(&rects, &sizes, SLIVER, now.map(rect_of)) {
+            return (
+                NSPoint::new(x, y),
+                NSSize::new(sizes[screen].0, sizes[screen].1),
+                scales[screen],
+            );
+        }
+        log::warn!(
+            "Web talk: no corner of a screen for its window — off every screen, where some Macs \
+             give no picture of it"
+        );
+        (NSPoint::new(OFF_SCREEN, OFF_SCREEN), points(pixels, first), first)
+    }
+
+    /// Put a page's window where `plan` says, at its size and pixels to a
+    /// point there. Says whether anything of it changed.
+    fn settle(mtm: MainThreadMarker, page: &Page) -> bool {
+        let frame = page.window.frame();
+        let (at, size, scale) = plan(mtm, page.pixels, Some(frame));
+        let resized = !near(size.width, frame.size.width) || !near(size.height, frame.size.height);
+        if resized {
+            page.window.setContentSize(size);
+        }
+        // The page's zoom goes by the pixels to a point, which can change
+        // with the size in points staying as it was (twice the pixels on a
+        // screen of twice as many to a point).
+        if (page.scale.get() - scale).abs() > f64::EPSILON {
+            page.scale.set(scale);
+            // SAFETY: WKWebView's documented property.
+            unsafe {
+                let _: () = msg_send![&*page.web, setPageZoom: 1.0 / scale];
+            }
+        }
+        // To the point: a window a fraction off its place has a fraction
+        // of itself on the screen beside it.
+        let origin = page.window.frame().origin;
+        #[allow(clippy::float_cmp)] // The very place, or it is put there.
+        let off = at.x != origin.x || at.y != origin.y;
+        // Unless it was put there and AppKit left it where it is now: not
+        // asked again every second for ever.
+        let wanted = ((at.x, at.y), (origin.x, origin.y));
+        if !off || page.left_at.get() == Some(wanted) {
+            return resized;
+        }
+        page.window.setFrameOrigin(at);
+        let now = page.window.frame().origin;
+        page.left_at.set(Some(((at.x, at.y), (now.x, now.y))));
+        true
+    }
+
+    /// Each page's window where it belongs now: a screen plugged in beside
+    /// the corner it was at, or the screen it was on gone, and it is moved.
+    fn settle_windows() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        PAGES.with_borrow(|pages| {
+            for page in pages.values() {
+                if settle(mtm, page) {
+                    let at = page.window.frame().origin;
+                    log::info!("Web talk: its window moved to {}, {}", at.x, at.y);
+                }
+            }
+        });
+    }
 
     /// How often a page opening is looked at, until it is set up.
     const WATCH_EVERY: Duration = Duration::from_millis(150);
@@ -281,7 +516,15 @@ mod mac {
         opened: Instant,
         /// Set up, at its slide, said ready.
         ready: bool,
+        /// The pixels to a point its zoom was last set for.
+        scale: Cell<f64>,
+        /// Where its window was last put and where `AppKit` then had it
+        /// (see `settle`).
+        left_at: Cell<Option<Left>>,
     }
+
+    /// Where a window was put, and where it then was.
+    type Left = ((f64, f64), (f64, f64));
 
     /// A page asked to answer before its process is ended: by its token,
     /// and whether it has.
@@ -423,15 +666,12 @@ mod mac {
         fn resize(&mut self, key: &str, pixels: (u32, u32)) {
             let key = key.to_string();
             on_main(move |mtm| {
-                let scale = screen_scale(mtm);
                 PAGES.with_borrow_mut(|pages| {
                     if let Some(page) = pages.get_mut(&key) {
-                        page.window.setContentSize(points(pixels, scale));
-                        // SAFETY: WKWebView's documented property.
-                        unsafe {
-                            let _: () = msg_send![&*page.web, setPageZoom: 1.0 / scale];
-                        }
+                        // Another size has another place: its corner on
+                        // the screen, the rest off it.
                         page.pixels = pixels;
+                        settle(mtm, page);
                     }
                 });
             });
@@ -448,6 +688,11 @@ mod mac {
                     }
                     Some(page.generation)
                 });
+                // A step that goes nowhere is said: the talk's picture
+                // standing still looks the same whatever stopped it.
+                if generation.is_none() {
+                    log::warn!("Web talk: {to:?} not sent — no page is open for {key}");
+                }
                 // Where it went: asked once the page has moved.
                 if let Some(generation) = generation {
                     after(Duration::from_millis(150), move || {
@@ -472,11 +717,6 @@ mod mac {
         fn poll(&mut self) -> Vec<WebEvent> {
             self.rx.try_iter().collect()
         }
-    }
-
-    /// The main screen's pixels to a point.
-    fn screen_scale(mtm: MainThreadMarker) -> f64 {
-        NSScreen::mainScreen(mtm).map_or(1.0, |s| s.backingScaleFactor().max(1.0))
     }
 
     /// A picture `pixels` big, in points at `scale` pixels to a point.
@@ -504,9 +744,8 @@ mod mac {
         // The picture's pixels at the screen's pixels to a point: the page
         // laid out as at the picture's size (zoomed by as much), drawn at
         // its pixels.
-        let scale = screen_scale(mtm);
-        let size = points(pixels, scale);
-        let frame = NSRect::new(NSPoint::new(OFF_SCREEN, OFF_SCREEN), size);
+        let (at, size, scale) = plan(mtm, pixels, None);
+        let frame = NSRect::new(at, size);
         // SAFETY: a borderless window made on the main thread, kept in PAGES
         // until it is closed.
         let window = unsafe {
@@ -525,6 +764,16 @@ mod mac {
         // Nida hidden (⌘H) must not hide the page: its picture would stop.
         window.setCanHide(false);
         window.setTitle(&NSString::from_str("Nida — web talk"));
+        // A corner of it is on a screen now: no shadow round that corner,
+        // and out of the way of Spaces, Mission Control and ⌘`. Behind
+        // every other window, where it is given frames as well as in
+        // front (tried on the Mac that gave none off every screen).
+        // SAFETY: NSWindow's documented properties.
+        unsafe {
+            let _: () = msg_send![&*window, setHasShadow: Bool::NO];
+            let _: () = msg_send![&*window, setCollectionBehavior: OUT_OF_THE_WAY];
+        }
+        log::info!("Web talk: its window at {}, {}", at.x, at.y);
         // SAFETY: WebKit's own classes, linked; each call as documented —
         // `_setWindowOcclusionDetectionEnabled:` and
         // `setInactiveSchedulingPolicy:` only when the class answers them.
@@ -583,6 +832,8 @@ mod mac {
                     slide,
                     opened: Instant::now(),
                     ready: false,
+                    scale: Cell::new(scale),
+                    left_at: Cell::new(None),
                 },
             );
         });
@@ -893,7 +1144,8 @@ mod mac {
 
     /// While pages are open, the sound side told their processes each
     /// second: `WebKit` starts its media process when a page first needs
-    /// it, and again should it end.
+    /// it, and again should it end. And each page's window looked at:
+    /// whether it is still where it belongs (see `settle_windows`).
     fn keep_telling() {
         if !TELLING.replace(true) {
             tell_on();
@@ -904,6 +1156,7 @@ mod mac {
     /// are open.
     fn tell_on() {
         tell_processes();
+        settle_windows();
         if PAGES.with_borrow(HashMap::is_empty) {
             TELLING.set(false);
         } else {
@@ -985,8 +1238,13 @@ mod mac {
         };
         let (web, window) = (page.web.clone(), page.window.clone());
         run_script(&page.web, &script, move |result| {
-            if !js_true(result) {
+            // In the log, which way the step went: a talk that does not
+            // move was told, or was sent its key — or neither is there.
+            if js_true(result) {
+                log::info!("Web talk: {to:?} — its deck was told");
+            } else {
                 press(&web, &window, code, ch);
+                log::info!("Web talk: {to:?} — its key sent (key code {code})");
             }
         });
     }
@@ -1443,6 +1701,163 @@ impl WebEngine for FakeWeb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How much of `window` lies on `screen`: (width, height), nothing as
+    /// (0, 0).
+    fn on_screen(window: Rect, screen: Rect) -> (f64, f64) {
+        let wide = (window.0 + window.2).min(screen.0 + screen.2) - window.0.max(screen.0);
+        let high = (window.1 + window.3).min(screen.1 + screen.3) - window.1.max(screen.1);
+        if wide > 0.0 && high > 0.0 {
+            (wide, high)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// One screen: 2 points of the window, each way, in each of its four
+    /// corners in turn — bottom right first — and nothing more of it; so
+    /// too for a window larger than the screen.
+    #[test]
+    fn a_web_talks_window_has_a_corner_on_the_screen_and_the_rest_off_it() {
+        let screens = [(0.0, 0.0, 1920.0, 1080.0)];
+        for size in [(1280.0, 720.0), (2560.0, 1440.0)] {
+            let places = corner_places(&screens, 0, size, 2.0);
+            assert_eq!(
+                places,
+                [
+                    (1918.0, 2.0 - size.1),
+                    (2.0 - size.0, 2.0 - size.1),
+                    (1918.0, 1078.0),
+                    (2.0 - size.0, 1078.0),
+                ]
+            );
+            for at in places {
+                assert_eq!(on_screen((at.0, at.1, size.0, size.1), screens[0]), (2.0, 2.0));
+            }
+        }
+        let at = window_place(&screens, &[(2560.0, 1440.0)], 2.0, None);
+        assert_eq!(at, Some((0, (1918.0, -1438.0))));
+        assert_eq!(area_on((1918.0, -1438.0, 2560.0, 1440.0), screens[0]), 4.0);
+        assert_eq!(area_on((1920.0, 0.0, 100.0, 100.0), screens[0]), 0.0, "beside it");
+        assert_eq!(area_on((100.0, 100.0, 50.0, 20.0), screens[0]), 1000.0, "all of it");
+    }
+
+    /// A sliver that is none — nothing of the window, or all of it, or
+    /// more than the screen has — is no place at all.
+    #[test]
+    fn a_sliver_is_some_of_the_window_and_not_all_of_it() {
+        let screens = [(0.0, 0.0, 1920.0, 1080.0)];
+        let size = (100.0, 100.0);
+        for sliver in [0.0, -1.0, 100.0, 200.0, f64::NAN, f64::INFINITY] {
+            assert!(corner_places(&screens, 0, size, sliver).is_empty(), "{sliver}");
+        }
+        assert_eq!(corner_places(&screens, 0, size, 99.0).len(), 4);
+        assert!(corner_places(&screens, 0, (4000.0, 4000.0), 1081.0).is_empty());
+    }
+
+    /// Three screens side by side, the menu bar's the right-most (the desk
+    /// it was found on): its bottom-right corner. The screen in the
+    /// middle, a neighbour level with it on either side, has no corner
+    /// that will do — the sliver along the window's edge would lie on the
+    /// neighbour. Never a place where anything of the window lies on
+    /// another screen; a screen with one on every side has none, and
+    /// another screen's corner is taken; screens that mirror one another
+    /// are one screen.
+    #[test]
+    fn the_rest_of_the_window_lies_on_no_other_screen() {
+        // AppKit's coordinates: a 4K main screen, two Full HD screens to
+        // its left, their tops level with its top.
+        let desk = [
+            (0.0, 0.0, 3840.0, 2160.0),
+            (-1920.0, 1080.0, 1920.0, 1080.0),
+            (-3840.0, 1080.0, 1920.0, 1080.0),
+        ];
+        let size = (2560.0, 1440.0);
+        let sizes = [size; 3];
+        assert_eq!(window_place(&desk, &sizes, 2.0, None), Some((0, (3838.0, -1438.0))));
+        let mut corners = 0;
+        for home in 0..desk.len() {
+            for at in corner_places(&desk, home, size, 2.0) {
+                corners += 1;
+                let window = (at.0, at.1, size.0, size.1);
+                for (i, screen) in desk.iter().enumerate() {
+                    let wanted = if i == home { (2.0, 2.0) } else { (0.0, 0.0) };
+                    assert_eq!(on_screen(window, *screen), wanted, "{at:?} of screen {home}");
+                }
+            }
+        }
+        // The main screen's three free corners (its top-left has the
+        // second screen beside it), none of the middle screen's, the two
+        // left corners of the left-most.
+        assert_eq!(corners, 5);
+        assert!(corner_places(&desk, 1, size, 2.0).is_empty(), "the middle screen");
+
+        // Screens stacked, with a gap between them.
+        let stacked = [(0.0, 0.0, 1920.0, 1080.0), (0.0, 1200.0, 1920.0, 1080.0)];
+        assert_eq!(
+            corner_places(&stacked, 0, (1280.0, 720.0), 2.0),
+            [(1918.0, -718.0), (-1278.0, -718.0)],
+            "its top corners have the screen above beside them"
+        );
+
+        let hemmed = [
+            (0.0, 0.0, 1000.0, 1000.0),
+            (-3000.0, -3000.0, 3000.0, 7000.0),
+            (1000.0, -3000.0, 3000.0, 7000.0),
+        ];
+        let small = (500.0, 500.0);
+        assert!(corner_places(&hemmed, 0, small, 2.0).is_empty());
+        let (screen, at) = window_place(&hemmed, &[small; 3], 2.0, None).expect("another screen's");
+        assert_eq!(screen, 1);
+        assert_eq!(on_screen((at.0, at.1, 500.0, 500.0), hemmed[0]), (0.0, 0.0));
+        assert_eq!(window_place(&[], &[], 2.0, None), None, "no screen at all");
+
+        // Two screens showing the same picture are one: its corners.
+        let mirrored = [(0.0, 0.0, 1920.0, 1080.0), (0.0, 0.0, 1920.0, 1080.0)];
+        assert_eq!(corner_places(&mirrored, 0, (1280.0, 720.0), 2.0).len(), 4);
+        assert_eq!(
+            window_place(&mirrored, &[(1280.0, 720.0); 2], 2.0, None),
+            Some((0, (1918.0, -718.0)))
+        );
+    }
+
+    /// A window stays where it is while that is still a corner of a
+    /// screen, and is put at that very corner when it is a fraction off
+    /// it; it is moved when a screen comes to lie under the rest of it,
+    /// or its screen goes. On a screen of other pixels to a point it is
+    /// another size, and placed for that.
+    #[test]
+    fn a_web_talks_window_is_moved_only_when_its_place_is_one_no_more() {
+        let one = [(0.0, 0.0, 1920.0, 1080.0)];
+        let size = (1920.0, 1080.0);
+        let (_, at) = window_place(&one, &[size], 2.0, None).expect("a place");
+        let now = Some((at.0, at.1, size.0, size.1));
+        // Another screen to the left: stays, though the left screen is the
+        // first now.
+        let two = [(-1920.0, 0.0, 1920.0, 1080.0), (0.0, 0.0, 1920.0, 1080.0)];
+        assert_eq!(window_place(&two, &[size; 2], 2.0, now), Some((1, at)));
+        // A quarter of a point off its corner: the corner itself.
+        let off = Some((at.0 + 0.25, at.1, size.0, size.1));
+        assert_eq!(window_place(&one, &[size], 2.0, off), Some((0, at)));
+        // A screen plugged in below and to the right, under the window.
+        let under = [(0.0, 0.0, 1920.0, 1080.0), (1920.0, -1080.0, 1920.0, 1080.0)];
+        let (screen, moved) = window_place(&under, &[size; 2], 2.0, now).expect("another place");
+        assert_eq!((screen, moved), (0, (-1918.0, -1078.0)));
+        assert_eq!(on_screen((moved.0, moved.1, size.0, size.1), under[1]), (0.0, 0.0));
+        // Its screen gone: a corner of the one left.
+        let left = [(-1920.0, 0.0, 1920.0, 1080.0)];
+        let (_, moved) = window_place(&left, &[size], 2.0, now).expect("the screen left");
+        assert_eq!(on_screen((moved.0, moved.1, size.0, size.1), left[0]), (2.0, 2.0));
+        // The same place, but the screen now has two pixels to a point:
+        // the window is half as many points there, and placed for that.
+        let half = (960.0, 540.0);
+        assert_eq!(window_place(&one, &[half], 2.0, now), Some((0, (1918.0, -538.0))));
+        // In a top corner the place is the same whatever the size, the
+        // size is not: it is not left as it is, too large by half.
+        let above = Some((1918.0, 1078.0, size.0, size.1));
+        assert_eq!(window_place(&one, &[size], 2.0, above), Some((0, (1918.0, 1078.0))));
+        assert_eq!(window_place(&one, &[half], 2.0, above), Some((0, (1918.0, -538.0))));
+    }
 
     #[test]
     fn a_clickers_steps_are_the_arrow_keys_an_html_deck_answers_to() {

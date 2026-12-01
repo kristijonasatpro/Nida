@@ -15,6 +15,7 @@ pub mod lut;
 pub mod mask;
 pub mod nv12;
 pub mod on_screen;
+pub mod pictures;
 pub mod pipeline;
 pub mod placed_picture;
 pub mod playlist_mix;

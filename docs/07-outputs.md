@@ -199,6 +199,21 @@ it; **Remove bus** is in the same menu. The bus's own screen — the output and
 surface its **Screen:** picker made, named after it — takes the new name too,
 unless you have renamed that output yourself.
 
+**Size and place…**, in the same right-click menu, says which part of the
+show's picture the bus is. A new bus is the whole picture. An LED wall that
+is a strip of it — 3840 × 1024 of a 3840 × 2160 show, 568 from the top, say —
+is a bus of that part: a small window shows the part as one line, width ×
+height at left, top, in the show's pixels (`3840 × 1024 at 0, 568`); type
+over it and press Enter (or **Set**). Between the numbers may stand
+spaces, `×` or `x`, a comma, the word `at` and the like (`+`, `@`, `;`,
+`:`); width and height alone keep the place; what is typed is held within
+the picture, and a line that is no such part — or not finished — is not
+taken. While the window is open the keyboard is its field's: Enter and
+Space type or set there, and are the show's keys again once it closes. Esc leaves the bus as it was. **Whole picture**,
+next to it in the menu, makes the bus all of the picture again. Both act at
+once, on air too: everything that shows the bus — its screen, an output
+following it, a layer of it — shows that part.
+
 **Screens** follow a bus through the card's **Screen:** picker. It lists the
 monitors and each connected Blackmagic device — **UltraStudio Monitor 3G
 (Blackmagic)**, say: chosen, the bus goes out on that device's HDMI and SDI
@@ -209,6 +224,15 @@ in the Outputs panel — **Master** by default, or any bus. You can change it
 while recording or streaming; the size of the picture stays the same. An
 output that follows a bus sends only that bus's region of the master, as a
 screen does.
+
+A bus on a screen keeps its own shape: it is shown whole, as large as fits,
+with black around it where the screen's shape is another — a 3840 × 1024 LED
+strip sent to a 1920 × 1080 monitor is a 1920 × 512 band across its middle,
+and a 16:9 bus on a 16:10 screen has a thin bar above and below. (To pull a
+bus over a screen of another shape on purpose, untick **Bind to shape** on
+the bus's surface in the Stage editor, or use an LED feed's **Stretch**.) A
+show that blends the edges of its outputs — projectors overlapping — draws
+every surface exactly as it is placed.
 
 ### Leaving a layer off one bus
 

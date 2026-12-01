@@ -483,6 +483,103 @@ mod hud_lines {
 
 /// The frames are there: the HUD frame, which is a picture, and eleven of
 /// lines.
+/// Every frame draws its picture, where it shows at another size than it
+/// is, with the lines Transform has for that too, word for word
+/// (`scripts/scaled_picture.glsl`) — not one sample.
+#[test]
+fn every_frame_draws_its_picture_with_the_scaled_picture_lines() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lines = std::fs::read_to_string(root.join("scripts/scaled_picture.glsl")).unwrap();
+    for name in LINE_FRAMES.iter().chain([&ART_FRAME]) {
+        let shader = std::fs::read_to_string(root.join(format!("shaders/{name}.fs"))).unwrap();
+        assert!(shader.contains(&lines), "{name}: the lines");
+        assert!(
+            shader.contains("        pic = sp_picture(kept_lo + clamp(at, 0.0, 1.0) * kept_size, pic_covers);"),
+            "{name}: its picture drawn with them"
+        );
+        assert_eq!(
+            shader.matches("pic = texture").count(),
+            1,
+            "{name}: and with one sample only where nothing of it shows"
+        );
+        assert!(!shader.contains("vec4 deep_pic = texture"), "{name}: nor deep inside");
+    }
+}
+
+/// A picture fitted inside a frame keeps the weight of its fine lines: a
+/// page of dark lines a pixel wide, one in four, fitted into each frame —
+/// at a little under its size — comes out as dark as the page is: the mean
+/// of its code values, well inside the frame, within a thirtieth of the
+/// page's own (0.75). One sample a pixel, as light, left it a tenth paler
+/// (0.845), sharp in bands and soft between them.
+#[test]
+fn a_picture_fitted_inside_a_frame_keeps_the_weight_of_its_lines() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).unwrap();
+    let (channel, _) = blue_under_red(&mut app);
+    let (_, wide, high) = picture(&mut app);
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("page.png");
+    image::RgbaImage::from_fn(wide, high, |x, _| {
+        let v = if x % 4 == 1 { 0 } else { 255 };
+        image::Rgba([v, v, v, 255])
+    })
+    .save(&page)
+    .unwrap();
+    let layer = id(send_cmd(
+        &mut app,
+        EngineCommand::AddImageDeck {
+            channel_uuid: channel,
+            path: page,
+        },
+    ));
+    // The page's weight in the middle third of the layer each way, clear
+    // of every frame's lines; and whether all of it is the page, solid.
+    let weight = |pixels: &[[f32; 4]]| {
+        let mut sum = 0.0;
+        let mut solid = true;
+        for y in high / 3..2 * high / 3 {
+            for x in wide / 3..2 * wide / 3 {
+                let px = pixels[(y * wide + x) as usize];
+                sum += srgb(px[0]);
+                solid &= px[3] > 0.99 && (px[0] - px[1]).abs() < 0.02 && (px[0] - px[2]).abs() < 0.02;
+            }
+        }
+        (sum / ((2 * high / 3 - high / 3) * (2 * wide / 3 - wide / 3)) as f32, solid)
+    };
+    let (as_it_is, _, _) = own(&mut app, &layer);
+    let (own_weight, solid) = weight(&as_it_is);
+    assert!(solid && (own_weight - 0.75).abs() < 0.005, "the page itself: {own_weight}");
+    for name in LINE_FRAMES.iter().chain([&ART_FRAME]) {
+        let effect = plain(&mut app, &layer, name);
+        set(&mut app, &effect, "inside", ParamValue::Bool(true));
+        set(&mut app, &effect, "fill", ParamValue::Bool(true));
+        let (pixels, w, h) = own(&mut app, &layer);
+        save(&pixels, w, h, &format!("{name}-inside-page"));
+        let (fitted, solid) = weight(&pixels);
+        assert!(solid, "{name}: the middle of the layer is the page alone");
+        assert!(
+            (fitted - 0.75).abs() < 0.033,
+            "{name}: the page fitted inside it weighs {fitted}, itself 0.75"
+        );
+        // And not inside it, in a window smaller than the layer (Size):
+        // the page fills the window at 0.83 of its size, drawn deep inside
+        // the frame by the same lines.
+        set(&mut app, &effect, "inside", ParamValue::Bool(false));
+        set(&mut app, &effect, "window", ParamValue::Float(0.83));
+        let (pixels, w, h) = own(&mut app, &layer);
+        save(&pixels, w, h, &format!("{name}-window-page"));
+        let (in_window, solid) = weight(&pixels);
+        assert!(solid, "{name}: the middle of its window is the page alone");
+        assert!(
+            (in_window - 0.75).abs() < 0.033,
+            "{name}: the page in a smaller window weighs {in_window}, itself 0.75"
+        );
+    }
+}
+
 #[test]
 fn the_library_has_the_frames() {
     let Some(gpu) = common::headless_gpu() else {
@@ -1608,7 +1705,18 @@ fn with_light_at(
     turn: f32,
     setup: impl FnOnce(&mut ShaderParams),
 ) -> Vec<[f32; 4]> {
-    let mut framed = Framed::new(ctx, &shader_file(name));
+    with_light_at_in(ctx, name, (W, H), turn, setup)
+}
+
+/// The same in a layer of another size.
+fn with_light_at_in(
+    ctx: &GpuContext,
+    name: &str,
+    (wide, high): (u32, u32),
+    turn: f32,
+    setup: impl FnOnce(&mut ShaderParams),
+) -> Vec<[f32; 4]> {
+    let mut framed = Framed::sized(ctx, &shader_file(name), wide, high, |_| ());
     setup(framed.settings());
     // Standing still, its time put there: the light goes 0.085 of the way
     // round a second, and the frame's phase counts tenths of seconds.
@@ -1986,6 +2094,563 @@ fn another_frame_takes_its_own_for_what_was_left_as_it_came() {
     );
 }
 
+/// What was set on a frame stays the layer's through a frame that comes
+/// with the same: Picture inside and Fill, ticked on the White neon, are
+/// the Neon ring's own too — and still ticked on the Electric frame after
+/// it, which comes with neither. (They were lost there: as the ring comes,
+/// they counted as never set.) What was never set is each frame's own.
+#[test]
+fn what_was_set_is_kept_through_a_frame_that_comes_with_the_same() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).unwrap();
+    let (_, layer) = blue_under_red(&mut app);
+    let ticked = |app: &VardaApp, effect: &str, name: &str| {
+        matches!(setting(app, effect, name), ParamValue::Bool(true))
+    };
+    let tube = id(frame(&mut app, &layer, Some("frame_neon_tube")));
+    assert!(!ticked(&app, &tube, "inside") && !ticked(&app, &tube, "fill"), "as it comes");
+    set(&mut app, &tube, "inside", ParamValue::Bool(true));
+    set(&mut app, &tube, "fill", ParamValue::Bool(true));
+    let ring = id(frame(&mut app, &layer, Some("frame_ring")));
+    assert!(ticked(&app, &ring, "inside") && ticked(&app, &ring, "fill"));
+    let electric = id(frame(&mut app, &layer, Some("frame_electric")));
+    assert!(ticked(&app, &electric, "inside"), "Picture inside, set two frames ago");
+    assert!(ticked(&app, &electric, "fill"), "Fill, set two frames ago");
+    // The ring's own backing (none) was never set: the Electric frame's own.
+    let backing = setting(&app, &electric, "backing");
+    assert!(matches!(backing, ParamValue::Float(v) if v > 0.9), "its own backing: {backing:?}");
+
+    // Nothing set: the ring's own, then the Electric frame's own.
+    id(frame(&mut app, &layer, None));
+    let ring = id(frame(&mut app, &layer, Some("frame_ring")));
+    assert!(ticked(&app, &ring, "inside") && ticked(&app, &ring, "fill"), "the ring as it comes");
+    let electric = id(frame(&mut app, &layer, Some("frame_electric")));
+    assert!(!ticked(&app, &electric, "inside") && !ticked(&app, &electric, "fill"));
+}
+
+/// …and through Undo: the frame taken away and brought back is the frame
+/// it was, what was brought to it the operator's still. (Made anew from
+/// what Undo keeps of an effect, it had forgotten.)
+#[test]
+fn what_was_set_is_kept_through_a_frame_brought_back_by_undo() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).unwrap();
+    let (_, layer) = blue_under_red(&mut app);
+    let ticked = |app: &VardaApp, effect: &str, name: &str| {
+        matches!(setting(app, effect, name), ParamValue::Bool(true))
+    };
+    let tube = id(frame(&mut app, &layer, Some("frame_neon_tube")));
+    set(&mut app, &tube, "inside", ParamValue::Bool(true));
+    set(&mut app, &tube, "fill", ParamValue::Bool(true));
+    id(frame(&mut app, &layer, Some("frame_ring")));
+    id(frame(&mut app, &layer, None));
+    send_cmd(&mut app, EngineCommand::Undo);
+    assert!(chain(&app, &layer).contains(&"frame_ring".to_string()), "Undo brings the ring back");
+    let electric = id(frame(&mut app, &layer, Some("frame_electric")));
+    assert!(ticked(&app, &electric, "inside"), "Picture inside, set before the Undo");
+    assert!(ticked(&app, &electric, "fill"), "Fill, set before the Undo");
+
+    // And a frame that was never away: its settings reset — the frame's
+    // own, then — and the reset undone are the operator's again.
+    id(frame(&mut app, &layer, None));
+    let tube = id(frame(&mut app, &layer, Some("frame_neon_tube")));
+    set(&mut app, &tube, "inside", ParamValue::Bool(true));
+    let ring = id(frame(&mut app, &layer, Some("frame_ring")));
+    send_cmd(
+        &mut app,
+        EngineCommand::ResetEffectParams {
+            effect_uuid: ring.clone(),
+            names: vec!["inside".to_string()],
+        },
+    );
+    send_cmd(&mut app, EngineCommand::Undo);
+    assert_eq!(effect_named(&app, &layer, "frame_ring"), ring, "the ring, there all along");
+    let electric = id(frame(&mut app, &layer, Some("frame_electric")));
+    assert!(ticked(&app, &electric, "inside"), "Picture inside, its reset undone");
+}
+
+/// A frame's settings reset are as the frame comes, and the operator's no
+/// more: the next frame takes its own. Picture inside, ticked on the
+/// White neon and brought to the Electric frame, is reset there — and
+/// ticked on the Neon ring after it, as the ring comes. (Reset, it was
+/// still taken along: the ring came without it.)
+#[test]
+fn a_setting_reset_is_not_taken_to_the_next_frame() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).unwrap();
+    let (_, layer) = blue_under_red(&mut app);
+    let ticked = |app: &VardaApp, effect: &str, name: &str| {
+        matches!(setting(app, effect, name), ParamValue::Bool(true))
+    };
+    for names in [Vec::new(), vec!["inside".to_string()]] {
+        let which = if names.is_empty() { "all reset" } else { "it alone reset" };
+        id(frame(&mut app, &layer, None));
+        let tube = id(frame(&mut app, &layer, Some("frame_neon_tube")));
+        set(&mut app, &tube, "inside", ParamValue::Bool(true));
+        let electric = id(frame(&mut app, &layer, Some("frame_electric")));
+        assert!(ticked(&app, &electric, "inside"), "{which}: brought along");
+        send_cmd(
+            &mut app,
+            EngineCommand::ResetEffectParams {
+                effect_uuid: electric.clone(),
+                names,
+            },
+        );
+        assert!(!ticked(&app, &electric, "inside"), "{which}: as the Electric frame comes");
+        let ring = id(frame(&mut app, &layer, Some("frame_ring")));
+        assert!(ticked(&app, &ring, "inside"), "{which}: as the ring comes");
+    }
+}
+
+/// What was brought to a frame is saved with the show, with the frame's
+/// effect — and nothing is, for an effect nothing was brought to: a show
+/// saved before has no such line, and is read as it was.
+#[test]
+fn what_was_brought_to_a_frame_is_saved_with_it() {
+    use varda::scene::EffectConfig;
+    let brought: EffectConfig = serde_json::from_str(
+        r#"{"uuid":"c0ffee01","path":"shaders/frame_ring.fs","carried":["fill","inside"]}"#,
+    )
+    .unwrap();
+    assert_eq!(brought.carried.iter().map(String::as_str).collect::<Vec<_>>(), ["fill", "inside"]);
+    let saved = serde_json::to_value(&brought).unwrap();
+    assert_eq!(saved["carried"], serde_json::json!(["fill", "inside"]));
+
+    let plain: EffectConfig =
+        serde_json::from_str(r#"{"uuid":"c0ffee02","path":"shaders/frame_ring.fs"}"#).unwrap();
+    assert!(plain.carried.is_empty());
+    let saved = serde_json::to_value(&plain).unwrap();
+    assert!(saved.get("carried").is_none(), "no line for nothing: {saved}");
+}
+
+/// Frame size is the size of the whole frame — its lines, their glow, how
+/// far in they sit: with the picture inside the frame, the picture has
+/// much more of the layer at Frame size 0 than as the frame comes (a
+/// half), and much less at 1. (It moved the picture's edge by a hundredth
+/// of the layer's height from end to end, the glow and the inset not at
+/// all: "frame size not changing".)
+#[test]
+fn frame_size_is_the_size_of_the_whole_frame() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).unwrap();
+    let (_, layer) = blue_under_red(&mut app);
+    let mut measured = 0;
+    for name in frame_names(&app) {
+        // The HUD frame's size goes by its picture, another way.
+        if name == "frame_hud" {
+            continue;
+        }
+        let effect = framed(&mut app, &layer, &name);
+        assert!(has(&app, &effect, "weight"), "{name}: no Frame size");
+        set(&mut app, &effect, "inside", ParamValue::Bool(true));
+        set(&mut app, &effect, "fill", ParamValue::Bool(true));
+        let mut the_picture = Vec::new();
+        for size in [0.0_f32, 0.5, 1.0] {
+            set(&mut app, &effect, "weight", ParamValue::Float(size));
+            let (pixels, wide, high) = own(&mut app, &layer);
+            save(&pixels, wide, high, &format!("{name}-frame-size-{size}"));
+            the_picture.push(share(&pixels, just_red));
+        }
+        let [small, as_it_comes, large] = the_picture[..] else {
+            unreachable!("three sizes");
+        };
+        assert!(
+            small > as_it_comes + 0.04 && as_it_comes > large + 0.06,
+            "{name}: the picture's share of the layer at Frame size 0, a half, 1: \
+             {small:.3}, {as_it_comes:.3}, {large:.3}"
+        );
+        measured += 1;
+    }
+    assert!(measured >= 11, "{measured} frames measured");
+    assert_eq!(app.gpu_context().errors.fault_count(), 0, "no GPU error drawing them");
+}
+
+/// A frame is no larger than its window has room for: in a narrow window
+/// (9:16) at Frame size 1, with the picture inside the frame, every frame
+/// still leaves the picture an opening. (At two and a half times its size
+/// the Stepped neon had none there.)
+#[test]
+fn a_frame_at_its_largest_leaves_the_picture_an_opening_in_a_narrow_window() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).unwrap();
+    let (_, layer) = blue_under_red(&mut app);
+    let mut measured = 0;
+    for name in frame_names(&app) {
+        if name == "frame_hud" {
+            continue;
+        }
+        let effect = framed(&mut app, &layer, &name);
+        set(&mut app, &effect, "shape", ParamValue::Long(4));
+        set(&mut app, &effect, "inside", ParamValue::Bool(true));
+        set(&mut app, &effect, "fill", ParamValue::Bool(true));
+        set(&mut app, &effect, "weight", ParamValue::Float(1.0));
+        let (pixels, wide, high) = own(&mut app, &layer);
+        save(&pixels, wide, high, &format!("{name}-narrow-at-its-largest"));
+        // The window is a third of the layer; the picture has a good part
+        // of the window still, in its middle.
+        let the_picture = share(&pixels, just_red);
+        assert!(the_picture > 0.03, "{name}: the picture has {the_picture:.4} of the layer");
+        let middle = at(&pixels, wide, high, 0.5, 0.5);
+        assert!(just_red(middle), "{name}: the picture in the middle: {middle:?}");
+        measured += 1;
+    }
+    assert!(measured >= 11, "{measured} frames measured");
+}
+
+/// The HUD frame's own glow — the see-through light its picture has round
+/// its lights — goes by Glow: none of it at 0, where the layer's picture
+/// is its own right up to the frame; all of it from a half up. (It was
+/// drawn in full whatever Glow said: a haze over the picture's corners
+/// that no setting took away.)
+#[test]
+fn the_hud_frames_own_glow_goes_by_glow() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).unwrap();
+    let (_, layer) = blue_under_red(&mut app);
+    let hud = framed(&mut app, &layer, "frame_hud");
+    set(&mut app, &hud, "inside", ParamValue::Bool(true));
+    set(&mut app, &hud, "fill", ParamValue::Bool(true));
+    set(&mut app, &hud, "weight", ParamValue::Float(0.0));
+    // No light going round: the glow alone.
+    set(&mut app, &hud, "anim", ParamValue::Long(5));
+    let mut the_picture = Vec::new();
+    let mut pictures = Vec::new();
+    for glow in [0.0_f32, 0.5, 1.0] {
+        set(&mut app, &hud, "glow", ParamValue::Float(glow));
+        let (pixels, wide, high) = own(&mut app, &layer);
+        save(&pixels, wide, high, &format!("hud-own-glow-{glow}"));
+        the_picture.push(share(&pixels, just_red));
+        pictures.push(pixels);
+    }
+    let [none, as_it_comes, most] = the_picture[..] else {
+        unreachable!("three settings");
+    };
+    // (0.057 more of the layer is the picture's own with all of the glow
+    // gone; 0.046 with only its bright part gone, the dim left; 0.075
+    // with the frame's soft shadows gone too, which are no glow.)
+    assert!(
+        none > as_it_comes + 0.052 && none < as_it_comes + 0.066,
+        "the picture's share of the layer at Glow 0 and a half: {none:.4}, {as_it_comes:.4}"
+    );
+    assert!(
+        (as_it_comes - most).abs() < 0.005,
+        "all of the glow from a half up: {as_it_comes:.4}, {most:.4}"
+    );
+    // The frame itself stays whole: where it all but hides the picture as
+    // it comes — its metal, to its soft edges — it does at Glow 0. (Those
+    // edges are see-through a little, and tinted by the glow beside them:
+    // taken for glow, they went with it.)
+    let hidden = |px: &[f32; 4]| px[0] < 0.2;
+    let lost = pictures[1]
+        .iter()
+        .zip(&pictures[0])
+        .filter(|(as_it_comes, none)| hidden(as_it_comes) && none[0] > 0.3)
+        .count();
+    assert_eq!(lost, 0, "pixels of the frame's metal gone at Glow 0");
+}
+
+/// What a frame's green light adds to a red picture: how many of the
+/// picture's pixels it lights, and the steepest step in it between one
+/// pixel of the picture and the next, across and down. (The picture
+/// itself: all of its red there and no blue, which a frame's own lights
+/// and their glow have.)
+fn light_on_the_picture(pixels: &[[f32; 4]], wide: u32, high: u32) -> (usize, f32) {
+    let green_at = |x: u32, y: u32| {
+        let px = pixels[(y * wide + x) as usize];
+        (px[0] > 0.98 && px[2] < 0.004 && solid(px)).then_some(px[1])
+    };
+    let mut steepest = 0.0_f32;
+    let mut lit = 0;
+    for y in 0..high - 1 {
+        for x in 0..wide - 1 {
+            let Some(here) = green_at(x, y) else { continue };
+            if here > 0.1 {
+                lit += 1;
+            }
+            for next in [green_at(x + 1, y), green_at(x, y + 1)].into_iter().flatten() {
+                steepest = steepest.max((here - next).abs());
+            }
+        }
+    }
+    (lit, steepest)
+}
+
+/// The HUD frame's light glows into the picture from each side of the
+/// frame's opening, and at a corner one side's goes over into the
+/// other's: with the light's head at each corner in turn, what it adds to
+/// the picture has no edge in it. (By the nearest side's light alone it
+/// had one, along the corner's diagonal — a wedge of haze over the
+/// picture, there only with Glow up: "on the angle if glow is on a bit it
+/// is not transparent".) Nor in a narrow layer, where both sides reach
+/// the middle: none down the middle, with the light on one side.
+#[test]
+fn the_hud_frames_light_has_no_edge_at_a_corner() {
+    let Some(ctx) = common::headless_gpu() else {
+        return;
+    };
+    // A thin frame, the picture inside it: most of the picture's edge is
+    // clear of the frame's own glow.
+    let thin = |settings: &mut ShaderParams| {
+        settings.set_float("glow", 1.0);
+        settings.set_color("light_colour", GREEN);
+        settings.set_float("weight", 0.0);
+        settings.set_bool("inside", true);
+        settings.set_bool("fill", true);
+    };
+    let aspect = aspect_of(W, H);
+    let round = 2.0 * aspect + 2.0;
+    // How far round the window each corner is, from the top left.
+    for (corner, turn) in [
+        ("top left", 0.0),
+        ("top right", aspect / round),
+        ("bottom right", 0.5),
+        ("bottom left", 0.5 + aspect / round),
+    ] {
+        let pixels = with_light_at(&ctx, ART_FRAME, turn, thin);
+        save(&pixels, W, H, &format!("frame_hud-light-at-the-{}", corner.replace(' ', "-")));
+        let (lit, steepest) = light_on_the_picture(&pixels, W, H);
+        assert!(lit > 500, "the light at the {corner} corner glows into the picture: {lit} pixels");
+        // (Under 0.02 as it glows in from both sides; 0.06 to 0.08 across
+        // the diagonal by the nearest side alone.)
+        assert!(
+            steepest < 0.035,
+            "the light at the {corner} corner: a step of {steepest:.3} in what it adds to the picture"
+        );
+    }
+
+    // A narrow layer, a thick frame: the light's head half way down the
+    // right side, the left side dark.
+    let (wide, high) = (216, 720);
+    let aspect = 0.3;
+    let turn = (aspect + 0.5) / (2.0 * aspect + 2.0);
+    let pixels = with_light_at_in(&ctx, ART_FRAME, (wide, high), turn, |settings| {
+        thin(settings);
+        settings.set_float("weight", 1.0);
+    });
+    save(&pixels, wide, high, "frame_hud-light-in-a-narrow-layer");
+    let (lit, steepest) = light_on_the_picture(&pixels, wide, high);
+    assert!(lit > 100, "the light glows into the narrow picture: {lit} pixels");
+    // (Under 0.01; 0.10 down the middle by the nearer of each two sides.)
+    assert!(
+        steepest < 0.035,
+        "in a narrow layer: a step of {steepest:.3} in what the light adds to the picture"
+    );
+}
+
+/// A line frame's glow is gone before the window's edge. Wider than the
+/// room its lines leave it there, it was cut off at the edge in a
+/// straight line: a faint plate round the frame wherever the layer does
+/// not fill the screen ("left overs from backing or similar"). Each line
+/// frame, the picture inside it and no backing, all of the light on: what
+/// Glow adds in the layer's outermost pixels is all but nothing.
+#[test]
+fn a_line_frames_glow_is_gone_before_the_windows_edge() {
+    let Some(ctx) = common::headless_gpu() else {
+        return;
+    };
+    for name in LINE_FRAMES {
+        // All of the light, breathing, at its brightest: 0.5 + 0.5 sin(1.3 t).
+        let turn = std::f32::consts::FRAC_PI_2 / 1.3 * 0.085;
+        let mut at_the_edge = Vec::new();
+        for glow in [0.0_f32, 1.0] {
+            let pixels = with_light_at(&ctx, name, turn, |settings| {
+                settings.set("anim", ParamValue::Long(4));
+                settings.set_float("glow", glow);
+                settings.set_bool("inside", true);
+                settings.set_bool("fill", true);
+                settings.set_float("backing", 0.0);
+            });
+            save(&pixels, W, H, &format!("{name}-glow-{glow}-at-the-edge"));
+            at_the_edge.push(
+                pixels
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        let (x, y) = (*i as u32 % W, *i as u32 / W);
+                        x == 0 || y == 0 || x == W - 1 || y == H - 1
+                    })
+                    .map(|(_, px)| px[3])
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let most = at_the_edge[1]
+            .iter()
+            .zip(&at_the_edge[0])
+            .map(|(with, without)| with - without)
+            .fold(0.0_f32, f32::max);
+        // (Under 0.02 of it there; 0.17 to 0.82 cut off at the edge.)
+        assert!(most < 0.03, "{name}: Glow adds {most:.3} at the layer's edge");
+    }
+}
+
+/// What a line frame's light adds to the picture inside it, in a layer
+/// `wide` × `high`, the light's head `turn` of the way round: how many of
+/// the picture's pixels are clear of the frame's lines, how many of those
+/// the light shows on, and the steepest step between one of them and the
+/// next, across and down, in what the light adds. (The frame red as the
+/// picture is, its light green: what is green is the light's.)
+fn light_inside(ctx: &GpuContext, name: &str, size: (u32, u32), turn: f32) -> (usize, usize, f32) {
+    light_inside_sized(ctx, name, size, turn, 0.5)
+}
+
+/// The same with the frame at another Frame size.
+fn light_inside_sized(
+    ctx: &GpuContext,
+    name: &str,
+    (wide, high): (u32, u32),
+    turn: f32,
+    frame_size: f32,
+) -> (usize, usize, f32) {
+    let draw = |glow: f32| {
+        with_light_at_in(ctx, name, (wide, high), turn, |settings| {
+            settings.set_float("weight", frame_size);
+            settings.set_float("glow", glow);
+            settings.set_color("frame_colour", [1.0, 0.0, 0.0, 1.0]);
+            settings.set_color("second_colour", [1.0, 0.0, 0.0, 1.0]);
+            settings.set_color("light_colour", GREEN);
+            settings.set_bool("inside", true);
+            settings.set_bool("fill", true);
+            settings.set_float("backing", 0.0);
+        })
+    };
+    // Without the glow, the lines alone: the picture clear of them is
+    // itself there and all round.
+    let lines = draw(0.0);
+    let pixels = draw(1.0);
+    let clear_at = |x: u32, y: u32| just_red(lines[(y * wide + x) as usize]);
+    let green_at = |x: u32, y: u32| {
+        let all_round = (x.saturating_sub(3)..=(x + 3).min(wide - 1))
+            .all(|i| (y.saturating_sub(3)..=(y + 3).min(high - 1)).all(|j| clear_at(i, j)));
+        all_round.then_some(pixels[(y * wide + x) as usize][1])
+    };
+    let mut steepest = 0.0_f32;
+    let (mut inside, mut lit) = (0, 0);
+    for y in 0..high - 1 {
+        for x in 0..wide - 1 {
+            let Some(here) = green_at(x, y) else { continue };
+            inside += 1;
+            if here > 0.02 {
+                lit += 1;
+            }
+            for next in [green_at(x + 1, y), green_at(x, y + 1)].into_iter().flatten() {
+                steepest = steepest.max((here - next).abs());
+            }
+        }
+    }
+    (inside, lit, steepest)
+}
+
+/// A line frame's light has no edge at a corner. How far round the window
+/// a point is goes by the window's nearest side, which is another across
+/// each corner's diagonal; by that alone, while the light's head went by a
+/// corner the frame's glow was lit on one side of the diagonal and not on
+/// the other — a wedge of light over the picture's corner. Each line
+/// frame, the light's head at each corner in turn: what the light adds to
+/// the picture inside the frame steps by little from one pixel to the
+/// next. Nor down the middle of a narrow layer, where the nearest side is
+/// the left on one hand and the right on the other; nor along the middle
+/// of a low one with the frame at its largest, between top and bottom.
+#[test]
+fn a_line_frames_light_has_no_edge_at_a_corner() {
+    let Some(ctx) = common::headless_gpu() else {
+        return;
+    };
+    let aspect = aspect_of(W, H);
+    let round = 2.0 * aspect + 2.0;
+    for name in LINE_FRAMES {
+        // (The Electric frame's bolts are jagged of themselves; the Neon
+        // ring's light goes by the angle, and has no corner to cross.)
+        if name == "frame_electric" {
+            continue;
+        }
+        let mut worst = 0.0_f32;
+        let (mut least, mut most_lit) = (usize::MAX, 0);
+        for turn in [0.0, aspect / round, 0.5, 0.5 + aspect / round] {
+            let (inside, lit, steepest) = light_inside(&ctx, name, (W, H), turn);
+            worst = worst.max(steepest);
+            least = least.min(inside);
+            most_lit = most_lit.max(lit);
+        }
+        assert!(least > 100_000, "{name}: {least} pixels of the picture clear of the lines");
+        assert!(most_lit > 500, "{name}: the light shows on {most_lit} pixels of the picture");
+        // (0.02 to 0.08, the glow's own slope beside a line; 0.10 to 0.64
+        // across the diagonal by the nearest side alone.)
+        assert!(worst < 0.09, "{name}: a step of {worst:.3} in what the light adds to the picture");
+        // A narrow layer: the light's head low on its right side, then
+        // high on its left. (The ring is small there, and the head of
+        // its light steep of itself.)
+        if name == "frame_ring" {
+            continue;
+        }
+        let narrow = (187, 720);
+        let mut worst = 0.0_f32;
+        let (mut least, mut most_lit) = (usize::MAX, 0);
+        for turn in [0.45, 0.95] {
+            let (inside, lit, steepest) = light_inside(&ctx, name, narrow, turn);
+            worst = worst.max(steepest);
+            least = least.min(inside);
+            most_lit = most_lit.max(lit);
+        }
+        assert!(least > 3000, "{name}, narrow: {least} pixels of the picture clear of the lines");
+        assert!(most_lit > 300, "{name}, narrow: the light shows on {most_lit} pixels of the picture");
+        // (Under 0.09; down the middle by one side's light alone, the
+        // Stepped neon 0.5, the Double neon and the HUD lines a third.)
+        assert!(worst < 0.10, "{name}, narrow: a step of {worst:.3} in what the light adds to the picture");
+        // A low, wide layer and the frame at its largest: its top and its
+        // bottom are near then. The light's head on the top, then the
+        // bottom, toward the right.
+        let low = (2160, 180);
+        let mut worst = 0.0_f32;
+        let (mut least, mut most_lit) = (usize::MAX, 0);
+        for turn in [0.4375, 0.524] {
+            let (inside, lit, steepest) = light_inside_sized(&ctx, name, low, turn, 1.0);
+            worst = worst.max(steepest);
+            least = least.min(inside);
+            most_lit = most_lit.max(lit);
+        }
+        assert!(least > 50_000, "{name}, low: {least} pixels of the picture clear of the lines");
+        assert!(most_lit > 30, "{name}, low: the light shows on {most_lit} pixels of the picture");
+        // (0.02 to 0.11; the Double neon 0.5 along the middle by the top's
+        // light alone on one hand and the bottom's on the other.)
+        assert!(worst < 0.15, "{name}, low: a step of {worst:.3} in what the light adds to the picture");
+    }
+}
+
+/// The Neon arrows' lines stop at the gap an arrow stands in, and their
+/// glow with them, as a line's end does: with no box round the arrow.
+/// (Taken out of a box round the gap, the glow ended at the box in
+/// straight lines — a patch round the arrow.) The light on an arrow: what
+/// it adds to the picture beside the gap steps by little.
+#[test]
+fn the_neon_arrows_glow_has_no_box_round_an_arrow() {
+    let Some(ctx) = common::headless_gpu() else {
+        return;
+    };
+    let aspect = aspect_of(W, H);
+    let round = 2.0 * aspect + 2.0;
+    // The light's head a little past the middle of the right side, then
+    // of the left: its brightest on the arrow there.
+    for turn in [(aspect + 0.5) / round + 0.02, (2.0 * aspect + 1.5) / round + 0.02] {
+        let (inside, lit, steepest) = light_inside(&ctx, "frame_neon_arrows", (W, H), turn);
+        assert!(inside > 100_000, "{inside} pixels of the picture clear of the lines");
+        assert!(lit > 5000, "the light shows on {lit} pixels of the picture");
+        // (0.05, the glow's own slope; 0.17 at the box's edges.)
+        assert!(steepest < 0.09, "a step of {steepest:.3} in what the light adds beside an arrow");
+    }
+}
+
 /// A name that is no frame — another effect's — is refused, and the layer
 /// left as it was.
 #[test]
@@ -2080,5 +2745,533 @@ fn cost_of_each_frame_at_4k() {
             stem(path),
             ms - alone
         );
+    }
+}
+
+// ── A picture drawn scaled by a frame, pixel by pixel ────────────────
+
+/// A frame on a picture of columns, each coloured by `column`, in a layer
+/// `wide` × `high`, `set` applied to the frame: the layer's middle line.
+fn columns_framed(
+    ctx: &GpuContext,
+    name: &str,
+    size: (u32, u32),
+    column: impl Fn(u32) -> [u8; 4],
+    set: impl FnOnce(&mut Effect),
+) -> Vec<[f32; 4]> {
+    columns_scaled_then_framed(ctx, name, size, column, None, set)
+}
+
+/// The same with the picture first scaled by a Transform to `scaled` of its
+/// size, where one is given: the frame's picture then comes from the pass
+/// that draws a Transform, not from the picture's own.
+fn columns_scaled_then_framed(
+    ctx: &GpuContext,
+    name: &str,
+    (wide, high): (u32, u32),
+    column: impl Fn(u32) -> [u8; 4],
+    scaled: Option<f32>,
+    set: impl FnOnce(&mut Effect),
+) -> Vec<[f32; 4]> {
+    let dir = tempfile::tempdir().unwrap();
+    let picture = dir.path().join("columns.png");
+    image::RgbaImage::from_fn(wide, high, |x, _| image::Rgba(column(x)))
+        .save(&picture)
+        .unwrap();
+    let mut deck = Deck::new_from_image(ctx, &picture, wide, high).expect("columns.png");
+    if let Some(scale) = scaled {
+        let shader = ISFShader::from_file(shader_file("transform")).expect("transform");
+        let mut transform = Effect::new(ctx, shader).expect("effect");
+        transform.params.set_float("scale", scale);
+        deck.add_effect(transform);
+    }
+    let shader = ISFShader::from_file(shader_file(name)).expect("a frame");
+    deck.add_effect(Effect::new(ctx, shader).expect("effect"));
+    set(deck.effects.last_mut().expect("the frame"));
+    let two = deck.effects.len() == 2;
+    let mut mixer = Mixer::new(ctx, wide, high).expect("mixer");
+    mixer.channel_mut(0).expect("a channel").add_deck(deck);
+    // (The first frame drawn: what the frame filters is made the frame it
+    // is first wanted.)
+    let mut framed = Framed { ctx, mixer, drawn: 0 };
+    framed.step();
+    let all = if two {
+        // (A layer's two textures take turns, one effect after another:
+        // after two, the picture is in the one not open to a test. Main's,
+        // then — the layer alone on it — its colour un-weighted again.)
+        let mut all = frame_pixels(ctx, framed.mixer.composite_texture());
+        for px in &mut all {
+            if px[3] > 0.0 {
+                *px = [px[0] / px[3], px[1] / px[3], px[2] / px[3], px[3]];
+            }
+        }
+        all
+    } else {
+        let deck = &framed.mixer.channel(0).expect("a channel").decks[0].deck;
+        frame_pixels(ctx, &deck.texture)
+    };
+    let row = (high / 2 * wide) as usize;
+    all[row..row + wide as usize].to_vec()
+}
+
+/// A code value (sRGB) as light.
+fn light_of(code: f32) -> f32 {
+    if code < 0.04045 {
+        code / 12.92
+    } else {
+        ((code + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// The frames' bicubic (`sp_bicubic`, `scripts/scaled_picture.glsl`) along a
+/// picture of columns of the values `codes`: its five samples — the two
+/// middle pixels as one, the one before, the one after, and the middle
+/// again above and below — weighed as it weighs them at a point `at` across
+/// and `down` of the way from one line to the next, and held within what
+/// the samples saw, each as far as it weighs.
+fn bicubic_of(codes: &[f32], at: f32, down: f32) -> f32 {
+    let code = |k: f32| codes[(k.max(0.0) as usize).min(codes.len() - 1)];
+    let weights = |f: f32| {
+        let (f2, f3) = (f * f, f * f * f);
+        [
+            -0.5 * f3 + f2 - 0.5 * f,
+            1.5 * f3 - 2.5 * f2 + 1.0,
+            -1.5 * f3 + 2.0 * f2 + 0.5 * f,
+            0.5 * f3 - 0.5 * f2,
+        ]
+    };
+    let first = (at - 0.5).floor();
+    let (x, y) = (weights(at - 0.5 - first), weights(down));
+    let (x12, y12) = (x[1] + x[2], y[1] + y[2]);
+    let middle = code(first) + (code(first + 1.0) - code(first)) * x[2] / x12;
+    let (before, after) = (code(first - 1.0), code(first + 2.0));
+    let (wl, wm, wr) = (x[0] * y12, x12 * (y[0] + y12 + y[3]), x[3] * y12);
+    let colour = (before * wl + middle * wm + after * wr) / (wl + wm + wr);
+    let held = |tap: f32, weight: f32| middle + (tap - middle) * (weight.abs() * 20.0).clamp(0.0, 1.0);
+    let (pl, pr) = (held(before, wl), held(after, wr));
+    colour.clamp(pl.min(pr).min(middle), pl.max(pr).max(middle))
+}
+
+/// In a window half the layer's size a frame shows the average of the two
+/// pixels each of its own covers — of their CODE values: a picture of one
+/// black column and three white, over and over, comes out mid-grey and
+/// white by turns (0.5 and 1 as code values), solid. One sample a pixel
+/// mixed the two as light: 0.735 for the grey. And so it is in a layer of
+/// 2160 lines and in one of 360: what the frame filters is the layer's own
+/// size (a frame's own pass made it 1080 lines whatever the layer's — a
+/// 4K slide filtered from a copy at half its size).
+#[test]
+fn a_frames_window_half_the_size_averages_the_code_values_of_each_pair() {
+    let Some(ctx) = common::headless_gpu() else {
+        return;
+    };
+    let lines = |x: u32| if x.is_multiple_of(4) { [0, 0, 0, 255] } else { [255; 4] };
+    for (wide, high) in [(640_u32, 360_u32), (3840, 2160)] {
+        for name in ["frame_neon_tube", ART_FRAME] {
+            let drawn = columns_framed(&ctx, name, (wide, high), lines, |e| e.params.set_float("window", 0.5));
+            // The window is the layer's middle half; well inside it.
+            let from = (wide / 4) as usize;
+            for k in (wide / 8) as usize..(3 * wide / 8) as usize {
+                let px = drawn[from + k];
+                let want = if k % 2 == 0 { light_of(0.5) } else { 1.0 };
+                assert!(
+                    (px[0] - want).abs() < 0.012 && (px[0] - px[1]).abs() < 0.01 && (px[0] - px[2]).abs() < 0.01,
+                    "{name}, {high} lines, the window's column {k}: {px:?}, not {want}"
+                );
+                assert!((px[3] - 1.0).abs() < 1e-3, "{name}, {high} lines, column {k}: solid, {}", px[3]);
+            }
+        }
+    }
+    // Told not to filter (`Effect::coded_input`, NIDA_FRAMES_FILTERED=0), a
+    // frame takes one sample, as frames did: the pair mixed as light.
+    let one_sample = columns_framed(&ctx, "frame_neon_tube", (640, 360), lines, |e| {
+        e.params.set_float("window", 0.5);
+        e.coded_input = false;
+    });
+    for k in (80..240).step_by(2) {
+        let px = one_sample[160 + k];
+        assert!((px[0] - 0.5).abs() < 0.012, "one sample, the window's column {k}: {px:?}");
+    }
+}
+
+/// In a window well below the layer's size a frame shows, for each of its
+/// pixels, the average of ALL the picture's pixels it covers — of their
+/// code values, each by the share of it that is covered: at a quarter of
+/// the size four whole pixels (one black column and three white come out
+/// one even grey, 0.75 as a code value), at 0.4 two and a half, at 0.3
+/// three and a third (columns of many greys: every pixel the average of
+/// its own stretch of them). Not the bicubic, which looks at the pixels
+/// round one point and makes of the columns whichever it lands on; and not
+/// one sample for the stretch, which takes the two pixels in its middle
+/// for all four. (A window of exactly half cannot tell: there the middle
+/// of every stretch is between its only two pixels, and one sample, the
+/// bicubic and the average all come to their mix.)
+#[test]
+fn a_frames_window_well_below_the_size_averages_all_the_pixels_each_of_its_own_covers() {
+    let Some(ctx) = common::headless_gpu() else {
+        return;
+    };
+    // A quarter: every stretch one black column and three white.
+    let lines = |x: u32| if x.is_multiple_of(4) { [0, 0, 0, 255] } else { [255; 4] };
+    for (name, (wide, high)) in [
+        ("frame_neon_tube", (640_u32, 360_u32)),
+        (ART_FRAME, (640, 360)),
+        ("frame_neon_tube", (3840, 2160)),
+    ] {
+        let drawn = columns_framed(&ctx, name, (wide, high), lines, |e| e.params.set_float("window", 0.25));
+        // The window is the layer's middle quarter; well inside it.
+        let inside = drawn
+            .iter()
+            .enumerate()
+            .take((wide * 9 / 16) as usize)
+            .skip((wide * 7 / 16) as usize);
+        for (x, px) in inside {
+            assert!(
+                (px[0] - light_of(0.75)).abs() < 0.012 && (px[0] - px[1]).abs() < 0.01 && (px[0] - px[2]).abs() < 0.01,
+                "{name}, {high} lines, a quarter, column {x}: {px:?}, not {}",
+                light_of(0.75)
+            );
+            assert!((px[3] - 1.0).abs() < 1e-3, "{name}, {high} lines, column {x}: solid, {}", px[3]);
+        }
+    }
+    // Stretches that are no whole number of pixels, of many greys.
+    let greys = |x: u32| {
+        let v = ((x * 37) % 64 * 4) as u8;
+        [v, v, v, 255]
+    };
+    let (wide, high) = (640_u32, 360_u32);
+    let codes: Vec<f32> = (0..wide).map(|x| f32::from(greys(x)[0]) / 255.0).collect();
+    for window in [0.4_f32, 0.3] {
+        let drawn = columns_framed(&ctx, "frame_neon_tube", (wide, high), greys, |e| {
+            e.params.set_float("window", window);
+        });
+        let covers = 1.0 / window;
+        let (mut not_bicubic, mut not_one_sample) = (0, 0);
+        let inside = (wide as f32 * (0.5 - window / 4.0)) as usize..(wide as f32 * (0.5 + window / 4.0)) as usize;
+        for x in inside.clone() {
+            // Where the middle of the frame's pixel falls on the picture,
+            // and the stretch of it the pixel covers.
+            let at = (x as f32 + 0.5 - wide as f32 / 2.0) / window + wide as f32 / 2.0;
+            let (from, to) = (at - covers / 2.0, at + covers / 2.0);
+            let mut sum = 0.0;
+            let stretch = codes
+                .iter()
+                .enumerate()
+                .take(to.ceil() as usize)
+                .skip(from.floor() as usize);
+            for (k, code) in stretch {
+                let share = (to.min(k as f32 + 1.0) - from.max(k as f32)).max(0.0);
+                sum += code * share;
+            }
+            let want = light_of(sum / covers);
+            let shown = drawn[x];
+            assert!(
+                (shown[0] - want).abs() < 0.012,
+                "at {window}, column {x}: {}, not {want} (the average of the picture's {from}..{to})",
+                shown[0]
+            );
+            if (shown[0] - light_of(bicubic_of(&codes, at, 0.5))).abs() > 0.02 {
+                not_bicubic += 1;
+            }
+            // One sample at the stretch's middle: the two pixels round it.
+            let first = (at - 0.5).floor();
+            let (a, b) = (codes[first as usize], codes[first as usize + 1]);
+            if (shown[0] - light_of(a + (b - a) * (at - 0.5 - first))).abs() > 0.02 {
+                not_one_sample += 1;
+            }
+        }
+        let columns = inside.len();
+        assert!(
+            not_bicubic * 2 > columns,
+            "at {window}: not the bicubic's — {not_bicubic} of {columns} columns differ from it"
+        );
+        assert!(
+            not_one_sample * 2 > columns,
+            "at {window}: nor one sample's — {not_one_sample} of {columns} columns differ from it"
+        );
+    }
+}
+
+/// In a window a little smaller than the layer a frame draws the picture
+/// bicubic, on its code values: every column what the five samples come to
+/// (`bicubic_of`), not one sample's mix of two pixels — at 0.92 of its
+/// size, and at 0.978, a hair off it (a slide fitted inside a frame: within
+/// a few hundredths of a picture's own size a frame took one sample of the
+/// copy, and the slide's edges gained nothing).
+#[test]
+fn a_frames_window_a_little_smaller_is_drawn_bicubic_on_code_values() {
+    let Some(ctx) = common::headless_gpu() else {
+        return;
+    };
+    let greys = |x: u32| {
+        let v = ((x * 37) % 64 * 4) as u8;
+        [v, v, v, 255]
+    };
+    let (wide, high) = (640_u32, 360_u32);
+    let codes: Vec<f32> = (0..wide).map(|x| f32::from(greys(x)[0]) / 255.0).collect();
+    for window in [0.92_f32, 0.978] {
+        let drawn = columns_framed(&ctx, "frame_neon_tube", (wide, high), greys, |e| {
+            e.params.set_float("window", window);
+        });
+        // Where the middle of the frame's pixel falls on the picture, across
+        // and down.
+        let falls = |x: f32, size: f32| (x + 0.5 - size / 2.0) / window + size / 2.0;
+        let down = (falls((high / 2) as f32, high as f32) - 0.5).rem_euclid(1.0);
+        let (mut not_one_sample, mut not_one_of_the_copy) = (0, 0);
+        for (x, shown) in drawn.iter().enumerate().take((3 * wide / 4) as usize).skip((wide / 4) as usize) {
+            let at = falls(x as f32, wide as f32);
+            let want = light_of(bicubic_of(&codes, at, down));
+            assert!(
+                (shown[0] - want).abs() < 0.012,
+                "at {window}, column {x}: {}, not {want}",
+                shown[0]
+            );
+            // What one sample came to: the two pixels round the point, mixed
+            // as light — and what one sample of the copy does, mixed as code
+            // values.
+            let first = (at - 0.5).floor();
+            let part = at - 0.5 - first;
+            let (a, b) = (codes[first as usize], codes[first as usize + 1]);
+            let one = light_of(a) + (light_of(b) - light_of(a)) * part;
+            if (shown[0] - one).abs() > 0.02 {
+                not_one_sample += 1;
+            }
+            if (shown[0] - light_of(a + (b - a) * part)).abs() > 0.02 {
+                not_one_of_the_copy += 1;
+            }
+        }
+        assert!(not_one_sample > 100, "at {window}: not one sample's — {not_one_sample} columns differ from it");
+        assert!(
+            not_one_of_the_copy > 60,
+            "at {window}: nor one sample of the copy's — {not_one_of_the_copy} columns differ from it"
+        );
+    }
+}
+
+/// A frame as it comes keeps no copy of its picture, and draws none; with
+/// its picture inside it, or its window smaller, it has one the layer's
+/// size — one texture, not a pass target's two — and lets it go again
+/// when the setting goes back. With a setting something moves (a wave on
+/// the window's size) it keeps one whatever the setting is this frame.
+#[test]
+fn a_frame_keeps_a_copy_of_its_picture_only_while_it_fits_it() {
+    let Some(ctx) = common::headless_gpu() else {
+        return;
+    };
+    for name in ["frame_neon_tube", ART_FRAME] {
+        let mut framed = Framed::sized(&ctx, &shader_file(name), 320, 180, |_| ());
+        let copy = |framed: &mut Framed| {
+            let texture = &framed.frame().pass_buffers["fr_coded"].texture_a;
+            (texture.width(), texture.height())
+        };
+        assert_eq!(copy(&mut framed), (1, 1), "{name}: none before it is drawn");
+        framed.step();
+        assert_eq!(copy(&mut framed), (1, 1), "{name}: as it comes, none");
+        assert!(
+            framed.frame().pass_buffers["fr_coded"].texture_b.is_none(),
+            "{name}: one texture"
+        );
+        framed.settings().set_bool("inside", true);
+        framed.step();
+        assert_eq!(copy(&mut framed), (320, 180), "{name}: inside it, the layer's size");
+        framed.settings().set_bool("inside", false);
+        framed.step();
+        assert_eq!(copy(&mut framed), (1, 1), "{name}: and none again");
+        framed.settings().set_float("window", 0.9);
+        framed.step();
+        assert_eq!(copy(&mut framed), (320, 180), "{name}: a smaller window");
+        framed.settings().set_float("window", 1.0);
+        framed.settings().set_long("shape", 1);
+        framed.step();
+        assert_eq!(copy(&mut framed), (320, 180), "{name}: a window of another shape");
+        framed.settings().set_long("shape", 0);
+        framed.step();
+        assert_eq!(copy(&mut framed), (1, 1), "{name}: and none again");
+        // Told not to filter, none whatever its settings.
+        framed.frame().coded_input = false;
+        framed.settings().set_bool("inside", true);
+        framed.step();
+        assert_eq!(copy(&mut framed), (1, 1), "{name}: told not to, none though the picture is inside");
+
+        // A wave on a setting the copy does not go by — how fast the frame
+        // moves — keeps none; one on the window's size does, whatever the
+        // size is this frame.
+        let mut moved = Framed::sized(&ctx, &shader_file(name), 320, 180, |_| ());
+        let prefix = moved.frame().param_prefix().to_string();
+        let modulation = moved.mixer.modulation_mut();
+        let wave = modulation.add_source(varda::modulation::ModulationSource::sine_lfo(1.0));
+        modulation.assign(&format!("{prefix}:speed"), &wave, 0.2, None);
+        moved.step();
+        assert_eq!(copy(&mut moved), (1, 1), "{name}: its speed moved by a wave");
+        moved.mixer.modulation_mut().assign(&format!("{prefix}:window"), &wave, 0.0, None);
+        moved.step();
+        assert_eq!(copy(&mut moved), (320, 180), "{name}: its window's size moved by a wave");
+
+        // On Main (or on an input) a frame gets none: their pictures hold
+        // colour weighted by how solid it is, a layer's does not.
+        let mut mixer = Mixer::new(&ctx, 320, 180).expect("mixer");
+        let deck = Deck::new_solid_color(&ctx, [1.0, 0.0, 0.0, 1.0], 320, 180).expect("deck");
+        mixer.channel_mut(0).expect("a channel").add_deck(deck);
+        let shader = ISFShader::from_file(shader_file(name)).expect("a frame");
+        let mut on_main = Effect::new(&ctx, shader).expect("effect");
+        on_main.params.set_bool("inside", true);
+        mixer.add_master_effect(on_main);
+        let mut main = Framed { ctx: &ctx, mixer, drawn: 0 };
+        main.step();
+        let texture = &main.mixer.master_effects_mut()[0].pass_buffers["fr_coded"].texture_a;
+        assert_eq!((texture.width(), texture.height()), (1, 1), "{name}: on Main, none");
+
+        // Nor does a frame taken off a layer and put on Main keep the
+        // layer's word: the layer says it for each run, and unsays it.
+        let mut framed = Framed::sized(&ctx, &shader_file(name), 320, 180, |_| ());
+        framed.settings().set_bool("inside", true);
+        framed.step();
+        assert_eq!(copy(&mut framed), (320, 180), "{name}: on its layer, a copy");
+        let moved = framed.mixer.channel_mut(0).expect("a channel").decks[0]
+            .deck
+            .effects
+            .pop()
+            .expect("the frame");
+        framed.mixer.add_master_effect(moved);
+        framed.step();
+        let texture = &framed.mixer.master_effects_mut()[0].pass_buffers["fr_coded"].texture_a;
+        assert_eq!((texture.width(), texture.height()), (1, 1), "{name}: moved to Main, none");
+    }
+}
+
+/// Could what draws a frame's copy not be had, the frame takes one sample:
+/// it is not handed a copy the layer's size with nothing drawn in it. (It
+/// always can be had, today: here its lock is broken by a thread that fell
+/// holding it.)
+#[test]
+fn a_frame_whose_copy_cannot_be_drawn_takes_one_sample() {
+    let Some(ctx) = common::headless_gpu() else {
+        return;
+    };
+    let mut framed = Framed::sized(&ctx, &shader_file("frame_neon_tube"), 320, 180, |_| ());
+    framed.settings().set_bool("inside", true);
+    framed.step();
+    let size = |framed: &mut Framed| {
+        let texture = &framed.frame().pass_buffers["fr_coded"].texture_a;
+        (texture.width(), texture.height())
+    };
+    assert_eq!(size(&mut framed), (320, 180), "a copy, while it can be drawn");
+    let before = framed.draw();
+    varda::testing::break_layer_copy(&ctx);
+    let after = framed.draw();
+    assert_eq!(size(&mut framed), (1, 1), "none, once it cannot");
+    // The frame still shows its picture: red in its middle, solid.
+    let middle = after[(90 * 320 + 160) as usize];
+    assert!(red(middle) && solid(middle), "the picture still: {middle:?}");
+    assert!(red(before[(90 * 320 + 160) as usize]), "as before");
+}
+
+/// A picture not solid everywhere keeps its colour through a frame's
+/// filter: columns of one colour, half solid and solid by turns, in a
+/// window half the layer's size — every pixel that colour, three quarters
+/// solid, and the same as by one sample. (A layer's picture holds its
+/// colour NOT weighted by how solid it is; a copy made as if it were
+/// weighted came out brighter where it was half solid.)
+#[test]
+fn a_frames_filter_keeps_the_colour_of_a_picture_not_solid() {
+    let Some(ctx) = common::headless_gpu() else {
+        return;
+    };
+    let (wide, high) = (640_u32, 360_u32);
+    let columns = |x: u32| [200, 50, 50, if x.is_multiple_of(2) { 128 } else { 255 }];
+    let filtered = columns_framed(&ctx, "frame_neon_tube", (wide, high), columns, |e| {
+        e.params.set_float("window", 0.5);
+    });
+    let one_sample = columns_framed(&ctx, "frame_neon_tube", (wide, high), columns, |e| {
+        e.params.set_float("window", 0.5);
+        e.coded_input = false;
+    });
+    let want = [
+        light_of(200.0 / 255.0),
+        light_of(50.0 / 255.0),
+        light_of(50.0 / 255.0),
+        f32::midpoint(128.0 / 255.0, 1.0),
+    ];
+    for x in (wide / 4 + wide / 8) as usize..(wide / 4 + 3 * wide / 8) as usize {
+        for c in 0..4 {
+            assert!(
+                (filtered[x][c] - want[c]).abs() < 0.012,
+                "column {x}: {:?}, not {want:?}",
+                filtered[x]
+            );
+            assert!(
+                (filtered[x][c] - one_sample[x][c]).abs() < 0.012,
+                "column {x}: {:?} filtered, {:?} by one sample",
+                filtered[x],
+                one_sample[x]
+            );
+        }
+    }
+    // And when the frame's picture comes from a Transform before it (the
+    // pass that draws a scaled picture): the colour still, wherever
+    // anything of it shows.
+    let after_transform = columns_scaled_then_framed(&ctx, "frame_neon_tube", (wide, high), columns, Some(0.9), |e| {
+        e.params.set_float("window", 0.5);
+    });
+    let mut seen = 0;
+    for (x, px) in after_transform
+        .iter()
+        .enumerate()
+        .take((wide / 4 + 3 * wide / 8) as usize)
+        .skip((wide / 4 + wide / 8) as usize)
+    {
+        if px[3] > 0.2 {
+            seen += 1;
+            for c in 0..3 {
+                assert!((px[c] - want[c]).abs() < 0.012, "after a Transform, column {x}: {px:?}, not {want:?}");
+            }
+        }
+    }
+    assert!(seen > 100, "after a Transform: the picture shows in {seen} columns");
+}
+
+/// Where each frame puts the picture it is given, inside its layer's box:
+/// the red picture's own bounds, as fractions of the box — as the frame
+/// comes, with the picture inside it, and with it not — and how far their
+/// middle is from the box's. A Merge moves the box; a picture that does not
+/// lie on the box's middle, or fill it, comes apart from the one it merges
+/// with by that much on the way. A measurement, run by hand (`-- --ignored
+/// --nocapture`).
+#[test]
+#[ignore = "a measurement"]
+fn where_each_frame_puts_its_picture() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).unwrap();
+    let (_, layer) = blue_under_red(&mut app);
+    for name in frame_names(&app) {
+        let effect = framed(&mut app, &layer, &name);
+        let comes = matches!(setting(&app, &effect, "inside"), ParamValue::Bool(true));
+        for inside in [false, true] {
+            set(&mut app, &effect, "inside", ParamValue::Bool(inside));
+            let (pixels, wide, high) = own(&mut app, &layer);
+            let (mut x0, mut y0, mut x1, mut y1) = (wide, high, 0, 0);
+            for (i, px) in pixels.iter().enumerate() {
+                if red(*px) {
+                    let (x, y) = (i as u32 % wide, i as u32 / wide);
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x + 1);
+                    y1 = y1.max(y + 1);
+                }
+            }
+            let share = |v: u32, of: u32| f64::from(v) / f64::from(of);
+            let (left, top) = (share(x0, wide), share(y0, high));
+            let (right, bottom) = (share(x1, wide), share(y1, high));
+            println!(
+                "{name:<18} inside {inside:<5}{} picture {left:.3},{top:.3} – {right:.3},{bottom:.3} | size {:.3} × {:.3} | middle off by {:+.4}, {:+.4}",
+                if inside == comes { " (as it comes)" } else { "               " },
+                right - left,
+                bottom - top,
+                f64::midpoint(left, right) - 0.5,
+                f64::midpoint(top, bottom) - 0.5,
+            );
+        }
     }
 }

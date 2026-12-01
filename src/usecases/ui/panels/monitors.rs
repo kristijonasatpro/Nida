@@ -20,21 +20,51 @@ const GAP: f32 = 10.0;
 /// Room for the bar naming what each picture shows.
 const LABEL_HEIGHT: f32 = 28.0;
 const FADE_TIMES: [f32; 7] = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0];
+/// How tall the take buttons stand, with the bar over them, before they
+/// have been drawn once.
+const TAKES_GUESS: f32 = 210.0;
+/// Between the take buttons and the meters under them.
+const UNDER_TAKES: f32 = 10.0;
+/// The camera button under a picture, the size of a transport's buttons.
+const STILL: egui::Vec2 = egui::vec2(30.0, 24.0);
+/// Between a picture's transport and its camera button.
+const STILL_GAP: f32 = 6.0;
+/// The room the camera button takes of the strip under a picture.
+const STILL_ROOM: f32 = STILL.x + STILL_GAP;
 
 pub(super) fn render_monitors(ui: &mut egui::Ui, data: &UIData, actions: &mut UIActions) {
     let area = ui.available_rect_before_wrap();
-    // Beside Program, what the recording, the stream and the speakers hear.
-    let meters = super::out_meters::width(data);
-    let monitor_width = ((area.width() - TAKE_WIDTH - 3.0 * GAP - meters) / 2.0).max(80.0);
     // Both pictures keep the same size, the transport under Preview's.
-    let picture = super::utils::preview_size(
-        egui::vec2(
-            monitor_width,
-            (area.height() - LABEL_HEIGHT - super::transport::HEIGHT - 12.0).max(40.0),
-        ),
-        data.render_width,
-        data.render_height,
-    );
+    let gaps = |beside: f32| if beside > 0.0 { 3.0 * GAP } else { 2.0 * GAP };
+    let pictures = |beside: f32| {
+        let monitor_width = ((area.width() - TAKE_WIDTH - gaps(beside) - beside) / 2.0).max(80.0);
+        let picture = super::utils::preview_size(
+            egui::vec2(
+                monitor_width,
+                (area.height() - LABEL_HEIGHT - super::transport::HEIGHT - 12.0).max(40.0),
+            ),
+            data.render_width,
+            data.render_height,
+        );
+        (monitor_width, picture)
+    };
+    // What the recording, the stream and the speakers hear: slim, under
+    // the take buttons, where the column is free down to the pictures'
+    // foot — the pictures have the width then. Where it is not free
+    // enough, beside Program. (How tall the take buttons stand is as
+    // they were drawn last.)
+    let takes_seen = ui.id().with("monitors_takes_height");
+    let takes = ui
+        .ctx()
+        .memory(|m| m.data.get_temp::<f32>(takes_seen))
+        .unwrap_or(TAKES_GUESS);
+    let under = |picture: egui::Vec2| LABEL_HEIGHT + picture.y - takes - UNDER_TAKES;
+    let (mut monitor_width, mut picture) = pictures(0.0);
+    let slim = under(picture) >= super::out_meters::slim_least(data, TAKE_WIDTH);
+    let meters = if slim { 0.0 } else { super::out_meters::width(data) };
+    if !slim {
+        (monitor_width, picture) = pictures(meters);
+    }
     let next = main_desk::next_channel(data);
     // The pictures' columns as wide as what is in them — the picture, or a
     // clip's transport under it if that is wider, as measured last frame —
@@ -45,10 +75,12 @@ pub(super) fn render_monitors(ui: &mut egui::Ui, data: &UIData, actions: &mut UI
         .ctx()
         .memory(|m| m.data.get_temp::<f32>(seen))
         .unwrap_or(0.0);
-    // Room for a clip's whole transport row, or it keeps to the essentials.
-    let full = monitor_width >= FULL_TRANSPORT;
+    // Room for a clip's whole transport row beside the camera button, or it
+    // keeps to the essentials — in what room its column may come to have.
+    let full = monitor_width >= FULL_TRANSPORT + STILL_ROOM;
+    let compact = (!full).then_some(monitor_width - STILL_ROOM);
     let column = picture.x.max(need).min(monitor_width);
-    let row = 2.0 * column + TAKE_WIDTH + meters + 3.0 * GAP;
+    let row = 2.0 * column + TAKE_WIDTH + meters + gaps(meters);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         let pad = (area.width() - row) / 2.0 - GAP;
@@ -58,17 +90,34 @@ pub(super) fn render_monitors(ui: &mut egui::Ui, data: &UIData, actions: &mut UI
         let preview = ui.allocate_ui_with_layout(
             egui::vec2(column, area.height()),
             egui::Layout::top_down(egui::Align::Center),
-            |ui| render_preview(ui, next, picture, column, !full, data, actions),
+            |ui| render_preview(ui, next, picture, column, compact, data, actions),
         );
-        ui.allocate_ui_with_layout(
+        let took = ui.allocate_ui_with_layout(
             egui::vec2(TAKE_WIDTH, area.height()),
             egui::Layout::top_down(egui::Align::Center),
-            |ui| render_take_column(ui, next, data, actions),
+            |ui| {
+                let top = ui.cursor().top();
+                render_take_column(ui, next, data, actions);
+                let took = ui.cursor().top() - top;
+                // Chosen for this frame, they are drawn this frame: in what
+                // room there is, should the buttons stand taller than they
+                // did (the next frame chooses again).
+                if slim {
+                    let room = (LABEL_HEIGHT + picture.y - took - UNDER_TAKES).max(24.0);
+                    ui.add_space(UNDER_TAKES);
+                    super::out_meters::render_slim(ui, egui::vec2(TAKE_WIDTH, room), data);
+                }
+                took
+            },
         );
+        ui.ctx().memory_mut(|m| m.data.insert_temp(takes_seen, took.inner));
+        if (took.inner - takes).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
         let program = ui.allocate_ui_with_layout(
             egui::vec2(column, area.height()),
             egui::Layout::top_down(egui::Align::Center),
-            |ui| render_program(ui, picture, column, !full, data, actions),
+            |ui| render_program(ui, picture, column, compact, data, actions),
         );
         // What the transports need, not the room they were given: it
         // shrinks again when a clip goes.
@@ -77,14 +126,16 @@ pub(super) fn render_monitors(ui: &mut egui::Ui, data: &UIData, actions: &mut UI
             ui.ctx().memory_mut(|m| m.data.insert_temp(seen, used));
             ui.ctx().request_repaint();
         }
-        ui.allocate_ui_with_layout(
-            egui::vec2(meters, area.height()),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.add_space(LABEL_HEIGHT);
-                super::out_meters::render(ui, picture.y, data);
-            },
-        );
+        if !slim {
+            ui.allocate_ui_with_layout(
+                egui::vec2(meters, area.height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.add_space(LABEL_HEIGHT);
+                    super::out_meters::render(ui, picture.y, data);
+                },
+            );
+        }
     });
 }
 
@@ -150,7 +201,7 @@ fn render_preview(
     next: Option<&ChannelUIInfo>,
     size: egui::Vec2,
     column: f32,
-    compact: bool,
+    compact: Option<f32>,
     data: &UIData,
     actions: &mut UIActions,
 ) -> f32 {
@@ -189,18 +240,115 @@ fn render_preview(
             super::channel_settings::open_channel(ui.ctx(), ch);
         }
         response.context_menu(|ui| super::mixer::channel_context_menu(ui, data, actions, ch));
-        ui.add_space(6.0);
-        let clip = super::transport::clip_of(data, ch);
-        return super::transport::render_transport(
-            ui,
-            clip,
-            ch.decks.len() > 1,
-            column,
-            compact,
-            actions,
-        );
     }
-    0.0
+    let still = Still {
+        name: "Save Preview's picture",
+        hover: if next.is_some() {
+            "Save what Preview shows now as a JPG in Downloads"
+        } else {
+            "Nothing in Preview to save: click a channel first"
+        },
+        // A channel's picture; with none in Preview there is none to save.
+        of: next.map(|ch| Whose::Channel(ch.uuid.clone())),
+    };
+    under_picture(ui, column, &still, actions, |ui, width, actions| {
+        next.map_or(0.0, |ch| {
+            let clip = super::transport::clip_of(data, ch);
+            super::transport::render_transport(ui, clip, ch.decks.len() > 1, width, compact, actions)
+        })
+    })
+}
+
+/// Whose picture a camera button saves.
+enum Whose {
+    /// Main's: what the outputs get.
+    Main,
+    /// A channel's, by its uuid: what Preview shows of it.
+    Channel(String),
+}
+
+/// The camera button under a picture: what it is called, what its hover
+/// says, and whose picture it saves — `None` when there is no picture to
+/// save, and the button is off.
+struct Still<'a> {
+    name: &'a str,
+    hover: &'a str,
+    of: Option<Whose>,
+}
+
+/// The strip under a picture, `column` wide: what `transport` draws in the
+/// width it is given — a clip's transport, or a word why there is none —
+/// and the camera button at its right. Returns the room the strip needs.
+fn under_picture(
+    ui: &mut egui::Ui,
+    column: f32,
+    still: &Still<'_>,
+    actions: &mut UIActions,
+    transport: impl FnOnce(&mut egui::Ui, f32, &mut UIActions) -> f32,
+) -> f32 {
+    ui.add_space(6.0);
+    let needs = ui
+        .horizontal_top(|ui| {
+            let width = (column - STILL_ROOM).max(0.0);
+            let at = ui.cursor().min;
+            let needs = transport(ui, width, actions);
+            // The camera's place is the right end of the strip, half way
+            // down it: the same whatever was drawn beside it.
+            let down = (super::transport::HEIGHT - STILL.y) / 2.0;
+            let place = egui::Rect::from_min_size(
+                at + egui::vec2(width + STILL_GAP, down),
+                STILL,
+            );
+            // In a column too narrow for the transport's buttons and time
+            // left, those run into the camera's place: they are what the
+            // strip is for, and the camera is left out.
+            let free = ui.min_rect().right() <= place.left() + 0.5;
+            if free && still_button(ui, place, still) {
+                if let Some(whose) = &still.of {
+                    actions.commands.push(EngineCommand::SaveStill {
+                        channel_uuid: match whose {
+                            Whose::Main => None,
+                            Whose::Channel(uuid) => Some(uuid.clone()),
+                        },
+                    });
+                }
+            }
+            needs
+        })
+        .inner;
+    needs + STILL_ROOM
+}
+
+/// The camera button at `rect`: a glyph, named for screen readers and tests.
+/// Off — drawn faint, taking no click — when there is no picture to save.
+fn still_button(ui: &mut egui::Ui, rect: egui::Rect, still: &Still<'_>) -> bool {
+    let on = still.of.is_some();
+    let sense = if on {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let response = ui.allocate_rect(rect, sense);
+    let (fill, text) = if on {
+        let visuals = ui.style().interact(&response);
+        (visuals.bg_fill, visuals.text_color())
+    } else {
+        (
+            ui.visuals().widgets.noninteractive.bg_fill,
+            ui.visuals().weak_text_color(),
+        )
+    };
+    ui.painter().rect_filled(rect, 3.0, fill);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "📷",
+        egui::FontId::proportional(15.0),
+        text,
+    );
+    let name = still.name.to_string();
+    response.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, on, &name));
+    response.on_hover_text(still.hover).clicked()
 }
 
 /// Program: Main's picture, framed red, and the transport of the clip on air
@@ -209,7 +357,7 @@ fn render_program(
     ui: &mut egui::Ui,
     size: egui::Vec2,
     column: f32,
-    compact: bool,
+    compact: Option<f32>,
     data: &UIData,
     actions: &mut UIActions,
 ) -> f32 {
@@ -247,9 +395,15 @@ fn render_program(
     });
     // The transport of the clip on air, as Preview has its own: paused
     // there, and how much of it is left seen.
-    ui.add_space(6.0);
     let (clip, several_layers) = on_air_clip(data);
-    super::transport::render_transport(ui, clip, several_layers, column, compact, actions)
+    let still = Still {
+        name: "Save Main's picture",
+        hover: "Save what Main shows now as a JPG in Downloads",
+        of: Some(Whose::Main),
+    };
+    under_picture(ui, column, &still, actions, |ui, width, actions| {
+        super::transport::render_transport(ui, clip, several_layers, width, compact, actions)
+    })
 }
 
 /// The clip Program's transport drives, and whether to name it: Main's
@@ -400,10 +554,15 @@ fn render_takes(
         })
         .response
         .on_hover_text("How long a fade takes");
+    // (As tall with a fade running as without: what is under the buttons
+    // keeps its place.)
+    ui.add_space(6.0);
     if let Some(fade) = &data.main.fade {
-        ui.add_space(6.0);
         ui.add(egui::ProgressBar::new(fade.progress.clamp(0.0, 1.0)).desired_width(TAKE_WIDTH));
         ui.ctx().request_repaint();
+    } else {
+        let bar = egui::vec2(TAKE_WIDTH, ui.spacing().interact_size.y);
+        ui.allocate_exact_size(bar, egui::Sense::hover());
     }
 }
 
@@ -737,10 +896,9 @@ mod tests {
         )));
     }
 
-    /// Beside Program, a meter for the recording, the stream and each bus on
-    /// a sound device; right of the Program picture.
-    #[test]
-    fn meters_stand_beside_program() {
+    /// A show with a bus on a sound device: a meter for the recording, the
+    /// stream and that bus.
+    fn with_speakers() -> UIData {
         let mut data = main_mode_fixture();
         let mut speakers = crate::audio_mix::AudioBusConfig::new("Bus B");
         speakers.device = Some("MacBook Pro Speakers".into());
@@ -766,12 +924,89 @@ mod tests {
                 meter_db: [-6.0; 2],
             },
         ];
-        // Wide, the pictures held back by the height: room to spare.
+        data
+    }
+
+    fn monitors_sized(data: UIData, size: egui::Vec2) -> egui_kittest::Harness<'static> {
         let data = std::rc::Rc::new(data);
         let mut harness = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(2200.0, 420.0))
+            .with_size(size)
             .build_ui(move |ui| render_monitors(ui, &data, &mut UIActions::new()));
-        harness.run_steps(2);
+        harness.run_steps(3);
+        harness
+    }
+
+    /// The meters stand under the take buttons, between the pictures, where
+    /// the column is free down to the pictures' foot: slim, and the
+    /// pictures have the width they took beside Program. (Four of them
+    /// took a seventh of the row, with the column under the buttons
+    /// empty.)
+    #[test]
+    fn meters_stand_under_the_take_buttons() {
+        let harness = monitors_sized(with_speakers(), egui::vec2(2200.0, 520.0));
+        let preview = harness.get_by_label("Preview picture").rect();
+        let program = harness.get_by_label("Program picture").rect();
+        let cut = harness.get_by_label("CUT").rect();
+        for meter in ["REC meter", "STREAM meter", "Bus B meter"] {
+            let rect = harness.get_by_label(meter).rect();
+            assert!(
+                rect.left() >= preview.right() && rect.right() <= program.left(),
+                "{meter} between the pictures: {rect:?}, Preview {preview:?}, Program {program:?}"
+            );
+            assert!(rect.top() > cut.bottom(), "{meter} under the take buttons: {rect:?}, CUT {cut:?}");
+            assert!(
+                rect.bottom() <= program.bottom() + 1.0,
+                "{meter} no lower than the pictures: {rect:?}, Program {program:?}"
+            );
+            assert!(rect.width() < 52.0, "{meter} slim: {rect:?}");
+        }
+        // Nothing but the take buttons' column between the pictures.
+        assert!(
+            program.left() - preview.right() <= TAKE_WIDTH + 2.0 * GAP + 1.0,
+            "Preview {preview:?}, Program {program:?}"
+        );
+    }
+
+    /// Many meters stand in rows, and each row needs its height: with
+    /// room for one row and not for two they stand beside Program; with
+    /// room for two, under the take buttons, every one of them whole.
+    #[test]
+    fn many_meters_need_a_row_each_of_room() {
+        // REC, STREAM and six buses: two rows in the column.
+        let many = || {
+            let mut data = with_speakers();
+            let speakers = data.audio_mix.buses[1].clone();
+            for n in 0..5 {
+                let mut more = speakers.clone();
+                more.config.uuid = format!("more{n}");
+                more.config.name = format!("Bus {n}");
+                data.audio_mix.buses.push(more);
+            }
+            data
+        };
+        let low = monitors_sized(many(), egui::vec2(2600.0, 420.0));
+        let program = low.get_by_label("Program picture").rect();
+        let meter = low.get_by_label("Bus 4 meter").rect();
+        assert!(meter.left() >= program.right(), "beside Program: {meter:?}, {program:?}");
+        let high = monitors_sized(many(), egui::vec2(2600.0, 560.0));
+        let program = high.get_by_label("Program picture").rect();
+        let cut = high.get_by_label("CUT").rect();
+        for name in ["REC meter", "Bus 4 meter"] {
+            let meter = high.get_by_label(name).rect();
+            assert!(meter.right() <= program.left(), "{name} between the pictures: {meter:?}");
+            assert!(meter.top() > cut.bottom(), "{name} under the buttons: {meter:?}");
+            assert!(meter.height() >= 72.0, "{name} a whole row tall: {meter:?}");
+            assert!(meter.bottom() <= program.bottom() + 1.0, "{name}: {meter:?}, {program:?}");
+        }
+        let (rec, last) = (high.get_by_label("REC meter").rect(), high.get_by_label("Bus 4 meter").rect());
+        assert!(last.top() >= rec.bottom() - 0.5, "in two rows: {rec:?}, {last:?}");
+    }
+
+    /// Where the take buttons leave no room under them — a low panel — the
+    /// meters stand beside Program as they did: right of its picture.
+    #[test]
+    fn meters_stand_beside_program_in_a_low_panel() {
+        let harness = monitors_sized(with_speakers(), egui::vec2(2200.0, 300.0));
         let program = harness.get_by_label("Program picture").rect();
         for meter in ["REC meter", "STREAM meter", "Bus B meter"] {
             let rect = harness.get_by_label(meter).rect();
@@ -779,6 +1014,28 @@ mod tests {
             assert!(
                 rect.left() - program.right() < 3.0 * GAP + 52.0 * 3.0,
                 "{meter} beside Program, not at the edge: {rect:?}, Program {program:?}"
+            );
+        }
+    }
+
+    /// The take buttons stand as tall with a fade running as without: the
+    /// meters under them keep their place through a fade.
+    #[test]
+    fn a_fade_does_not_move_the_meters() {
+        let still = monitors_sized(with_speakers(), egui::vec2(2200.0, 520.0));
+        let mut fading = with_speakers();
+        fading.main.fade = Some(crate::mixer::MainFade {
+            from: fading.main.program.clone(),
+            progress: 0.4,
+            duration: 1.0,
+            transition: crate::mixer::MainTransition::default(),
+        });
+        let fading = monitors_sized(fading, egui::vec2(2200.0, 520.0));
+        for meter in ["REC meter", "STREAM meter", "Bus B meter"] {
+            assert_eq!(
+                still.get_by_label(meter).rect(),
+                fading.get_by_label(meter).rect(),
+                "{meter}"
             );
         }
     }
@@ -833,7 +1090,8 @@ mod tests {
 
     /// Both pictures with a clip under them, in a panel as narrow as a
     /// detached window opens: the transports keep to the essentials and
-    /// every meter stays inside, against Program. Wide, the whole row.
+    /// every meter stays inside, clear of the pictures. Wide, the whole
+    /// row.
     #[test]
     fn narrow_transports_keep_to_the_essentials() {
         let clips = || {
@@ -851,7 +1109,10 @@ mod tests {
             let program = harness.get_by_label("Program picture").rect();
             let last = harness.get_by_label("STREAM meter").rect();
             assert!(last.right() <= width, "inside {width}: {last:?}");
-            assert!(last.left() >= program.right(), "right of Program: {last:?}");
+            assert!(
+                last.right() <= program.left() || last.left() >= program.right(),
+                "clear of Program: {last:?}, {program:?}"
+            );
             assert_eq!(
                 harness.query_all_by_label("[ In").count() > 0,
                 full,
@@ -887,5 +1148,312 @@ mod tests {
         let without = gap(&harness);
         assert!(without < with_clips, "shrunk: {without} after {with_clips}");
         assert!(without <= 2.0 * GAP, "against Program: {without}");
+    }
+
+    /// Whose picture each still asked for is: a channel's, or with none
+    /// named Main's.
+    fn stills(harness: &egui_kittest::Harness<'_, Vec<EngineCommand>>) -> Vec<Option<String>> {
+        harness
+            .state()
+            .iter()
+            .filter_map(|c| match c {
+                EngineCommand::SaveStill { channel_uuid } => Some(channel_uuid.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The camera under each picture saves that picture: Preview's channel,
+    /// Main with none named.
+    #[test]
+    fn the_camera_under_a_picture_saves_that_picture() {
+        let data = main_mode_fixture();
+        let next = data.channels[1].uuid.clone();
+        let mut harness = harness(data);
+        harness.get_by_label("Save Preview's picture").click();
+        harness.run();
+        assert_eq!(stills(&harness), vec![Some(next.clone())]);
+        harness.get_by_label("Save Main's picture").click();
+        harness.run();
+        assert_eq!(stills(&harness), vec![Some(next), None]);
+    }
+
+    /// With no channel in Preview its camera is there and off: a click
+    /// saves nothing. Main's saves as ever.
+    #[test]
+    fn previews_camera_is_off_with_nothing_in_preview() {
+        let mut data = main_mode_fixture();
+        data.selected_channel = None;
+        data.selected_deck = None;
+        let mut harness = harness(data);
+        harness.get_by_label("Save Preview's picture").click();
+        harness.run();
+        assert_eq!(stills(&harness), vec![]);
+        harness.get_by_label("Save Main's picture").click();
+        harness.run();
+        assert_eq!(stills(&harness), vec![None]);
+    }
+
+    /// Each camera stands under its own picture, at the right end of the
+    /// strip there — in the same place with a clip's transport beside it,
+    /// with a word that there is none, and with nothing in Preview at all —
+    /// and a transport's controls end before it.
+    #[test]
+    fn each_camera_stands_under_its_picture_clear_of_the_transport() {
+        let both_clips = || {
+            let (mut data, _) = with_clip();
+            let vp = data.channels[1].decks.last().unwrap().video_playback.clone();
+            data.channels[0].decks.last_mut().unwrap().video_playback = vp;
+            data
+        };
+        let nothing_next = || {
+            let mut data = main_mode_fixture();
+            data.selected_channel = None;
+            data.selected_deck = None;
+            data
+        };
+        let mut places = Vec::new();
+        for (what, data, clips) in [
+            ("no clips", main_mode_fixture(), 0),
+            ("clips", both_clips(), 2),
+            ("nothing in Preview", nothing_next(), 0),
+        ] {
+            let harness = harness(data);
+            let mut place = Vec::new();
+            for (camera, picture) in [
+                ("Save Preview's picture", "Preview picture"),
+                ("Save Main's picture", "Program picture"),
+            ] {
+                let camera = harness.get_by_label(camera).rect();
+                let picture = harness.get_by_label(picture).rect();
+                assert_eq!(camera.size(), STILL, "{what}");
+                // The strip begins 6 under the picture and the layout's own
+                // spacing more: half way down it, give or take that spacing.
+                let middle = picture.bottom() + 6.0 + super::super::transport::HEIGHT / 2.0;
+                assert!(
+                    (0.0..=5.0).contains(&(camera.center().y - middle)),
+                    "{what}: half way down the strip under its picture: {camera:?}, {picture:?}"
+                );
+                assert!(
+                    (camera.right() - picture.right()).abs() < 1.0,
+                    "{what}: at the picture's right end: {camera:?}, {picture:?}"
+                );
+                place.push((camera.left().round(), camera.top().round()));
+            }
+            let loops: Vec<_> = harness.query_all_by_label("Loop").map(|n| n.rect()).collect();
+            assert_eq!(loops.len(), clips, "{what}: the whole transport row");
+            for (looped, camera) in loops.iter().zip(["Save Preview's picture", "Save Main's picture"]) {
+                let camera = harness.get_by_label(camera).rect();
+                assert!(
+                    looped.right() <= camera.left(),
+                    "{what}: the transport ends before the camera: {looped:?}, {camera:?}"
+                );
+            }
+            places.push(place);
+        }
+        assert_eq!(places[0], places[1], "the same place with clips and without");
+        assert_eq!(places[0], places[2], "and with nothing in Preview");
+    }
+
+    /// Narrower and narrower, as a detached window can be made: at a width
+    /// where a clip's whole row would fit only with no camera beside it, the
+    /// transports keep to the essentials; narrower, where the two times do
+    /// not both fit beside the camera, to the time left; and where even
+    /// that and the buttons run into the camera's place, the camera is left
+    /// out — nothing of a transport is ever under it. A camera that is
+    /// there is inside its own column: Preview's clear of the take buttons,
+    /// Program's inside the panel.
+    #[test]
+    fn narrow_panels_keep_the_transport_clear_of_the_camera() {
+        let mut seen = std::collections::BTreeSet::new();
+        for width in [620.0, 700.0, 760.0, 800.0, 840.0, 960.0, 1272.0] {
+            let (mut data, _) = with_clip();
+            let vp = data.channels[1].decks.last().unwrap().video_playback.clone();
+            data.channels[0].decks.last_mut().unwrap().video_playback = vp;
+            let data = std::rc::Rc::new(data);
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(width, 420.0))
+                .build_ui(move |ui| render_monitors(ui, &data, &mut UIActions::new()));
+            harness.run_steps(3);
+            // Narrower than its height allows, a picture is as wide as its column.
+            let column = harness.get_by_label("Preview picture").rect().width();
+            // The clip is 20 s into its 60: the time gone, and the time left.
+            let gone = harness.query_all_by_label("00:20.0").count();
+            let lefts: Vec<_> = harness
+                .query_all_by_label("-00:40.0")
+                .map(|n| n.rect())
+                .collect();
+            assert_eq!(lefts.len(), 2, "{width}: the time left, under each picture");
+            let cameras: Vec<_> = ["Save Preview's picture", "Save Main's picture"]
+                .iter()
+                .filter_map(|name| harness.query_by_label(name).map(|n| n.rect()))
+                .collect();
+            let whole_row = harness.query_all_by_label("[ In").count() > 0;
+            let what = format!("{width} (a column of {column})");
+            // What is expected of a column so wide; between these, where a
+            // letter's width decides, only that nothing is covered.
+            let regime = if (FULL_TRANSPORT..FULL_TRANSPORT + STILL_ROOM).contains(&column) {
+                assert!(!whole_row && gone == 2 && cameras.len() == 2, "{what}: the essentials and the cameras");
+                "the row fits only without the camera"
+            } else if (300.0..FULL_TRANSPORT).contains(&column) {
+                assert!(!whole_row && gone == 2 && cameras.len() == 2, "{what}: both times and the cameras");
+                "both times"
+            } else if (245.0..280.0).contains(&column) {
+                assert!(gone == 0 && cameras.len() == 2, "{what}: the time left alone, and the cameras");
+                "the time left alone"
+            } else if column < 225.0 {
+                assert!(gone == 0 && cameras.is_empty(), "{what}: no room for the cameras");
+                "no camera"
+            } else {
+                "between"
+            };
+            seen.insert(regime);
+            assert!(cameras.len() == 2 || cameras.is_empty(), "{what}: both or neither: {cameras:?}");
+            let cut = harness.get_by_label("CUT").rect();
+            for (n, (left, camera)) in lefts.iter().zip(&cameras).enumerate() {
+                assert!(
+                    left.right() <= camera.left(),
+                    "{what}: the time left ends before the camera: {left:?}, {camera:?}"
+                );
+                if n == 0 {
+                    assert!(camera.left() >= 0.0 && camera.right() <= cut.left(), "{what}: clear of CUT: {camera:?}, {cut:?}");
+                } else {
+                    assert!(camera.right() <= width, "{what}: inside the panel: {camera:?}");
+                }
+            }
+        }
+        for regime in [
+            "the row fits only without the camera",
+            "both times",
+            "the time left alone",
+            "no camera",
+        ] {
+            assert!(seen.contains(regime), "no width tried is one of “{regime}”: {seen:?}");
+        }
+    }
+
+    /// With nothing to play, the word that says so gives way to the camera:
+    /// in a column narrower than the word it is cut short — on its one
+    /// line, not folded onto a second — and both cameras stand where they
+    /// stand in a wide panel: at the right end of the strip under their
+    /// pictures, the word ending before them.
+    #[test]
+    fn the_word_that_nothing_plays_is_cut_short_for_the_camera() {
+        let mut whole = 0.0_f32;
+        let mut one_line = 0.0_f32;
+        let mut cut_short = 0;
+        for width in [1272.0, 700.0, 620.0, 520.0] {
+            let data = std::rc::Rc::new(main_mode_fixture());
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(width, 420.0))
+                .build_ui(move |ui| render_monitors(ui, &data, &mut UIActions::new()));
+            harness.run_steps(3);
+            let words: Vec<_> = harness
+                .query_all_by_label_contains("No video or sound in this input")
+                .map(|n| n.rect())
+                .collect();
+            assert_eq!(words.len(), 2, "{width}: the word under each picture");
+            let cameras: Vec<_> = ["Save Preview's picture", "Save Main's picture"]
+                .iter()
+                .filter_map(|name| harness.query_by_label(name).map(|n| n.rect()))
+                .collect();
+            assert_eq!(cameras.len(), 2, "{width}: both cameras: {words:?}");
+            for (word, (camera, picture)) in words
+                .iter()
+                .zip(cameras.iter().zip(["Preview picture", "Program picture"]))
+            {
+                let picture = harness.get_by_label(picture).rect();
+                assert!(
+                    (camera.right() - picture.right()).abs() < 1.0,
+                    "{width}: the camera at its picture's right end: {camera:?}, {picture:?}"
+                );
+                assert!(
+                    word.right() <= camera.left() + 0.5,
+                    "{width}: the word ends before the camera: {word:?}, {camera:?}"
+                );
+                if width > 1000.0 {
+                    whole = whole.max(word.width());
+                    one_line = one_line.max(word.height());
+                } else {
+                    assert!(
+                        (word.height() - one_line).abs() < 0.5,
+                        "{width}: the word on its one line: {word:?}, a line is {one_line}"
+                    );
+                    if word.width() < whole - 1.0 {
+                        cut_short += 1;
+                    }
+                }
+            }
+        }
+        assert!(whole > 100.0, "the word in full, in a wide panel: {whole}");
+        assert!(cut_short >= 2, "no width tried cuts the word short ({whole} in full)");
+    }
+
+    /// A low panel — its pictures narrower than any row — made wider: both
+    /// times come back once there is room for them beside the camera. (The
+    /// row shown by the width it had, a column once narrow asked for no
+    /// more, and the time gone stayed away.)
+    #[test]
+    fn a_low_panel_made_wider_shows_both_times_again() {
+        let (mut data, _) = with_clip();
+        let vp = data.channels[1].decks.last().unwrap().video_playback.clone();
+        data.channels[0].decks.last_mut().unwrap().video_playback = vp;
+        let data = std::rc::Rc::new(data);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(600.0, 200.0))
+            .build_ui(move |ui| render_monitors(ui, &data, &mut UIActions::new()));
+        harness.run_steps(4);
+        assert_eq!(harness.query_all_by_label("-00:40.0").count(), 2, "narrow: the time left");
+        assert_eq!(harness.query_all_by_label("00:20.0").count(), 0, "narrow: no room for both");
+        harness.set_size(egui::vec2(1000.0, 200.0));
+        harness.run_steps(4);
+        let picture = harness.get_by_label("Preview picture").rect();
+        let gone: Vec<_> = harness.query_all_by_label("00:20.0").map(|n| n.rect()).collect();
+        assert_eq!(gone.len(), 2, "wider: both times again");
+        assert!(
+            picture.width() < 250.0,
+            "the case meant: pictures narrower than the row: {picture:?}"
+        );
+        let lefts: Vec<_> = harness
+            .query_all_by_label("-00:40.0")
+            .map(|n| n.rect())
+            .collect();
+        for (left, camera) in lefts.iter().zip(["Save Preview's picture", "Save Main's picture"]) {
+            let camera = harness.get_by_label(camera).rect();
+            assert!(left.right() <= camera.left(), "the row ends before the camera: {left:?}, {camera:?}");
+        }
+    }
+
+    /// A low, wide panel: the pictures are narrower than a clip's whole
+    /// row, and their columns as wide as the row and the camera together —
+    /// the row ends before its camera, and Preview's camera before the take
+    /// buttons.
+    #[test]
+    fn low_pictures_columns_have_room_for_the_row_and_the_camera() {
+        let (mut data, _) = with_clip();
+        let vp = data.channels[1].decks.last().unwrap().video_playback.clone();
+        data.channels[0].decks.last_mut().unwrap().video_playback = vp;
+        let data = std::rc::Rc::new(data);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1800.0, 260.0))
+            .build_ui(move |ui| render_monitors(ui, &data, &mut UIActions::new()));
+        harness.run_steps(4);
+        let picture = harness.get_by_label("Preview picture").rect();
+        let loops: Vec<_> = harness.query_all_by_label("Loop").map(|n| n.rect()).collect();
+        assert_eq!(loops.len(), 2, "the whole row under each picture");
+        assert!(
+            loops[0].right() > picture.right(),
+            "the case meant: a row wider than its picture: {:?}, {picture:?}",
+            loops[0]
+        );
+        let cut = harness.get_by_label("CUT").rect();
+        for (looped, camera) in loops.iter().zip(["Save Preview's picture", "Save Main's picture"]) {
+            let preview = camera.contains("Preview");
+            let camera = harness.get_by_label(camera).rect();
+            assert!(looped.right() <= camera.left(), "the row ends before the camera: {looped:?}, {camera:?}");
+            if preview {
+                assert!(camera.right() <= cut.left(), "clear of CUT: {camera:?}, {cut:?}");
+            }
+        }
     }
 }

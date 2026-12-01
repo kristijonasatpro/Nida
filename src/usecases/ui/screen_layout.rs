@@ -297,6 +297,13 @@ pub struct PaneWindow {
     /// been on screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rect: Option<[f32; 4]>,
+    /// The zoom `rect`'s points are at. The windows' zoom is each kind of
+    /// screen's own (see `window_choices`), and the same place is other
+    /// points at another: read at the zoom it was kept at, a window opens
+    /// where and as large as it was. None in a layout from before it was
+    /// kept: the zoom it is read at, as it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
     /// A layout chosen, or reset to, wants the window put at `rect` — open
     /// already, it is moved there. Asked, not kept: not saved, and not part
     /// of the layout's sameness.
@@ -306,7 +313,29 @@ pub struct PaneWindow {
 
 impl PartialEq for PaneWindow {
     fn eq(&self, other: &Self) -> bool {
-        self.pane == other.pane && self.rect == other.rect
+        self.pane == other.pane && self.rect == other.rect && self.zoom == other.zoom
+    }
+}
+
+/// The zooms the windows can be at: egui's own range.
+const ZOOMS: std::ops::RangeInclusive<f32> = 0.2..=5.0;
+
+impl PaneWindow {
+    /// Where the window was last (see `rect`), in points at `zoom` — the
+    /// one the windows are at now.
+    pub fn rect_at(&self, zoom: f32) -> Option<[f32; 4]> {
+        let rect = self.rect?;
+        // Kept at a zoom the windows can be at: anything else beside the
+        // place — a saved layout edited by hand, which is not looked over
+        // as a show's is — is none kept, and the place is as it reads.
+        let kept = self.zoom.filter(|kept| ZOOMS.contains(kept));
+        let at = match kept {
+            Some(kept) if zoom.is_finite() && zoom > 0.0 && kept.to_bits() != zoom.to_bits() => {
+                rect.map(|v| v * kept / zoom)
+            }
+            _ => rect,
+        };
+        Some(if at.iter().all(|v| v.is_finite()) { at } else { rect })
     }
 }
 
@@ -353,6 +382,7 @@ impl ScreenLayout {
             self.windows.push(PaneWindow {
                 pane,
                 rect: None,
+                zoom: None,
                 place: false,
             });
         }
@@ -475,6 +505,10 @@ impl ScreenLayout {
                 .is_some_and(|[x, y, w, h]| ![x, y, w, h].iter().all(|v| v.is_finite()) || w < 1.0 || h < 1.0)
             {
                 window.rect = None;
+            }
+            // And a zoom that is none: the place as it was read before.
+            if window.zoom.is_some_and(|zoom| !ZOOMS.contains(&zoom)) {
+                window.zoom = None;
             }
         }
         if !is_drawable(&self.dock) {
@@ -1109,6 +1143,7 @@ mod tests {
         let library = [PaneWindow {
             pane: Pane::Library,
             rect: None,
+            zoom: None,
             place: false,
         }];
         let mut no_library = Builtin::Classic.dock();
@@ -1129,6 +1164,7 @@ mod tests {
         let switcher = PaneWindow {
             pane: Pane::Switcher,
             rect: Some([10.0, 20.0, 800.0, 400.0]),
+            zoom: None,
             place: false,
         };
         layout.windows = vec![
@@ -1136,21 +1172,25 @@ mod tests {
             PaneWindow {
                 pane: Pane::Switcher,
                 rect: None,
+                zoom: None,
                 place: false,
             },
             PaneWindow {
                 pane: Pane::Audio,
                 rect: Some([f32::NAN, 0.0, 10.0, 10.0]),
+                zoom: None,
                 place: false,
             },
             PaneWindow {
                 pane: Pane::Rundown,
                 rect: Some([0.0, 0.0, 0.0, 300.0]),
+                zoom: None,
                 place: false,
             },
             PaneWindow {
                 pane: Pane::Setup,
                 rect: None,
+                zoom: None,
                 place: false,
             },
         ];
@@ -1159,11 +1199,13 @@ mod tests {
         let audio = PaneWindow {
             pane: Pane::Audio,
             rect: None,
+            zoom: None,
             place: false,
         };
         let rundown = PaneWindow {
             pane: Pane::Rundown,
             rect: None,
+            zoom: None,
             place: false,
         };
         assert_eq!(layout.windows, vec![switcher, audio, rundown]);
@@ -1567,6 +1609,7 @@ mod tests {
         let windows = [PaneWindow {
             pane: Pane::Audio,
             rect: Some([2000.0, 100.0, 600.0, 400.0]),
+            zoom: None,
             place: false,
         }];
         let mut dock = Builtin::Classic.dock();
@@ -1586,6 +1629,70 @@ mod tests {
         assert!(old.windows.is_empty());
         let text = serde_json::to_string(&old).unwrap();
         assert!(!text.contains("windows"), "none written when none: {text}");
+    }
+
+    /// A window's place is kept with the zoom its points are at, and read
+    /// at whatever zoom the windows are at now: the same place and size on
+    /// the screen. One kept before the zoom was reads as it always did, at
+    /// the zoom it is read at — and is written as it was.
+    #[test]
+    fn a_windows_place_is_read_at_the_zoom_it_was_kept_at() {
+        let kept = PaneWindow {
+            pane: Pane::Audio,
+            rect: Some([300.0, 150.0, 600.0, 400.0]),
+            zoom: Some(1.5),
+            place: false,
+        };
+        assert_eq!(kept.rect_at(1.5), kept.rect, "at the zoom it was kept at");
+        assert_eq!(kept.rect_at(1.0), Some([450.0, 225.0, 900.0, 600.0]));
+        assert_eq!(kept.rect_at(3.0), Some([150.0, 75.0, 300.0, 200.0]));
+        for none in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(kept.rect_at(none), kept.rect, "no zoom to read it at: {none}");
+            // Nor one it could have been kept at: as it reads.
+            let odd = PaneWindow { zoom: Some(none), ..kept };
+            assert_eq!(odd.rect_at(1.0), kept.rect, "kept at {none}");
+        }
+        for odd in [0.1, 6.0, 1e30] {
+            let odd = PaneWindow { zoom: Some(odd), ..kept };
+            assert_eq!(odd.rect_at(1.0), kept.rect, "not a zoom egui takes");
+        }
+        // A place that would be no place at the other zoom: as it reads.
+        let far = PaneWindow { rect: Some([3e38, 0.0, 600.0, 400.0]), zoom: Some(5.0), ..kept };
+        assert_eq!(far.rect_at(0.2), far.rect);
+        let before = PaneWindow { zoom: None, ..kept };
+        assert_eq!(before.rect_at(1.0), before.rect);
+        assert_eq!(before.rect_at(2.0), before.rect);
+        assert_eq!(PaneWindow { rect: None, ..kept }.rect_at(1.0), None);
+        assert_ne!(kept, before, "other points at another zoom: another place");
+
+        // In a show: the zoom beside the place; none where none was kept.
+        let mut layout = ScreenLayout::builtin(Builtin::Classic);
+        layout.windows = vec![kept];
+        let layout = layout.sanitized();
+        let text = serde_json::to_string(&layout).unwrap();
+        assert!(text.contains(",\"zoom\":1.5"), "{text}");
+        let back: ScreenLayout = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.windows, vec![kept]);
+        let old = text.replace(",\"zoom\":1.5", "");
+        let back: ScreenLayout = serde_json::from_str(&old).unwrap();
+        assert_eq!(back.windows, vec![before], "a show from before");
+        let again = serde_json::to_string(&back.sanitized()).unwrap();
+        assert!(!again.contains("zoom"), "written as it was: {again}");
+        // A zoom that is none — a file edited by hand — is none kept.
+        for none in ["0", "-1.5", "1e60", "null", "0.1", "6"] {
+            let odd = text.replace("\"zoom\":1.5", &format!("\"zoom\":{none}"));
+            let back: ScreenLayout = serde_json::from_str(&odd).unwrap();
+            assert_eq!(back.sanitized().windows, vec![before], "zoom {none}");
+        }
+
+        // And in a saved layout.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        let mut dock = Builtin::Classic.dock();
+        remove_pane(&mut dock, Pane::Audio);
+        let mut store = SavedLayoutStore::open(path.clone());
+        store.save_as("Two screens", &dock, &[kept]).unwrap();
+        assert_eq!(SavedLayoutStore::open(path).layouts()[0].windows, vec![kept]);
     }
 }
 

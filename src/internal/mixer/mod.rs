@@ -172,6 +172,79 @@ pub fn tile_every(target_fps: u32) -> u32 {
     ((fps + TILE_FPS / 2) / TILE_FPS).max(1)
 }
 
+/// How long an off-air channel's tile is left undrawn once its draw has
+/// made frames start late, in seconds: the shortest, and the longest (see
+/// `Mixer::frame_started_late`). Doubled each time its draw does so again,
+/// halved each time it does not.
+pub const TILE_REST_SECS: (u32, u32) = (1, 8);
+
+/// An off-air channel's tile whose draw made a frame start late.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TileRest {
+    /// The frame its tile is left undrawn till.
+    until: u32,
+    /// How many frames it was last left for — none yet: its draw was
+    /// followed by a late frame once, which may have been chance.
+    frames: u32,
+}
+
+impl TileRest {
+    /// Whether the tile is left undrawn on `frame` (frames count round:
+    /// "till" is ahead by less than half the count).
+    fn resting(self, frame: u32) -> bool {
+        let ahead = self.until.wrapping_sub(frame);
+        self.frames > 0 && ahead > 0 && ahead < u32::MAX / 2
+    }
+
+    /// Whether the tile has been left undrawn and is being tried again: its
+    /// rest is over, and what its next draws do to the frames after them
+    /// says whether it is given another.
+    fn tried_again(self, frame: u32) -> bool {
+        self.frames > 0 && !self.resting(frame)
+    }
+}
+
+/// What becomes of a tile's rest (see `Mixer::frame_started_late`) once the
+/// frame after its draw has started — late, or not: `rest` as it was
+/// (`None`: nothing held against it), `frame` the frame now, at
+/// `target_fps`. `None`: nothing is held against it any more.
+///
+/// A first late frame after its draw is noted and no more — a show has a
+/// late frame now and then, and whichever tile was drawn before it is not
+/// to blame; a second leaves the tile for [`TILE_REST_SECS`]' shortest,
+/// each one after that for twice as long, up to the longest. A draw that is
+/// followed by a frame on time halves the rest it was last given; down to
+/// the shortest, it is forgotten.
+fn tile_rest_after(
+    rest: Option<TileRest>,
+    started_late: bool,
+    frame: u32,
+    target_fps: u32,
+) -> Option<TileRest> {
+    let fps = if target_fps == 0 { 60 } else { target_fps };
+    let (shortest, longest) = (fps * TILE_REST_SECS.0, fps * TILE_REST_SECS.1);
+    match (rest, started_late) {
+        (None, false) => None,
+        // Noted: nothing left yet.
+        (None, true) => Some(TileRest {
+            until: frame,
+            frames: 0,
+        }),
+        (Some(rest), true) => {
+            let frames = (rest.frames * 2).clamp(shortest, longest);
+            Some(TileRest {
+                until: frame.wrapping_add(frames),
+                frames,
+            })
+        }
+        (Some(rest), false) if rest.frames <= shortest => None,
+        (Some(rest), false) => Some(TileRest {
+            until: frame,
+            frames: rest.frames / 2,
+        }),
+    }
+}
+
 /// Whether a new mixer draws a slow deck less often when frames run late
 /// (see `Mixer::slow_layers_less_often`). A show does. A test build does
 /// not: a test draws its frames back to back with no frame's time to keep,
@@ -260,6 +333,24 @@ pub struct Mixer {
     /// See spec/program-tap.md.
     master_tap: Option<(wgpu::Texture, wgpu::TextureView)>,
 
+    /// The buses' pictures of the frame before, for the decks that tap a
+    /// bus, by bus UUID: the view and its size in pixels. A bus is the
+    /// app's, put together after the mixer's frame, so its picture is
+    /// handed in each frame before [`Self::prepare_taps`]
+    /// ([`Self::set_bus_taps`]) — none for a bus not tapped till now, or
+    /// gone.
+    bus_taps: std::collections::HashMap<String, (wgpu::TextureView, (u32, u32))>,
+    /// Every bus, (UUID, name): what a bus tap is named after.
+    bus_labels: Vec<(String, String)>,
+    /// An input some layer shows at another size than it is keeps a copy
+    /// of its picture as code values, which that layer filters (see
+    /// `Channel::coded_view`), as `NIDA_TAPS_CODED` said when the mixer was
+    /// made (see [`taps_filtered_as_coded_of`]); else such a layer filters
+    /// the picture as light, as before.
+    taps_filtered_as_coded: bool,
+    /// What makes those copies; built the first time one is made.
+    pub(super) coded_copy: Option<BlitPipeline>,
+
     /// Master effect chain (applied to final composite)
     master_effects: Vec<Effect>,
 
@@ -338,6 +429,40 @@ pub struct Mixer {
     /// The frame each channel was last drawn on, by UUID: one a seen tile
     /// shows is drawn with it only if it has not been for a tile's while.
     drawn_on: std::collections::HashMap<String, u32>,
+    /// Whether this frame started more than half a frame late — as the late
+    /// frames shown are counted — set by the app before each
+    /// [`Mixer::render`], which takes it; `None` where its start tells
+    /// nothing (after a pause; a show with no rate; a test that tells
+    /// nothing): the tiles it would speak of are then left as they are. A
+    /// channel drawn for its tile is drawn whole, at the
+    /// show's size, on one frame in six: one heavy to draw costs all of
+    /// that in the one frame, and the next waits for the GPU to be done
+    /// with it — ten frames a second started late for a thumbnail (a show
+    /// Mac, 30 Nov: 24 generators off air beside an empty Main read 50 late
+    /// frames in every five seconds). So the tile gives way: one whose draw
+    /// is followed by a late frame twice is left undrawn for a second, then
+    /// two, four, eight ([`TILE_REST_SECS`]) for as long as its draws keep
+    /// making frames late; the rest is halved each time one does not. Its
+    /// tile shows its last picture meanwhile; cued, or on air, it is drawn
+    /// every frame as ever — and nothing is held against it any more.
+    pub frame_started_late: Option<bool>,
+    /// How many frames back the frame is whose work on the GPU a frame
+    /// waits for before it starts (the app's frames in flight: 1, or 2–3
+    /// with frames drawn ahead), set by the app with `frame_started_late`:
+    /// a frame that started late waited for THAT frame's work, and it is
+    /// the tiles drawn in that one it is laid to — not those of the frames
+    /// between, which would rest for a heavy one's draw while it went on.
+    pub frames_in_flight: u32,
+    /// The off-air channels drawn on their tile's turn in each of the last
+    /// frames not yet told of (see `frames_in_flight`), the oldest first,
+    /// by UUID.
+    tiled: std::collections::VecDeque<Vec<String>>,
+    /// The frames in flight `tiled` was last counted back by: changed, what
+    /// it holds is let go — its frames no longer are where they are looked
+    /// for.
+    tiled_back: usize,
+    /// The channels whose tiles give way (see `frame_started_late`), by UUID.
+    tile_rests: std::collections::HashMap<String, TileRest>,
     /// Draw each deck only where the opaque decks over it leave it showing
     /// (see [`crate::renderer::region`]). On by default; off draws every
     /// deck whole, as before, for comparing the two.
@@ -519,6 +644,12 @@ impl Mixer {
             effect_ping_texture,
             effect_ping_view,
             master_tap: None,
+            bus_taps: std::collections::HashMap::new(),
+            bus_labels: Vec::new(),
+            taps_filtered_as_coded: taps_filtered_as_coded_of(
+                std::env::var("NIDA_TAPS_CODED").ok().as_deref(),
+            ),
+            coded_copy: None,
             master_effects: Vec::new(),
             frame_count: 0,
             gpu_load_ratio: 1.0,
@@ -543,6 +674,11 @@ impl Mixer {
             tile_previews: false,
             tile_channels: Vec::new(),
             drawn_on: std::collections::HashMap::new(),
+            frame_started_late: None,
+            frames_in_flight: 1,
+            tiled: std::collections::VecDeque::new(),
+            tiled_back: 1,
+            tile_rests: std::collections::HashMap::new(),
             draw_visible_parts: true,
             direct_layers: true,
             merge_layer_passes: true,
@@ -635,6 +771,81 @@ impl Mixer {
         self.tonemapped_channel_cache.clear();
     }
 
+    /// The buses' pictures of the frame before, each with its size, and
+    /// every bus's name: what the decks tapping a bus show and are named
+    /// after this frame. Before [`Self::prepare_taps`].
+    pub fn set_bus_taps(
+        &mut self,
+        taps: std::collections::HashMap<String, (wgpu::TextureView, (u32, u32))>,
+        labels: Vec<(String, String)>,
+    ) {
+        self.bus_taps = taps;
+        self.bus_labels = labels;
+    }
+
+    /// The channel whose UUID is what bus `bus` is written under in a show's
+    /// file (`bus:` and the bus's), where there is one. No channel Nida
+    /// makes has such a UUID; a show's file put together by hand may, and a
+    /// layer written so is then that CHANNEL's — as the Nida before this
+    /// has it, which knows no layer of a bus.
+    pub fn channel_named_as_bus(&self, bus: &str) -> Option<String> {
+        self.channels
+            .iter()
+            .map(Channel::uuid)
+            .find(|uuid| uuid.strip_prefix(crate::scene::BUS_WRITTEN_AS_A_CHANNEL) == Some(bus))
+            .map(str::to_string)
+    }
+
+    /// Layers read as a bus's whose "bus" is such a channel
+    /// (`channel_named_as_bus`) are that channel's. Before anything binds:
+    /// a show opened, a preset loaded, a layer pasted all pass here.
+    fn taps_of_channels_named_as_buses(&mut self) {
+        let prefix = crate::scene::BUS_WRITTEN_AS_A_CHANNEL;
+        let named: Vec<String> = self
+            .channels
+            .iter()
+            .map(Channel::uuid)
+            .filter(|uuid| uuid.starts_with(prefix))
+            .map(str::to_string)
+            .collect();
+        if named.is_empty() {
+            return;
+        }
+        for slot in self.channels.iter_mut().flat_map(|ch| &mut ch.decks) {
+            let Some(tap) = slot.deck.tap.as_mut() else {
+                continue;
+            };
+            if let crate::deck::TapSource::Bus(bus) = &tap.source {
+                let channel = named
+                    .iter()
+                    .find(|uuid| uuid.strip_prefix(prefix) == Some(bus.as_str()));
+                if let Some(channel) = channel {
+                    tap.source = crate::deck::TapSource::Channel(channel.clone());
+                }
+            }
+        }
+    }
+
+    /// Layers that show an input scaled filter its copy as code values,
+    /// or — not `coded` — its light: from the next frame.
+    #[cfg(test)]
+    pub(crate) fn filter_taps_as_coded(&mut self, coded: bool) {
+        self.taps_filtered_as_coded = coded;
+    }
+
+    /// The buses some deck taps, each once, in the order first met.
+    pub fn tapped_buses(&self) -> Vec<String> {
+        let mut buses: Vec<String> = Vec::new();
+        for slot in self.channels.iter().flat_map(|ch| &ch.decks) {
+            if let Some(crate::deck::TapSource::Bus(uuid)) = slot.deck.tap.as_ref().map(|t| &t.source) {
+                if !buses.contains(uuid) {
+                    buses.push(uuid.clone());
+                }
+            }
+        }
+        buses
+    }
+
     /// Resolve every tap deck for this frame, and the order channels render
     /// in.
     ///
@@ -649,6 +860,7 @@ impl Mixer {
     /// always the frame before. Must run before any deck renders.
     /// See spec/program-tap.md.
     pub fn prepare_taps(&mut self, context: &GpuContext) {
+        self.taps_of_channels_named_as_buses();
         let index: std::collections::HashMap<String, usize> = self
             .channels
             .iter()
@@ -687,7 +899,9 @@ impl Mixer {
                             shows[at].push(shown);
                         }
                     }
-                    None => {}
+                    // (A bus's picture is the frame before's, whatever the
+                    // bus shows: no channel has to render first for it.)
+                    Some(crate::deck::TapSource::Bus(_)) | None => {}
                 }
             }
         }
@@ -707,6 +921,49 @@ impl Mixer {
             }
         }
 
+        // The inputs some layer shows at another size than they are keep a
+        // copy of their picture as code values for it (and no other does:
+        // the copy is a pass a frame). For a layer that draws after its
+        // input this frame: one that reads the picture of the frame
+        // before (an input showing itself, two each other) reads it as
+        // light, as ever — the copy is one picture, this frame's once the
+        // input has drawn, and whatever draws such a layer again later in
+        // the frame (a Merge) would find another picture in it than the
+        // layer shows. Whether the layer shows in its input or not: muted
+        // there, it may be on Main by itself, or feed a bus. A copy new
+        // this frame is filled at once from the picture as it stands, and
+        // again when the input's picture is next put together: never
+        // empty.
+        let sizes: Vec<(u32, u32)> = self
+            .channels
+            .iter()
+            .map(|ch| (ch.composite_texture.width(), ch.composite_texture.height()))
+            .collect();
+        let mut shown_scaled = vec![false; self.channels.len()];
+        if self.taps_filtered_as_coded {
+            for (at, channel) in self.channels.iter().enumerate() {
+                for slot in &channel.decks {
+                    let Some(crate::deck::TapSource::Channel(uuid)) = slot.deck.tap.as_ref().map(|t| &t.source)
+                    else {
+                        continue;
+                    };
+                    if let Some(&shown) = index.get(uuid) {
+                        if position[shown] < position[at]
+                            && slot.deck.tap_draws_scaled(sizes[shown], &self.modulation)
+                        {
+                            shown_scaled[shown] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (at, channel) in self.channels.iter_mut().enumerate() {
+            channel.want_coded(shown_scaled[at]);
+            if channel.coded_view().is_none() {
+                render::copy_as_coded(context, &mut self.coded_copy, channel);
+            }
+        }
+
         self.sync_tap_targets(context, master_tapped, &late);
         for channel in &mut self.channels {
             channel.swap_tap();
@@ -716,6 +973,15 @@ impl Mixer {
         }
         self.tap_shows.clone_from(&shows);
         self.tap_loops.clone_from(&late);
+
+        // The copies as they stand: a layer drawn after its input this
+        // frame finds this frame's picture in it by then, one drawn before
+        // it the picture of the frame before — as each finds the picture.
+        let coded: Vec<Option<wgpu::TextureView>> = self
+            .channels
+            .iter()
+            .map(|ch| ch.coded_view().cloned())
+            .collect();
 
         // Cloned up front because binding borrows the channels mutably and so
         // cannot also read the channel that is being tapped.
@@ -748,22 +1014,45 @@ impl Mixer {
                 // Which picture it shows is told only of a channel drawn
                 // before this one: Main's, or one a frame late, is not.
                 let mut picture = None;
+                // A bus's picture is as large as the bus's region, which
+                // the operator may change: the layer's source is that size.
+                let mut size = None;
+                // An input shown scaled: its copy as code values.
+                let mut read_coded = None;
                 let (view, label) = match &tap.source {
                     crate::deck::TapSource::MasterProgram => {
                         (master_view.clone(), "Master Program".to_string())
                     }
+                    crate::deck::TapSource::Bus(uuid) => {
+                        let of_the_bus = self.bus_taps.get(uuid);
+                        size = of_the_bus.map(|(_, size)| *size);
+                        (
+                            of_the_bus.map(|(view, _)| view.clone()),
+                            tap.source.label(&labels, &self.bus_labels),
+                        )
+                    }
                     crate::deck::TapSource::Channel(uuid) => {
                         let view = index.get(uuid).and_then(|&ch| {
+                            let scaled = shown_scaled[ch]
+                                && slot.deck.tap_draws_scaled(sizes[ch], &self.modulation);
                             if position[ch] < position[at] {
                                 picture = Some(std::sync::Arc::clone(&pictures[ch]));
+                                read_coded = coded[ch].clone().filter(|_| scaled);
                                 Some(live[ch].clone())
                             } else {
+                                // (The frame before's: as light, see above.)
                                 before[ch].clone()
                             }
                         });
-                        (view, tap.source.label(&labels))
+                        (view, tap.source.label(&labels, &self.bus_labels))
                     }
                 };
+                if let Some((width, height)) = size {
+                    slot.deck.set_external_source_size(width, height);
+                }
+                // (Nothing of it without the picture itself: a deck draws
+                // from the copy where it has both.)
+                slot.deck.external_source_coded_view = read_coded.filter(|_| view.is_some());
                 slot.deck.external_source_view = view;
                 slot.deck.tapped_picture = picture;
                 // Renaming a channel has to move the tap deck's label with it,
@@ -921,6 +1210,22 @@ impl Mixer {
         self.channels.remove(index);
         log::info!("Removed channel {name} (was index {index})");
         true
+    }
+
+    /// The channels whose tiles are left undrawn now, by index: their draws
+    /// made frames start late (see `Mixer::frame_started_late`).
+    pub fn tiles_resting(&self) -> Vec<usize> {
+        let frame = self.frame_count;
+        self.channels
+            .iter()
+            .enumerate()
+            .filter(|(_, ch)| {
+                self.tile_rests
+                    .get(ch.uuid())
+                    .is_some_and(|rest| rest.resting(frame))
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// Get a reference to channel by index
@@ -1493,6 +1798,14 @@ impl Mixer {
     }
 }
 
+/// Whether an input shown scaled in another is filtered as its code values
+/// (see `Channel::coded_view`), as `NIDA_TAPS_CODED` says (`said`), read
+/// once as the mixer is made: it is, but for `0` — filtered as light, as
+/// it was before.
+fn taps_filtered_as_coded_of(said: Option<&str>) -> bool {
+    said.is_none_or(|s| s.trim() != "0")
+}
+
 /// Generate a channel name from its index: 0→"Ch 0", 1→"Ch 1", 2→"Ch 2", etc.
 fn channel_name(index: usize) -> String {
     format!("Ch {index}")
@@ -1948,6 +2261,67 @@ mod tests {
         );
     }
 
+    /// Layers of one bus are one layer to a Merge between two inputs; a
+    /// layer of another bus, of a channel — whatever its UUID — or of the
+    /// master is another. And the buses some layer shows are told each
+    /// once.
+    #[test]
+    fn layers_of_one_bus_are_one_to_merge_and_a_bus_is_told_once() {
+        use crate::deck::TapSource;
+        let gpu = headless_gpu();
+        let of = |source: TapSource| crate::deck::Deck::new_from_tap(&gpu, source, "tap", 64, 64).expect("tap deck");
+        let key = |source: TapSource| main_transition::merge_key(&of(source)).expect("a layer that matches");
+        let bus = || TapSource::Bus("b1".to_string());
+        assert_eq!(key(bus()), key(bus()));
+        assert_ne!(key(bus()), key(TapSource::Bus("b2".to_string())));
+        assert_ne!(key(bus()), key(TapSource::Channel("b1".to_string())));
+        assert_ne!(key(bus()), key(TapSource::Channel("bus:b1".to_string())));
+        assert_ne!(key(bus()), key(TapSource::MasterProgram));
+
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        assert!(mixer.tapped_buses().is_empty());
+        let other = mixer.add_channel(&gpu, 64, 64).unwrap();
+        mixer.channel_mut(1).unwrap().add_deck(of(bus()));
+        mixer.channel_mut(other).unwrap().add_deck(of(bus()));
+        mixer.channel_mut(other).unwrap().add_deck(of(TapSource::Bus("b2".to_string())));
+        mixer.channel_mut(other).unwrap().add_deck(of(TapSource::MasterProgram));
+        assert_eq!(mixer.tapped_buses(), vec!["b1".to_string(), "b2".to_string()]);
+    }
+
+    /// A channel that really has the UUID a bus is written under in a show's
+    /// file (`bus:` and the bus's — none Nida makes; a file put together by
+    /// hand may) is the channel a layer written so shows, as the Nida
+    /// before this has it: read as the bus's, the layer is the channel's at
+    /// the next frame. With no such channel it is the bus's.
+    #[test]
+    fn a_channel_named_as_a_bus_is_written_is_the_channel_meant() {
+        use crate::deck::TapSource;
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        let other = mixer.add_channel(&gpu, 64, 64).unwrap();
+        let of = |source: TapSource| crate::deck::Deck::new_from_tap(&gpu, source, "tap", 64, 64).expect("tap deck");
+        mixer.channel_mut(1).unwrap().add_deck(of(TapSource::Bus("b1".to_string())));
+        mixer.channel_mut(1).unwrap().add_deck(of(TapSource::Bus("b2".to_string())));
+        let sources = |mixer: &Mixer| -> Vec<TapSource> {
+            mixer.channel(1).unwrap().decks.iter().filter_map(|slot| slot.deck.tap.as_ref().map(|tap| tap.source.clone())).collect()
+        };
+        mixer.prepare_taps(&gpu);
+        assert_eq!(sources(&mixer), [TapSource::Bus("b1".to_string()), TapSource::Bus("b2".to_string())]);
+        assert_eq!(mixer.channel_named_as_bus("b1"), None);
+
+        mixer.channel_mut(other).unwrap().set_uuid("bus:b1".to_string());
+        assert_eq!(mixer.channel_named_as_bus("b1"), Some("bus:b1".to_string()));
+        assert_eq!(mixer.channel_named_as_bus("b2"), None);
+        assert_eq!(mixer.channel_named_as_bus("bus:b1"), None);
+        mixer.prepare_taps(&gpu);
+        assert_eq!(
+            sources(&mixer),
+            [TapSource::Channel("bus:b1".to_string()), TapSource::Bus("b2".to_string())],
+            "the channel's layer; the other the bus's still"
+        );
+        assert_eq!(mixer.tapped_buses(), vec!["b2".to_string()]);
+    }
+
     /// A channel showing itself (a feedback loop), off air: drawn every
     /// frame still, its two pictures swapping each frame — not as a tile,
     /// which would show the two by turns.
@@ -2014,6 +2388,435 @@ mod tests {
             4,
             "drawn every {every} frames for its tile, not every frame nor never"
         );
+    }
+
+    /// Frames drawn with a tile seen: `late_after` says, of each of the
+    /// channels (by index) drawn the frame before, whether the frame after
+    /// its draw starts late — as the app tells the mixer.
+    fn tile_frames(
+        mixer: &mut Mixer,
+        gpu: &GpuContext,
+        frames: u32,
+        cued: &[usize],
+        late_after: impl Fn(usize) -> bool,
+    ) {
+        for _ in 0..frames {
+            let before: Vec<u32> = mixer.channels.iter().map(Channel::frames_drawn).collect();
+            render_once(mixer, gpu, cued);
+            mixer.frame_started_late = Some(
+                mixer
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .any(|(at, ch)| ch.frames_drawn() > before[at] && late_after(at)),
+            );
+        }
+    }
+
+    /// A tile whose draw makes the next frame start late gives way: after
+    /// the second such frame it is left a second, then two, four, eight —
+    /// its picture on air before its thumbnail (24 generators off air read
+    /// fifty late frames in every five seconds on a show Mac). The tile
+    /// beside it, light to draw, is drawn at its rate all the while.
+    #[test]
+    fn a_tile_whose_draw_makes_frames_late_gives_way() {
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, 0, [0.0, 0.0, 1.0, 1.0]);
+        add_solid_deck_to(&mut mixer, &gpu, 1, [1.0, 0.0, 0.0, 1.0]);
+        let light = mixer.add_channel(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, light, [0.0, 1.0, 0.0, 1.0]);
+        mixer.set_mix_mode(MixMode::Program);
+        let on_main = mixer.channel(0).unwrap().uuid().to_string();
+        mixer.main_mut().take(MainSource::Channel(on_main), false);
+        mixer.tile_previews = true;
+        mixer.tile_channels = vec![1, light];
+        let every = tile_every(60);
+        // Sixteen seconds; every draw of channel 1 makes the next frame late.
+        let mut drawn = Vec::new();
+        for _ in 0..16 {
+            let before = mixer.channel(1).unwrap().frames_drawn();
+            tile_frames(&mut mixer, &gpu, 60, &[], |ch| ch == 1);
+            drawn.push(mixer.channel(1).unwrap().frames_drawn() - before);
+        }
+        // Two draws before it is laid to it; then one after a second, one
+        // after two more, one after four more, one after eight more.
+        assert_eq!(drawn[0], 2, "the first second: {drawn:?}");
+        assert_eq!(drawn.iter().sum::<u32>(), 6, "sixteen seconds: {drawn:?}");
+        assert_eq!(
+            mixer.channel(light).unwrap().frames_drawn(),
+            16 * 60 / every,
+            "the light tile beside it: at its rate"
+        );
+        assert_eq!(mixer.tiles_resting(), vec![1], "said to be resting");
+        // Cued — the Preview monitor shows it — it is drawn every frame.
+        let before = mixer.channel(1).unwrap().frames_drawn();
+        tile_frames(&mut mixer, &gpu, 30, &[1], |_| false);
+        assert_eq!(mixer.channel(1).unwrap().frames_drawn() - before, 30, "cued: every frame");
+    }
+
+    /// With frames drawn ahead a frame waits for the work of the one two
+    /// back: it is that frame's tile a late start is laid to. The heavy
+    /// tile gives way; the light one drawn in the frame between — the one
+    /// before the late frame — is drawn at its rate.
+    #[test]
+    fn a_late_start_is_laid_to_the_frame_it_waited_for() {
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, 0, [0.0, 0.0, 1.0, 1.0]);
+        add_solid_deck_to(&mut mixer, &gpu, 1, [1.0, 0.0, 0.0, 1.0]);
+        // The heavy one's turn is the frame BEFORE the light one's.
+        let heavy = mixer.add_channel(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, heavy, [0.0, 1.0, 0.0, 1.0]);
+        let light = 1;
+        mixer.set_mix_mode(MixMode::Program);
+        let on_main = mixer.channel(0).unwrap().uuid().to_string();
+        mixer.main_mut().take(MainSource::Channel(on_main), false);
+        mixer.tile_previews = true;
+        mixer.tile_channels = vec![light, heavy];
+        mixer.frames_in_flight = 2;
+        let every = tile_every(60);
+        // Eight seconds: the frame two after each draw of the heavy one
+        // starts late — the one after the light one's draw.
+        let mut drew = std::collections::VecDeque::from([false, false]);
+        for _ in 0..8 * 60 {
+            mixer.frame_started_late = Some(drew.pop_front().unwrap_or(false));
+            let before = mixer.channel(heavy).unwrap().frames_drawn();
+            render_once(&mut mixer, &gpu, &[]);
+            drew.push_back(mixer.channel(heavy).unwrap().frames_drawn() > before);
+        }
+        assert_eq!(
+            mixer.channel(light).unwrap().frames_drawn(),
+            8 * 60 / every,
+            "the light tile, drawn the frame before each late one: at its rate"
+        );
+        let heavy_drawn = mixer.channel(heavy).unwrap().frames_drawn();
+        assert!((4..=6).contains(&heavy_drawn), "the heavy tile: {heavy_drawn} draws");
+        assert_eq!(mixer.tiles_resting(), vec![heavy]);
+    }
+
+    /// A show with one input on Main and a second off air, its tile seen,
+    /// drawing frames at `fps` with `in_flight` frames in flight: each
+    /// frame told whether it started late by `late(frame, draws)` — `draws`
+    /// the frames the second input was drawn in so far — or nothing
+    /// (`None`), and cued (its Preview) where `cued(frame)`. The frames it
+    /// was drawn in.
+    fn tile_draws(
+        frames: u32,
+        fps: u32,
+        in_flight: u32,
+        late: impl Fn(u32, &[u32]) -> Option<bool>,
+        cued: impl Fn(u32) -> bool,
+        then: impl FnOnce(&Mixer),
+    ) -> Vec<u32> {
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, 0, [0.0, 0.0, 1.0, 1.0]);
+        add_solid_deck_to(&mut mixer, &gpu, 1, [1.0, 0.0, 0.0, 1.0]);
+        mixer.set_mix_mode(MixMode::Program);
+        let on_main = mixer.channel(0).unwrap().uuid().to_string();
+        mixer.main_mut().take(MainSource::Channel(on_main), false);
+        mixer.tile_previews = true;
+        mixer.tile_channels = vec![1];
+        let audio = crate::audio::AudioData::default();
+        let audio_values = crate::modulation::AudioValues::default();
+        let analyzer_values = crate::modulation::AnalyzerValues::default();
+        let mut draws = Vec::new();
+        for frame in 0..frames {
+            mixer.frames_in_flight = in_flight;
+            mixer.frame_started_late = late(frame, &draws);
+            let before = mixer.channel(1).unwrap().frames_drawn();
+            let inputs = FrameInputs {
+                audio_data: &audio,
+                audio_values: &audio_values,
+                analyzer_values: &analyzer_values,
+                beat_time: None,
+                transport: None,
+                free_run_time: None,
+            };
+            let preview: &[usize] = if cued(frame) { &[1] } else { &[] };
+            mixer.render(&gpu, &inputs, fps, preview).expect("mixer render");
+            if mixer.channel(1).unwrap().frames_drawn() > before {
+                draws.push(frame);
+            }
+        }
+        then(&mixer);
+        draws
+    }
+
+    /// A rest is not taken away by what is said of a draw made before it
+    /// began. At 24 frames a second a tile's turn is every other frame, and
+    /// with three frames in flight each draw is spoken of three frames on:
+    /// the third draw is still on its way when the first two have earned
+    /// the rest — and comes back "on time". The tile rests its second all
+    /// the same.
+    #[test]
+    fn a_rest_is_not_taken_away_by_what_is_said_of_a_draw_made_before_it() {
+        // Late: the frames three after the first two draws; the third's, on time.
+        let late = |frame: u32, draws: &[u32]| {
+            Some(draws.iter().take(2).any(|drawn| drawn + 3 == frame))
+        };
+        // (Its second of rest, begun at the sixth frame, ends at the thirtieth.)
+        let draws = tile_draws(29, 24, 3, late, |_| false, |mixer| {
+            assert_eq!(mixer.tiles_resting(), vec![1], "resting still");
+        });
+        assert_eq!(draws, [1, 3, 5], "two draws that earn the rest, one on its way, no more");
+    }
+
+    /// A frame after a pause says nothing of the tile drawn before it —
+    /// neither that its draw was too much, nor that it was not: what was
+    /// noted against the tile stands, and the next late frame after one of
+    /// its draws leaves it resting.
+    #[test]
+    fn a_frame_after_a_pause_says_nothing_of_the_tile_before_it() {
+        // The first draw: late. The second: a pause after it. The third: late.
+        let late = |frame: u32, draws: &[u32]| match draws.iter().position(|d| d + 1 == frame) {
+            Some(1) => None,
+            Some(_) => Some(true),
+            None => Some(false),
+        };
+        let draws = tile_draws(60, 60, 1, late, |_| false, |mixer| {
+            assert_eq!(mixer.tiles_resting(), vec![1]);
+        });
+        assert_eq!(draws, [5, 11, 17], "noted, nothing said, then left: {draws:?}");
+        // Said to be on time instead, the second draw clears the note: the
+        // late frame after the third is a first again, and the tile goes on.
+        let late = |frame: u32, draws: &[u32]| {
+            Some(draws.iter().position(|d| d + 1 == frame).is_some_and(|at| at == 0 || at == 2))
+        };
+        let draws = tile_draws(30, 60, 1, late, |_| false, |_| ());
+        assert_eq!(draws, [5, 11, 17, 23, 29], "on time between: {draws:?}");
+    }
+
+    /// A show with no rate has no late frames: what was held against a tile
+    /// is let go when the rate is taken off, and the tile is drawn on its
+    /// turns again.
+    #[test]
+    fn a_show_with_no_rate_holds_nothing_against_a_tile() {
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, 0, [0.0, 0.0, 1.0, 1.0]);
+        add_solid_deck_to(&mut mixer, &gpu, 1, [1.0, 0.0, 0.0, 1.0]);
+        mixer.set_mix_mode(MixMode::Program);
+        let on_main = mixer.channel(0).unwrap().uuid().to_string();
+        mixer.main_mut().take(MainSource::Channel(on_main), false);
+        mixer.tile_previews = true;
+        mixer.tile_channels = vec![1];
+        tile_frames(&mut mixer, &gpu, 3 * 60, &[], |ch| ch == 1);
+        assert_eq!(mixer.tiles_resting(), vec![1], "resting, at 60");
+        let audio = crate::audio::AudioData::default();
+        let audio_values = crate::modulation::AudioValues::default();
+        let analyzer_values = crate::modulation::AnalyzerValues::default();
+        let before = mixer.channel(1).unwrap().frames_drawn();
+        for _ in 0..12 {
+            let inputs = FrameInputs {
+                audio_data: &audio,
+                audio_values: &audio_values,
+                analyzer_values: &analyzer_values,
+                beat_time: None,
+                transport: None,
+                free_run_time: None,
+            };
+            mixer.render(&gpu, &inputs, 0, &[]).expect("mixer render");
+        }
+        assert!(mixer.tiles_resting().is_empty(), "no rate: nothing held");
+        assert_eq!(
+            mixer.channel(1).unwrap().frames_drawn() - before,
+            12 / tile_every(0),
+            "drawn on its turns"
+        );
+    }
+
+    /// Cued for a frame — its Preview — an input has nothing held against
+    /// its tile, nor laid to a draw of it still to be spoken of: with three
+    /// frames in flight, the late start that speaks of the draw before the
+    /// cue comes after it, and is not the tile's any more. So the late
+    /// start after its next draw is a first, and it is drawn on the turn
+    /// after that; not cued, that one was the second, and it rests.
+    #[test]
+    fn a_draw_still_to_be_spoken_of_is_not_laid_to_an_input_cued_since() {
+        // Every draw of its tile is followed, three frames on, by a late one.
+        let late = |frame: u32, draws: &[u32]| Some(draws.iter().any(|d| d + 3 == frame));
+        // Its tile's turns are frames 5, 11, 17; cued in frame 6 alone.
+        let draws = tile_draws(18, 60, 3, late, |frame| frame == 6, |_| ());
+        assert_eq!(draws, [5, 6, 11, 17], "cued after its first draw: {draws:?}");
+        let draws = tile_draws(18, 60, 3, late, |_| false, |mixer| {
+            assert_eq!(mixer.tiles_resting(), vec![1]);
+        });
+        assert_eq!(draws, [5, 11], "not cued: left after two");
+    }
+
+    /// When the frames in flight change, the draws not yet spoken of are
+    /// let go: counted back by the new number they would be other frames'.
+    /// Its tile drawn with three in flight, and one in flight from the next
+    /// frame, which starts late: that is not laid to the draw — the late
+    /// start after its NEXT draw is a first, and it is drawn on the turn
+    /// after that.
+    #[test]
+    fn a_change_of_frames_in_flight_lets_go_what_was_not_yet_spoken_of() {
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, 0, [0.0, 0.0, 1.0, 1.0]);
+        add_solid_deck_to(&mut mixer, &gpu, 1, [1.0, 0.0, 0.0, 1.0]);
+        mixer.set_mix_mode(MixMode::Program);
+        let on_main = mixer.channel(0).unwrap().uuid().to_string();
+        mixer.main_mut().take(MainSource::Channel(on_main), false);
+        mixer.tile_previews = true;
+        mixer.tile_channels = vec![1];
+        // Its tile's turns are frames 5, 11, 17.
+        for frame in 0..18 {
+            mixer.frames_in_flight = if frame <= 5 { 3 } else { 1 };
+            mixer.frame_started_late = Some(frame == 6 || frame == 12);
+            render_once(&mut mixer, &gpu, &[]);
+        }
+        assert_eq!(
+            mixer.channel(1).unwrap().frames_drawn(),
+            3,
+            "one late start is laid to it, not two"
+        );
+        assert!(mixer.tiles_resting().is_empty());
+    }
+
+    /// Two inputs whose tiles share a turn — the second and the eighth, at
+    /// 60 — are told of one frame. Tried again after their rest one at a
+    /// time, the light one is found light and drawn at its rate; the heavy
+    /// one goes on resting.
+    #[test]
+    fn of_two_tiles_that_share_a_turn_the_light_one_is_not_left_for_the_heavy_one() {
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, 0, [0.0, 0.0, 1.0, 1.0]);
+        let every = tile_every(60) as usize;
+        while mixer.channel_count() < 2 + every {
+            mixer.add_channel(&gpu, 64, 64).unwrap();
+        }
+        let (heavy, light) = (1, 1 + every);
+        add_solid_deck_to(&mut mixer, &gpu, heavy, [1.0, 0.0, 0.0, 1.0]);
+        add_solid_deck_to(&mut mixer, &gpu, light, [0.0, 1.0, 0.0, 1.0]);
+        mixer.set_mix_mode(MixMode::Program);
+        let on_main = mixer.channel(0).unwrap().uuid().to_string();
+        mixer.main_mut().take(MainSource::Channel(on_main), false);
+        mixer.tile_previews = true;
+        mixer.tile_channels = vec![heavy, light];
+        // Four seconds: both rest a second for the heavy one's draws; then
+        // each is tried alone.
+        tile_frames(&mut mixer, &gpu, 4 * 60, &[], |ch| ch == heavy);
+        let before = mixer.channel(light).unwrap().frames_drawn();
+        tile_frames(&mut mixer, &gpu, 4 * 60, &[], |ch| ch == heavy);
+        let light_drawn = mixer.channel(light).unwrap().frames_drawn() - before;
+        assert!(
+            light_drawn >= 4 * 60 / tile_every(60) - 2,
+            "the light tile in the next four seconds: {light_drawn} draws"
+        );
+        assert_eq!(mixer.tiles_resting(), vec![heavy], "only the heavy one rests");
+    }
+
+    /// An input taken to Main while its tile rests is drawn every frame at
+    /// once, and nothing is held against its tile when it comes off again:
+    /// what it shows in a tile of its own turn is not laid to the input it
+    /// shows, either.
+    #[test]
+    fn an_input_taken_on_air_has_nothing_held_against_its_tile() {
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, 0, [0.0, 0.0, 1.0, 1.0]);
+        add_solid_deck_to(&mut mixer, &gpu, 1, [1.0, 0.0, 0.0, 1.0]);
+        mixer.set_mix_mode(MixMode::Program);
+        let (first, second) = (
+            mixer.channel(0).unwrap().uuid().to_string(),
+            mixer.channel(1).unwrap().uuid().to_string(),
+        );
+        mixer.main_mut().take(MainSource::Channel(first.clone()), false);
+        mixer.tile_previews = true;
+        mixer.tile_channels = vec![1];
+        // Three seconds: left a second, then two — till the 198th frame.
+        tile_frames(&mut mixer, &gpu, 3 * 60, &[], |ch| ch == 1);
+        assert_eq!(mixer.tiles_resting(), vec![1], "resting");
+        mixer.main_mut().take(MainSource::Channel(second), false);
+        let before = mixer.channel(1).unwrap().frames_drawn();
+        tile_frames(&mut mixer, &gpu, 6, &[], |_| false);
+        assert_eq!(mixer.channel(1).unwrap().frames_drawn() - before, 6, "on Main: every frame");
+        assert!(mixer.tiles_resting().is_empty(), "and no longer said to rest");
+        // Off Main again, twelve frames before its rest would have ended:
+        // its tile is drawn on its turns at once.
+        mixer.main_mut().take(MainSource::Channel(first), false);
+        let before = mixer.channel(1).unwrap().frames_drawn();
+        tile_frames(&mut mixer, &gpu, 12, &[], |_| false);
+        assert_eq!(
+            mixer.channel(1).unwrap().frames_drawn() - before,
+            12 / tile_every(60),
+            "off Main again: its tile at its rate at once"
+        );
+    }
+
+    /// One late frame after a tile's draw is not laid to it — a show has a
+    /// late frame now and then — and a tile that gave way is drawn at its
+    /// rate again once its draws no longer make frames late.
+    #[test]
+    fn a_tile_that_no_longer_makes_frames_late_is_drawn_at_its_rate_again() {
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, 0, [0.0, 0.0, 1.0, 1.0]);
+        add_solid_deck_to(&mut mixer, &gpu, 1, [1.0, 0.0, 0.0, 1.0]);
+        mixer.set_mix_mode(MixMode::Program);
+        let on_main = mixer.channel(0).unwrap().uuid().to_string();
+        mixer.main_mut().take(MainSource::Channel(on_main), false);
+        mixer.tile_previews = true;
+        mixer.tile_channels = vec![1];
+        let every = tile_every(60);
+        let drawn_in = |mixer: &mut Mixer, frames: u32, late: bool| {
+            let before = mixer.channel(1).unwrap().frames_drawn();
+            tile_frames(mixer, &gpu, frames, &[], |_| late);
+            mixer.channel(1).unwrap().frames_drawn() - before
+        };
+        // One late frame, after its first draw; then all on time.
+        assert_eq!(drawn_in(&mut mixer, every, true), 1);
+        assert_eq!(drawn_in(&mut mixer, 120, false), 120 / every, "one late frame: nothing");
+        assert!(mixer.tiles_resting().is_empty());
+        // Heavy for seven seconds — left a second, two, four — then light.
+        let heavy = drawn_in(&mut mixer, 7 * 60, true);
+        assert!((4..=5).contains(&heavy), "seven heavy seconds: {heavy} draws");
+        assert_eq!(mixer.tiles_resting(), vec![1]);
+        // The rest it was last given runs out (eight seconds at most);
+        // every draw after it is on time: each halves what is held against
+        // it, and within a second of draws nothing is.
+        drawn_in(&mut mixer, 8 * 60, false);
+        assert!(mixer.tiles_resting().is_empty(), "its rest over");
+        drawn_in(&mut mixer, 60, false);
+        assert_eq!(drawn_in(&mut mixer, 120, false), 120 / every, "at its rate again");
+        // Late again once: noted, not laid to it — the slate is clean.
+        assert_eq!(drawn_in(&mut mixer, every, true), 1);
+        assert_eq!(drawn_in(&mut mixer, 120, false), 120 / every, "once is chance again");
+    }
+
+    /// The rule itself: a first late frame noted, a second a second's rest,
+    /// then doubled to eight; a frame on time halves it, and at a second it
+    /// is forgotten. A rest is over when its frame has come — counted round.
+    #[test]
+    fn a_tiles_rest_doubles_to_eight_seconds_and_halves_away() {
+        let noted = tile_rest_after(None, true, 100, 60).expect("noted");
+        assert_eq!((noted.frames, noted.resting(100), noted.resting(101)), (0, false, false));
+        assert_eq!(tile_rest_after(Some(noted), false, 106, 60), None, "chance");
+        let mut rest = tile_rest_after(Some(noted), true, 106, 60).expect("a second");
+        assert_eq!((rest.until, rest.frames), (166, 60));
+        assert!(rest.resting(106) && rest.resting(165) && !rest.resting(166));
+        for (at, frames) in [(170, 120), (300, 240), (600, 480), (1200, 480)] {
+            rest = tile_rest_after(Some(rest), true, at, 60).expect("longer");
+            assert_eq!((rest.until, rest.frames), (at + frames, frames));
+        }
+        for frames in [240, 120, 60] {
+            rest = tile_rest_after(Some(rest), false, 2000, 60).expect("halved");
+            assert_eq!((rest.frames, rest.resting(2000)), (frames, false));
+        }
+        assert_eq!(tile_rest_after(Some(rest), false, 2000, 60), None, "forgotten");
+        assert_eq!(tile_rest_after(None, false, 2000, 60), None);
+        // At 30 frames a second a second is thirty frames; uncapped, as at 60.
+        let at_30 = tile_rest_after(Some(noted), true, 0, 30).expect("a second");
+        assert_eq!(at_30.frames, 30);
+        assert_eq!(tile_rest_after(Some(noted), true, 0, 0).expect("a second").frames, 60);
+        // The frame count comes round: a rest set just before it does.
+        let round = tile_rest_after(Some(noted), true, u32::MAX - 10, 60).expect("a second");
+        assert!(round.resting(u32::MAX) && round.resting(5) && !round.resting(49));
     }
 
     /// An input only on Main — on no bus, tapped by nothing, its tile not
@@ -2086,6 +2889,48 @@ mod tests {
             mixer.channel(1).unwrap().frames_drawn(),
             4,
             "what it shows drawn with it"
+        );
+    }
+
+    /// A late start is laid to the tile whose turn it was, not to what that
+    /// tile shows and has drawn with it: the one that shows gives way — and
+    /// with it the draws of what it shows; only it is said to rest.
+    #[test]
+    fn a_late_start_is_laid_to_the_tile_whose_turn_it_was_not_to_what_it_shows() {
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        add_solid_deck_to(&mut mixer, &gpu, 1, [1.0, 0.0, 0.0, 1.0]);
+        let ch2 = mixer.add_channel(&gpu, 64, 64).unwrap();
+        let uuid = mixer.channel(1).unwrap().uuid().to_string();
+        let tap = crate::deck::Deck::new_from_tap(
+            &gpu,
+            crate::deck::TapSource::Channel(uuid),
+            "tap",
+            64,
+            64,
+        )
+        .expect("tap deck");
+        mixer.channel_mut(ch2).unwrap().add_deck(tap);
+        for ch in [1, ch2] {
+            mixer.channel_mut(ch).unwrap().opacity = 0.0;
+        }
+        mixer.tile_previews = true;
+        mixer.tile_channels = vec![ch2];
+        let mut late = false;
+        for _ in 0..3 * 60 {
+            mixer.prepare_taps(&gpu);
+            mixer.frame_started_late = Some(late);
+            let before = mixer.channel(ch2).unwrap().frames_drawn();
+            render_once(&mut mixer, &gpu, &[]);
+            late = mixer.channel(ch2).unwrap().frames_drawn() > before;
+        }
+        assert_eq!(mixer.tiles_resting(), vec![ch2], "the one whose turn it was");
+        let drawn = mixer.channel(ch2).unwrap().frames_drawn();
+        assert!((3..=4).contains(&drawn), "three seconds: {drawn} draws");
+        assert_eq!(
+            mixer.channel(1).unwrap().frames_drawn(),
+            drawn,
+            "what it shows: drawn with it, no more"
         );
     }
 

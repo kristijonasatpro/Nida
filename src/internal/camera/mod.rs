@@ -943,11 +943,22 @@ fn open_order(formats: &[CameraFormat], wanted: Option<&Rate>) -> Vec<CameraForm
     order
 }
 
+/// Whether cameras are drawn from their code values (see
+/// [`CameraManager::coded_view`]), as `NIDA_CAMERAS_CODED` says (`said`),
+/// read once as the app starts: they are, but for `0` — each filtered as
+/// light, as it was before.
+fn coded_of(said: Option<&str>) -> bool {
+    said.is_none_or(|s| s.trim() != "0")
+}
+
 /// An active camera capture session with its shared GPU texture.
 struct ActiveCamera {
     /// Shared GPU texture that decks read from.
     texture: wgpu::Texture,
     texture_view: wgpu::TextureView,
+    /// The same picture as the code values the camera sent (see
+    /// [`CameraManager::coded_view`]), where cameras are drawn from those.
+    coded_view: Option<wgpu::TextureView>,
     width: u32,
     height: u32,
     /// How many decks are using this camera.
@@ -997,6 +1008,9 @@ pub struct CameraManager {
     /// What each camera's thread runs: [`Self::run_camera`], or a test's
     /// stand-in for a device.
     run: RunCamera,
+    /// Whether a camera's picture is drawn from its code values where it is
+    /// drawn bigger or smaller than it is (see [`Self::coded_view`]).
+    coded: bool,
     /// Detected camera devices (refreshed periodically).
     devices: Vec<CameraDeviceInfo>,
     /// Active camera sessions keyed by `CameraId`.
@@ -1337,21 +1351,7 @@ impl Default for CameraManager {
 
 impl CameraManager {
     pub fn new() -> Self {
-        let mut mgr = Self {
-            run: Self::run_camera,
-            devices: Vec::new(),
-            active: HashMap::new(),
-            opening: HashMap::new(),
-            ids: HashMap::new(),
-            next_id: 0,
-            initialized: false,
-            denied: false,
-            effects: Vec::new(),
-            effects_warned: Vec::new(),
-            effects_due: None,
-            profile_passes: None,
-            blackmagic_seen: 0,
-        };
+        let mut mgr = Self::unstarted();
         #[cfg(target_os = "macos")]
         avf::keep_center_stage_off();
         mgr.initialize();
@@ -1368,8 +1368,14 @@ impl CameraManager {
     /// finds no devices and does nothing.
     pub fn disabled() -> Self {
         log::info!("Camera sources disabled via --no-camera; not enumerating devices");
+        Self::unstarted()
+    }
+
+    /// A manager with no camera listed or open, nothing asked of the OS.
+    fn unstarted() -> Self {
         Self {
             run: Self::run_camera,
+            coded: coded_of(std::env::var("NIDA_CAMERAS_CODED").ok().as_deref()),
             devices: Vec::new(),
             active: HashMap::new(),
             opening: HashMap::new(),
@@ -2021,11 +2027,13 @@ impl CameraManager {
         log::info!("Opened camera '{}': {}", opening.name, opened.label());
         let texture = Self::texture(device, &opening.name, width, height);
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let coded_view = Self::coded_view_of(self.coded, &texture);
         self.active.insert(
             id,
             ActiveCamera {
                 texture,
                 texture_view,
+                coded_view,
                 width,
                 height,
                 ref_count: 1,
@@ -2410,6 +2418,36 @@ impl CameraManager {
         }
     }
 
+    /// `texture` read as the code values written into it, where cameras
+    /// are drawn from those (`coded`).
+    fn coded_view_of(coded: bool, texture: &wgpu::Texture) -> Option<wgpu::TextureView> {
+        coded.then(|| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                ..Default::default()
+            })
+        })
+    }
+
+    /// A camera's picture as the code values it sent, for a layer that
+    /// draws it bigger or smaller than it is: filtered so and made light
+    /// after — as OBS, a monitor's scaler and every picture viewer resize a
+    /// picture. Filtered as light, dark text on a light slide (a laptop on
+    /// a capture box, an HD picture in a 4K show) came out pale and thin
+    /// beside them: the light round a stroke counts for more than the
+    /// stroke. A captured screen has been drawn so for the same reason
+    /// (see `ScreenCaptureManager::coded_view`). None with a picture profile
+    /// set — its converted picture is drawn, from its light — and with
+    /// `NIDA_CAMERAS_CODED=0` (see [`coded_of`]): from
+    /// [`Self::texture_view`] then, as it was.
+    pub fn coded_view(&self, id: CameraId) -> Option<&wgpu::TextureView> {
+        let active = self.active.get(&id)?;
+        if active.converted.is_some() {
+            return None;
+        }
+        active.coded_view.as_ref()
+    }
+
     /// Get the shared texture view for a camera (decks read from this).
     /// With a picture profile set, its converted picture.
     pub fn texture_view(&self, id: CameraId) -> Option<&wgpu::TextureView> {
@@ -2644,6 +2682,9 @@ impl CameraManager {
             active.texture_view = active
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
+            // (Read as coded if the one before was.)
+            active.coded_view =
+                Self::coded_view_of(active.coded_view.is_some(), &active.texture);
             (active.width, active.height) = (frame.width, frame.height);
         }
         let expected = (active.width * active.height * 4) as usize;
@@ -3846,6 +3887,104 @@ mod tests {
         mgr.set_colour(7, CameraColour::default());
         assert_eq!(mgr.colour(7), Some(CameraColour::default()));
         mgr.release_camera(7);
+    }
+
+    /// A camera open at 8×4 as number 7 in `mgr`, and where to put its
+    /// pictures.
+    fn open_seven(
+        mgr: &mut CameraManager,
+        gpu: &crate::renderer::context::GpuContext,
+    ) -> Arc<Sink> {
+        let (tell, opened) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _done = done_tx;
+            let _ = tell.send(Ok(CameraMode {
+                width: 8,
+                height: 4,
+                fps: 60,
+            }));
+        });
+        let sink = Arc::new(Sink::default());
+        mgr.opening.insert(
+            7,
+            Opening {
+                name: "USB Capture HDMI".into(),
+                sink: Arc::clone(&sink),
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                thread,
+                done,
+                opened,
+                since: Instant::now(),
+                decks: vec!["deck-1".into()],
+                asked: false,
+                mode: None,
+            },
+        );
+        let start = Instant::now();
+        while !mgr.is_active(7) && start.elapsed() < Duration::from_secs(3) {
+            let _ = mgr.poll_opening(&gpu.device);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(mgr.is_active(7), "open");
+        sink
+    }
+
+    /// A camera's picture can be read as the code values it sent — for a
+    /// layer that draws it bigger or smaller (see `coded_view`): another
+    /// view of the same picture, still there when the camera sends another
+    /// size. Not with a picture profile set (its converted picture is
+    /// drawn), nor where `NIDA_CAMERAS_CODED` says 0.
+    #[test]
+    fn a_cameras_picture_is_read_as_coded_but_with_a_profile() {
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            return;
+        };
+        assert!(coded_of(None) && coded_of(Some("1")) && !coded_of(Some("0")));
+        assert!(!coded_of(Some(" 0 ")), "said with spaces");
+
+        let mut mgr = CameraManager::disabled();
+        mgr.coded = true;
+        let sink = open_seven(&mut mgr, &gpu);
+        let needed = std::collections::HashSet::from([7]);
+        let frame = |width: u32, height: u32| Frame {
+            data: vec![128; (width * height * 4) as usize],
+            width,
+            height,
+        };
+        let own = mgr.texture_view(7).expect("open").clone();
+        let coded = mgr.coded_view(7).expect("as coded").clone();
+        assert!(coded != own, "another view of it");
+        assert_eq!(mgr.coded_view(9), None, "not open: none");
+
+        // Another size: both views are the new picture's.
+        sink.put(frame(16, 8), 10.0);
+        mgr.update_selective(&gpu, &needed, 10.05);
+        assert!(mgr.texture_view(7) != Some(&own), "its new picture");
+        let again = mgr.coded_view(7).expect("as coded still").clone();
+        assert!(again != coded, "and that one's code values");
+
+        // A profile: the converted picture is drawn, from its light.
+        mgr.set_profiles(&HashMap::from([(7, CameraProfile::SonySLog3Cine)]));
+        sink.put(frame(16, 8), 10.1);
+        mgr.update_selective(&gpu, &needed, 10.15);
+        assert!(mgr.active[&7].converted.is_some(), "converted");
+        assert_eq!(mgr.coded_view(7), None, "not its code values then");
+        mgr.set_profiles(&HashMap::from([(7, CameraProfile::Normal)]));
+        sink.put(frame(16, 8), 10.2);
+        mgr.update_selective(&gpu, &needed, 10.25);
+        assert!(mgr.coded_view(7) == Some(&again), "as coded again");
+        mgr.release_camera(7);
+
+        // Told not to: read as light, as before.
+        let mut plain = CameraManager::disabled();
+        plain.coded = false;
+        let sink = open_seven(&mut plain, &gpu);
+        assert_eq!(plain.coded_view(7), None);
+        sink.put(frame(16, 8), 10.0);
+        plain.update_selective(&gpu, &needed, 10.05);
+        assert_eq!(plain.coded_view(7), None, "nor at another size");
+        plain.release_camera(7);
     }
 
     /// With a picture profile set, a camera's decks read its converted

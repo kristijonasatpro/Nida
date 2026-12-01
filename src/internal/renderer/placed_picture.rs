@@ -57,6 +57,13 @@ pub struct Placed {
     pub crop: Option<Crop>,
     /// The source is premultiplied (another input), drawn out straight.
     pub premultiplied: bool,
+    /// The source is a layer's own frame, as the effects before a Transform
+    /// left it: its colour is not weighted by how solid it is, and it need
+    /// not be solid. Where the pixels a pixel reads are not all solid it is
+    /// drawn by ONE sample, as the Transform's own shader draws it: the
+    /// average takes colour and solidity apart, and the colour under a
+    /// clear pixel — a cut-out's, a feathered crop's — came into it.
+    pub frame: bool,
     /// 1: drawn over black, as a deck not keeping its source's transparency
     /// draws it — black where the source is clear or does not reach; 0: as
     /// it comes. Between, a Merge on its way from one to the other.
@@ -147,6 +154,19 @@ impl PlacedPicturePipeline {
             pipeline,
             layout,
             sampler: sampler(device),
+            params: params_buffer(device),
+        }
+    }
+
+    /// The same pass with settings of its own: for another draw in the
+    /// same frame, whose settings this one's would overwrite before either
+    /// is drawn. Nothing is compiled.
+    #[must_use]
+    pub fn another(&self, device: &wgpu::Device) -> Self {
+        Self {
+            pipeline: self.pipeline.clone(),
+            layout: self.layout.clone(),
+            sampler: self.sampler.clone(),
             params: params_buffer(device),
         }
     }
@@ -357,7 +377,13 @@ fn params_of(placed: &Placed, frame: (u32, u32)) -> Params {
         pos: placed.pos,
         scale: placed.scale.map(|s| s.max(1e-4)),
         frame: size,
-        premultiplied: u32::from(placed.premultiplied),
+        premultiplied: if placed.premultiplied {
+            1
+        } else if placed.frame {
+            2
+        } else {
+            0
+        },
         crop_mode,
         crop,
         // Linear, as the crop effect's own colour reaches its shader
@@ -533,9 +559,25 @@ mod tests {
             flip: [false; 2],
             crop,
             premultiplied: false,
+            frame: false,
             over_black: 0.0,
             coded: false,
         }
+    }
+
+    /// A layer's own frame tells its shader so — another word than a
+    /// picture weighted by how solid it is, which it is not.
+    #[test]
+    fn a_layers_frame_tells_its_shader_so() {
+        let plain = placed([0.0; 2], [1.0; 2], None);
+        let frame = Placed { frame: true, ..plain };
+        let weighted = Placed {
+            premultiplied: true,
+            ..frame
+        };
+        assert_eq!(params_of(&plain, (64, 36)).premultiplied, 0);
+        assert_eq!(params_of(&frame, (64, 36)).premultiplied, 2);
+        assert_eq!(params_of(&weighted, (64, 36)).premultiplied, 1);
     }
 
     /// A picture read as it was coded tells its shader so, and one read as

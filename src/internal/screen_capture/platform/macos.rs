@@ -24,6 +24,7 @@
 
 #![allow(unsafe_code)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -265,8 +266,52 @@ type FrameSlot = Arc<Mutex<std::collections::VecDeque<CaptureFrame>>>;
 /// single slot did when two came within one poll.
 const SLOT_FRAMES: usize = 4;
 
+/// What `ScreenCaptureKit` has sent for a stream, by the status it gave
+/// each sample. Only complete frames are pictures (see
+/// [`frame_is_complete`]), so a capture that sends none looks the same
+/// whether SCK sends nothing at all or sample after sample with nothing in
+/// it: this tells them apart, in the log (see `say_if_no_picture`).
+#[derive(Default)]
+struct Tally {
+    /// By `SCFrameStatus`: complete, idle, blank, suspended, started,
+    /// stopped.
+    by_status: [AtomicU64; 6],
+    /// With another status, or none.
+    other: AtomicU64,
+    /// Samples a picture was made of.
+    pictures: AtomicU64,
+}
+
+impl Tally {
+    fn count(&self, status: Option<isize>) {
+        let known = status
+            .and_then(|status| usize::try_from(status).ok())
+            .and_then(|status| self.by_status.get(status));
+        known.unwrap_or(&self.other).fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn pictures(&self) -> u64 {
+        self.pictures.load(Ordering::Relaxed)
+    }
+
+    fn describe(&self) -> String {
+        let n = |i: usize| self.by_status[i].load(Ordering::Relaxed);
+        format!(
+            "{} complete, {} idle, {} blank, {} suspended, {} started, {} stopped, {} other samples",
+            n(0),
+            n(1),
+            n(2),
+            n(3),
+            n(4),
+            n(5),
+            self.other.load(Ordering::Relaxed)
+        )
+    }
+}
+
 struct OutputIvars {
     slot: FrameSlot,
+    tally: Arc<Tally>,
 }
 
 define_class!(
@@ -293,7 +338,10 @@ define_class!(
             if kind != SCStreamOutputType::Screen {
                 return;
             }
+            let tally = &self.ivars().tally;
+            tally.count(unsafe { frame_status(sample_buffer) });
             if let Some(frame) = unsafe { frame_from_sample_buffer(sample_buffer) } {
+                tally.pictures.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut slot) = self.ivars().slot.lock() {
                     if slot.len() >= SLOT_FRAMES {
                         slot.pop_front();
@@ -306,8 +354,8 @@ define_class!(
 );
 
 impl StreamOutput {
-    fn new(slot: FrameSlot) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputIvars { slot });
+    fn new(slot: FrameSlot, tally: Arc<Tally>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(OutputIvars { slot, tally });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -326,25 +374,27 @@ impl StreamOutput {
 ///
 /// `sample_buffer` must be a live sample buffer delivered by SCK.
 unsafe fn frame_is_complete(sample_buffer: &CMSampleBuffer) -> bool {
-    let Some(attachments) = (unsafe { sample_buffer.sample_attachments_array(false) }) else {
-        // No attachments at all predates the status key; treat as usable rather
-        // than dropping every frame on an OS that does not report status.
-        return true;
-    };
+    // No status at all predates the status key; treat as usable rather than
+    // dropping every frame on an OS that does not report status.
+    unsafe { frame_status(sample_buffer) }.is_none_or(|status| status == SCFrameStatus::Complete.0)
+}
+
+/// The `SCFrameStatus` SCK tagged a sample buffer with; `None` when it has
+/// none.
+///
+/// # Safety
+///
+/// `sample_buffer` must be a live sample buffer delivered by SCK.
+unsafe fn frame_status(sample_buffer: &CMSampleBuffer) -> Option<isize> {
+    let attachments = unsafe { sample_buffer.sample_attachments_array(false) }?;
     // CFArray/CFDictionary are toll-free bridged to their NS counterparts, and
     // the ObjC accessors are far less error-prone than raw CF index/key calls.
     let attachments: &NSArray<NSDictionary<NSString, NSObject>> =
         unsafe { &*std::ptr::from_ref(&*attachments).cast() };
-    let Some(info) = attachments.firstObject() else {
-        return true;
-    };
-    let Some(status) = info.objectForKey(unsafe { SCStreamFrameInfoStatus }) else {
-        return true;
-    };
-    let Ok(status) = status.downcast::<NSNumber>() else {
-        return true;
-    };
-    status.integerValue() == SCFrameStatus::Complete.0
+    let info = attachments.firstObject()?;
+    let status = info.objectForKey(unsafe { SCStreamFrameInfoStatus })?;
+    let status = status.downcast::<NSNumber>().ok()?;
+    Some(status.integerValue())
 }
 
 /// When the window server showed what a sample buffer captured, host
@@ -467,6 +517,11 @@ pub struct MacosBackend {
     platform_id: u64,
     /// Its pixels to a point: 2 on a Retina display.
     scale: f64,
+    /// What SCK has sent, and since when: said in the log once, when no
+    /// picture has come (see `say_if_no_picture`).
+    tally: Arc<Tally>,
+    opened: std::time::Instant,
+    said_no_picture: bool,
 }
 
 impl MacosBackend {
@@ -498,7 +553,8 @@ impl MacosBackend {
         };
 
         let slot: FrameSlot = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-        let output = StreamOutput::new(Arc::clone(&slot));
+        let tally = Arc::new(Tally::default());
+        let output = StreamOutput::new(Arc::clone(&slot), Arc::clone(&tally));
         let queue = DispatchQueue::new("com.varda.screen-capture", None);
 
         unsafe {
@@ -534,6 +590,9 @@ impl MacosBackend {
             followed: std::time::Instant::now(),
             kind: target.kind,
             platform_id: target.platform_id,
+            tally,
+            opened: std::time::Instant::now(),
+            said_no_picture: false,
         })
     }
 
@@ -564,6 +623,12 @@ impl MacosBackend {
 /// How often a capture looks at its target's size.
 const FOLLOW_EVERY: Duration = Duration::from_millis(500);
 
+/// A stream that has given no picture this long after it started says so,
+/// with what SCK did send: a stream gives its first frame as it starts,
+/// whatever it captures. (Before a Slides talk's five seconds are up, when
+/// its window is captured afresh.)
+const NO_PICTURE_SAID: Duration = Duration::from_secs(4);
+
 /// A display's size in points and its pixels to a point, as they are now:
 /// a "looks like" setting changed shows here at once.
 fn display_geometry(display: u32) -> Option<((f64, f64), f64)> {
@@ -581,13 +646,14 @@ fn display_geometry(display: u32) -> Option<((f64, f64), f64)> {
 }
 
 /// A window's size in points, and the pixels to a point of the screen its
-/// middle is on — none off every screen, where it is still captured — as the
-/// window server has them now. `ScreenCaptureKit`'s own account of a
+/// middle is on, else of a screen it touches — none off every screen — as
+/// the window server has them now. `ScreenCaptureKit`'s own account of a
 /// capture's filter keeps the size it was made with.
 fn window_geometry(window: u32) -> Option<((f64, f64), Option<f64>)> {
     use objc2_core_foundation::{CFArray, CFDictionary, CFString, CFType};
     use objc2_core_graphics::{
-        kCGWindowBounds, CGGetDisplaysWithPoint, CGRectMakeWithDictionaryRepresentation,
+        kCGWindowBounds, CGGetDisplaysWithPoint, CGGetDisplaysWithRect,
+        CGRectMakeWithDictionaryRepresentation,
         CGWindowListCopyWindowInfo, CGWindowListOption,
     };
     let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, window)?;
@@ -611,7 +677,16 @@ fn window_geometry(window: u32) -> Option<((f64, f64), Option<f64>)> {
     let mut found = 0u32;
     // SAFETY: room for one display id and its count.
     let err = unsafe { CGGetDisplaysWithPoint(middle, 1, &raw mut display, &raw mut found) };
-    let scale = if err.0 == 0 && found > 0 {
+    if err.0 != 0 || found == 0 {
+        // Its middle on no screen — a web talk's window, of which a corner
+        // alone is on one: the screen it touches.
+        // SAFETY: room for one display id and its count.
+        let err = unsafe { CGGetDisplaysWithRect(rect, 1, &raw mut display, &raw mut found) };
+        if err.0 != 0 {
+            found = 0;
+        }
+    }
+    let scale = if found > 0 {
         display_geometry(display).map(|(_, scale)| scale)
     } else {
         None
@@ -822,6 +897,25 @@ fn build_configuration(
     sc
 }
 
+impl MacosBackend {
+    /// Said once: SCK has given no picture since the stream started, and
+    /// what it sent instead.
+    fn say_if_no_picture(&mut self) {
+        if self.said_no_picture || self.opened.elapsed() < NO_PICTURE_SAID {
+            return;
+        }
+        self.said_no_picture = true;
+        if self.tally.pictures() == 0 {
+            log::warn!(
+                "ScreenCaptureKit has given no picture of '{}' in {} s: {}",
+                self.label,
+                NO_PICTURE_SAID.as_secs(),
+                self.tally.describe()
+            );
+        }
+    }
+}
+
 impl ScreenCaptureBackend for MacosBackend {
     fn label(&self) -> &str {
         &self.label
@@ -859,6 +953,7 @@ impl ScreenCaptureBackend for MacosBackend {
     /// was added again. Looked at twice a second, on the capture's thread,
     /// as the window server and the display have it now.
     fn follow_target(&mut self) {
+        self.say_if_no_picture();
         if self.followed.elapsed() < FOLLOW_EVERY {
             return;
         }

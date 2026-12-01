@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use shaderc::{Compiler, ShaderKind};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 // Adapted from Varda f0f727901e983b94a49832ff443e79c2ea41f570.
 // Keep full inputs, rather than just a source hash, so hash collisions cannot
@@ -58,7 +60,134 @@ fn compile_cached(
     Ok(spirv)
 }
 
+/// The compiles under way, and whether the compiling has ended.
+///
+/// glslang keeps tables for the whole process — its reserved words and its
+/// keywords among them — and C++ takes them down as the process ends: `exit`
+/// runs their destructors on the thread that quits, while every other
+/// thread still runs. A thread compiling then reads tables that are gone
+/// (`TScanContext::tokenizeIdentifier`, as glslang reads its own built-ins
+/// at the start of every compile) and the process falls on its way out:
+/// "Nida quit unexpectedly", after a quit that had saved everything
+/// (2026-11-19, a quit while the library's pipelines were still being
+/// compiled ahead, see `deck::warm`).
+///
+/// So the quit ends the compiling first ([`end_compiling`]): the compiles
+/// under way are waited for, and a thread that compiles only ahead
+/// ([`end_with_the_compiling`]) starts no other. Any other thread is not
+/// refused, after the end either — an error would go to whoever asked, and
+/// a show being opened as Nida quits would come up without what was
+/// refused: a compile such a thread starts after the end can still fall.
+struct Compiles {
+    under_way: AtomicUsize,
+    ended: AtomicBool,
+}
+
+/// One compile under way; no longer, once dropped.
+struct UnderWay<'a>(&'a Compiles);
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.under_way.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    /// Whether this thread starts no compile once the compiling has ended.
+    static ENDS_WITH_THE_COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The calling thread compiles only what can be left: once the compiling
+/// has ended ([`end_compiling`]) a shader it asks for is refused, where any
+/// other thread's is compiled as before.
+pub fn end_with_the_compiling() {
+    ENDS_WITH_THE_COMPILING.with(|ends| ends.set(true));
+}
+
+impl Compiles {
+    const fn new() -> Self {
+        Self {
+            under_way: AtomicUsize::new(0),
+            ended: AtomicBool::new(false),
+        }
+    }
+
+    /// A compile starts: none, on a thread that ends with the compiling,
+    /// once it has ended.
+    fn begin(&self) -> Option<UnderWay<'_>> {
+        // Counted before it looks, as `end` marks before it counts: one of
+        // the two sees the other, whichever way they fall.
+        self.under_way.fetch_add(1, Ordering::SeqCst);
+        let under_way = UnderWay(self);
+        if self.ended.load(Ordering::SeqCst) && ENDS_WITH_THE_COMPILING.with(std::cell::Cell::get) {
+            return None;
+        }
+        Some(under_way)
+    }
+
+    /// The compiling ends; the compiles under way are waited for, for
+    /// `wait` at most. Whether none is left under way.
+    fn end(&self, wait: Duration) -> bool {
+        self.ended.store(true, Ordering::SeqCst);
+        let began = Instant::now();
+        while self.under_way.load(Ordering::SeqCst) > 0 {
+            if began.elapsed() >= wait {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+}
+
+/// This process's compiles.
+static COMPILES: Compiles = Compiles::new();
+
+/// Nida is quitting: the compiling ends (see [`Compiles`]), and the
+/// compiles under way are waited for, for `wait` at most. Whether none is
+/// left under way.
+pub fn end_compiling(wait: Duration) -> bool {
+    COMPILES.end(wait)
+}
+
+/// Whether the compiling has ended ([`end_compiling`]).
+pub fn compiling_ended() -> bool {
+    COMPILES.ended()
+}
+
 fn compile_uncached(glsl_source: &str, shader_name: &str, kind: ShaderKind) -> Result<Vec<u32>> {
+    compile_among(&COMPILES, glsl_source, shader_name, kind)
+}
+
+/// Compile, as one of `among`.
+fn compile_among(
+    among: &Compiles,
+    glsl_source: &str,
+    shader_name: &str,
+    kind: ShaderKind,
+) -> Result<Vec<u32>> {
+    as_one_of(among, shader_name, || compile_now(glsl_source, shader_name, kind))
+}
+
+/// `work` — the compiling of `shader_name` — done as one of `among`: under
+/// way for as long as it takes, and refused where a compile would be.
+fn as_one_of<T>(
+    among: &Compiles,
+    shader_name: &str,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let Some(_under_way) = among.begin() else {
+        anyhow::bail!("Nida is quitting: '{shader_name}' is not compiled ahead");
+    };
+    work()
+}
+
+/// Compile, here and now: shaderc's and glslang's part.
+fn compile_now(glsl_source: &str, shader_name: &str, kind: ShaderKind) -> Result<Vec<u32>> {
     let compiler = Compiler::new().context("Failed to create shaderc compiler")?;
     let mut options = shaderc::CompileOptions::new().context("Failed to create compile options")?;
     // These options and the entry point are fixed for all callers. If they
@@ -318,6 +447,119 @@ void main() {}
             entries.get(&CacheKey::new(ShaderKind::Fragment, &edited, "retained")),
             Some(&result)
         );
+    }
+
+    /// Once the compiling has ended, a thread that ends with it starts no
+    /// compile — and one refused is not left counted as under way.
+    #[test]
+    fn a_thread_that_ends_with_the_compiling_starts_none_after() {
+        let compiles = Compiles::new();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    end_with_the_compiling();
+                    assert!(!compiles.ended());
+                    drop(compiles.begin().expect("a compile, before the end"));
+                    assert!(compiles.end(Duration::ZERO), "none was under way");
+                    assert!(compiles.ended());
+                    assert!(compiles.begin().is_none());
+                    assert!(compiles.begin().is_none());
+                    assert!(compiles.end(Duration::ZERO), "the ones refused are not under way");
+                })
+                .join()
+                .unwrap();
+        });
+    }
+
+    /// Any other thread compiles after the end as before: what it asked for
+    /// is not refused (a show being opened would lack it).
+    #[test]
+    fn another_thread_still_compiles_after_the_end() {
+        let compiles = Compiles::new();
+        assert!(compiles.end(Duration::ZERO));
+        let under_way = compiles.begin().expect("a compile, after the end");
+        assert!(!compiles.end(Duration::ZERO), "and it is counted");
+        drop(under_way);
+        let spirv = compile_among(&compiles, CACHE_FRAGMENT, "after", ShaderKind::Fragment)
+            .expect("compiled after the end");
+        assert!(!spirv.is_empty());
+        assert!(compiles.end(Duration::ZERO), "its compile is over");
+    }
+
+    /// The end waits for the compile under way.
+    #[test]
+    fn the_end_waits_for_the_compile_under_way() {
+        let compiles = Compiles::new();
+        let under_way = compiles.begin().expect("a compile");
+        let (said, hears) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| said.send(compiles.end(Duration::from_secs(60))).unwrap());
+            // Marked first, so that it is the wait that is looked at.
+            let began = Instant::now();
+            while !compiles.ended() {
+                assert!(began.elapsed() < Duration::from_secs(30), "never marked");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let early = hears.recv_timeout(Duration::from_millis(100));
+            assert!(early.is_err(), "ended under a compile: {early:?}");
+            drop(under_way);
+            assert_eq!(hears.recv_timeout(Duration::from_secs(30)), Ok(true));
+        });
+    }
+
+    /// What is done as one of the compiles is under way for as long as it
+    /// takes: the end asked for from inside it finds it so.
+    #[test]
+    fn work_is_under_way_for_as_long_as_it_takes() {
+        let compiles = Compiles::new();
+        let done = as_one_of(&compiles, "at work", || {
+            assert!(!compiles.end(Duration::ZERO), "not under way while at it");
+            Ok(7)
+        });
+        assert_eq!(done.unwrap(), 7);
+        assert!(compiles.end(Duration::ZERO), "over, once done");
+    }
+
+    /// A compile that does not end is not waited for longer than asked.
+    #[test]
+    fn the_end_gives_up_on_a_compile_that_does_not_end() {
+        let compiles = Compiles::new();
+        let under_way = compiles.begin().expect("a compile");
+        let began = Instant::now();
+        assert!(!compiles.end(Duration::from_millis(30)));
+        assert!(began.elapsed() >= Duration::from_millis(30));
+        drop(under_way);
+        assert!(compiles.end(Duration::ZERO));
+    }
+
+    /// A shader asked for by a thread that ends with the compiling, once it
+    /// has ended, is refused, and said so; one compiled before is no longer
+    /// under way.
+    #[test]
+    fn a_shader_is_not_compiled_ahead_once_the_compiling_has_ended() {
+        let compiles = Compiles::new();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    end_with_the_compiling();
+                    let spirv =
+                        compile_among(&compiles, CACHE_FRAGMENT, "before", ShaderKind::Fragment)
+                            .expect("compiled before the end");
+                    assert!(!spirv.is_empty());
+                    assert!(compiles.end(Duration::ZERO), "its compile is over");
+                    let refused =
+                        compile_among(&compiles, CACHE_FRAGMENT, "after", ShaderKind::Fragment)
+                            .expect_err("compiled after the end");
+                    assert!(format!("{refused:#}").contains("quitting"), "{refused:#}");
+                    assert!(compiles.end(Duration::ZERO));
+                })
+                .join()
+                .unwrap();
+        });
+        // The process's own compiling is not this one's: it goes on.
+        assert!(!compiling_ended());
+        compile_uncached(CACHE_FRAGMENT, "the process's", ShaderKind::Fragment)
+            .expect("the process still compiles");
     }
 
     #[test]

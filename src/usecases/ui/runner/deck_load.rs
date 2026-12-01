@@ -247,6 +247,13 @@ pub(super) struct DeckLoadTargets {
 }
 
 impl DeckLoadTargets {
+    /// Forget the loads on their way: what they bring is for the show as it
+    /// was, and is let go as it arrives. Their tokens are not given again.
+    pub(super) fn forget(&mut self) {
+        self.by_token.clear();
+        self.landed.clear();
+    }
+
     /// Record a load's target channel, at the end, and return the token that
     /// carries it back.
     pub(super) fn record(&mut self, channel_uuid: String) -> DeckLoadToken {
@@ -330,6 +337,29 @@ mod tests {
         assert_ne!(first, second, "each load gets a distinct token");
         assert_eq!(targets.claim(first), Some(("ch-aaa".to_string(), Spot::Before(None))));
         assert_eq!(targets.claim(second), Some(("ch-bbb".to_string(), Spot::Before(None))));
+    }
+
+    /// Loads on their way forgotten — the show they were for is no longer
+    /// the one open: none is claimed after, nothing is kept of a batch half
+    /// landed, and a token given after is not one given before.
+    #[test]
+    fn loads_forgotten_leave_nothing_of_their_batch() {
+        let mut targets = DeckLoadTargets::default();
+        let batch = targets.batch();
+        let (first, second) = (
+            targets.record_spot("ch".into(), Spot::Back(batch)),
+            targets.record_spot("ch".into(), Spot::Back(batch)),
+        );
+        let (_, spot) = targets.claim(first).expect("recorded");
+        assert_eq!(targets.landing(&spot, &["live"], "new0"), 0);
+        assert!(!targets.landed.is_empty(), "its batch half landed");
+
+        targets.forget();
+        assert!(targets.claim(second).is_none());
+        assert!(targets.by_token.is_empty());
+        assert!(targets.landed.is_empty());
+        let after = targets.record("ch".into());
+        assert!(after != first && after != second, "{after:?}");
     }
 
     /// A token is single-use: claiming twice must not resurrect a stale target.

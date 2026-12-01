@@ -33,6 +33,7 @@ const WHOLE: Placed = Placed {
     flip: [false, false],
     crop: None,
     premultiplied: true,
+    frame: false,
     over_black: 0.0,
     coded: false,
 };
@@ -101,6 +102,7 @@ fn between_framing(from: &Placed, to: &Placed, by: f32) -> Placed {
         flip: to.flip,
         crop,
         premultiplied: to.premultiplied,
+        frame: to.frame,
         // One side flattening the source over black, the other not: the
         // flattening comes in or goes as the picture moves — it shows only
         // where the source is see-through.
@@ -562,6 +564,15 @@ fn gaps(rect: [f32; 4], at: [f32; 4], width: u32, height: u32) -> Option<Vec<Pix
 /// plain Transform, unflipped, nothing modulated. Two Transforms are not
 /// plain: the first may keep only part of the picture.
 fn plain_tap(deck: &Deck, modulation: &crate::modulation::ModulationEngine) -> bool {
+    placed_tap(deck, modulation, false)
+}
+
+/// Whether a tap shows its channel's picture where and as big as it puts it
+/// — and, `framed` allowed, in a frame of Nida's round it: the picture a
+/// Merge moves between the channel's own place and the tap's, the frame
+/// coming with the tap's side of it (see `Mixer::framed_alike`). The same
+/// effects as a plain tap's (see `plain_tap`), and such frames.
+fn placed_tap(deck: &Deck, modulation: &crate::modulation::ModulationEngine, framed: bool) -> bool {
     let transforms = deck
         .effects
         .iter()
@@ -580,7 +591,7 @@ fn plain_tap(deck: &Deck, modulation: &crate::modulation::ModulationEngine) -> b
                 "transform" => {
                     e.plain_placement(modulation).is_some() && e.flips() == [false, false]
                 }
-                _ => false,
+                _ => framed && e.frame_window(modulation).is_some(),
             })
 }
 
@@ -609,6 +620,8 @@ pub(super) fn merge_key(deck: &Deck) -> Option<String> {
         return Some(match &tap.source {
             crate::deck::TapSource::Channel(uuid) => format!("tap:{uuid}"),
             crate::deck::TapSource::MasterProgram => "tap:master".to_string(),
+            // (Not "tap:…": no channel's UUID makes this of a channel's.)
+            crate::deck::TapSource::Bus(uuid) => format!("bustap:{uuid}"),
         });
     }
     let kind = deck.source_type();
@@ -622,9 +635,10 @@ pub(super) fn merge_key(deck: &Deck) -> Option<String> {
 }
 
 /// Where a layer lies in its own picture: its crop, moved and scaled by its
-/// transform, in the order its effects come — or the whole frame where they
-/// do more than crop, move and scale (inverted, turned, modulated…), which
-/// no rectangle here can say.
+/// transform, in the order its effects come — a frame round it leaving it
+/// where it was, its window as much smaller as its Size says — or the whole
+/// frame where they do more than crop, move and scale (inverted, turned,
+/// modulated…), which no rectangle here can say.
 pub(super) fn layer_rect(
     deck: &Deck,
     modulation: &crate::modulation::ModulationEngine,
@@ -667,7 +681,17 @@ pub(super) fn layer_rect(
                 rect = [x(rect[0]), y(rect[1]), x(rect[2]), y(rect[3])];
             }
             name if KEEPS_ITS_PLACE.contains(&name) => {}
-            _ => return FRAME,
+            // A frame sits round what the layer shows, where it was (a
+            // layer in a frame was taken to be anywhere: a Merge moved
+            // nothing of it, and only faded).
+            _ => match effect.frame_window(modulation) {
+                Some(window) => {
+                    let (x, y) = (f32::midpoint(rect[0], rect[2]), f32::midpoint(rect[1], rect[3]));
+                    let (wide, high) = ((rect[2] - rect[0]) * window, (rect[3] - rect[1]) * window);
+                    rect = [x - wide * 0.5, y - high * 0.5, x + wide * 0.5, y + high * 0.5];
+                }
+                None => return FRAME,
+            },
         }
     }
     rect
@@ -960,6 +984,32 @@ impl Mixer {
                     Side::Deck(c, d) => taps_this(&self.channels[c].decks[d]),
                     Side::Black => false,
                 };
+                // The layer that shows it draws from this input's copy as
+                // code values where it shows it scaled (see
+                // `Channel::coded_view`): the picture travels as that copy
+                // then, one picture read one way from here to there.
+                let coded_by_other = match other {
+                    Side::Channel(o) => {
+                        let decks = &self.channels[o].decks;
+                        let any_solo = decks.iter().any(|slot| slot.solo);
+                        // (Of the layers that show, as above: every one of
+                        // them from the copy — a muted one that draws from
+                        // it says nothing of the one that travels.)
+                        let mut shown = decks.iter().filter(|slot| {
+                            taps_this(slot)
+                                && !slot.mute
+                                && (!any_solo || slot.solo)
+                                && slot.opacity > 0.0
+                        });
+                        shown.all(|slot| slot.deck.external_source_coded_view.is_some())
+                    }
+                    Side::Deck(c, d) => {
+                        let slot = &self.channels[c].decks[d];
+                        taps_this(slot) && slot.deck.external_source_coded_view.is_some()
+                    }
+                    Side::Black => false,
+                };
+                let as_coded = channel.coded_view().filter(|_| coded_by_other);
                 if tapped_by_other {
                     return Ok(vec![Layer {
                         view: &channel.composite_view,
@@ -972,8 +1022,11 @@ impl Mixer {
                         // The channel's picture whole, as a tap of it shows
                         // it before its crop and placement.
                         framing: Ok(crate::deck::Framing {
-                            placed: WHOLE,
-                            source: Some(&channel.composite_view),
+                            placed: Placed {
+                                coded: as_coded.is_some(),
+                                ..WHOLE
+                            },
+                            source: Some(as_coded.unwrap_or(&channel.composite_view)),
                             size: (
                                 channel.composite_texture.width(),
                                 channel.composite_texture.height(),
@@ -1091,7 +1144,21 @@ impl Mixer {
     /// source at framings between theirs (see `travels`), or drawn alike
     /// (see `alike`).
     fn moves_whole(&self, a: &Layer<'_>, b: &Layer<'_>) -> bool {
-        travels(a, b).is_ok() || self.alike(a, b)
+        travels(a, b).is_ok() || self.alike(a, b) || self.framed_alike(a, b)
+    }
+
+    /// Whether a matched pair is a channel's own picture and a tap of it
+    /// that only places it, in a frame of Nida's: the picture moves between
+    /// the two places — each side's own drawn there, the frame coming in
+    /// with the tap's side — though neither fills the other's gaps as a
+    /// pair drawn alike does (see `alike`): what the tap's side lacks past
+    /// the frame's edge the channel has only without the frame.
+    fn framed_alike(&self, a: &Layer<'_>, b: &Layer<'_>) -> bool {
+        let deck_of = |layer: &Layer<'_>| layer.deck.map(|(c, d)| &self.channels[c].decks[d].deck);
+        match (deck_of(a), deck_of(b)) {
+            (Some(tap), None) | (None, Some(tap)) => placed_tap(tap, &self.modulation, true),
+            _ => false,
+        }
     }
 
     /// Whether a matched pair is two decks drawn alike, or a channel's own
@@ -1381,6 +1448,222 @@ mod tests {
         assert_eq!(borrowed(false, true, true), None);
     }
 
+    /// An input the other side shows through a tap comes into a merge as
+    /// its picture whole — from its copy as code values where that tap
+    /// draws from the copy (it shows the input scaled), so the picture
+    /// travels as one, read one way from here to there; from the picture
+    /// itself where the tap does (at the input's own size), or the mixer
+    /// filters such layers as light.
+    #[test]
+    fn an_input_the_other_side_taps_travels_as_what_the_tap_draws_from() {
+        use crate::mixer::blank_tests::{headless_gpu, render, H, W};
+        let gpu = headless_gpu();
+        // (`elsewhere`: another input shows the first one scaled too — its
+        // copy is there — while the tap that merges may not draw from it.)
+        for (coded, scale, elsewhere) in [
+            (true, 0.5_f32, false),
+            (true, 1.0, false),
+            (true, 1.0, true),
+            (false, 0.5, false),
+        ] {
+            let mut mixer = Mixer::new(&gpu, W, H).expect("mixer");
+            mixer.filter_taps_as_coded(coded);
+            let card = crate::deck::Deck::new_solid_color(&gpu, [0.0, 0.0, 1.0, 1.0], W, H).expect("a card");
+            mixer.channel_mut(0).expect("the first").add_deck(card);
+            let first = mixer.channel(0).expect("the first").uuid().to_string();
+            let mut tap = crate::deck::Deck::new_from_tap(
+                &gpu,
+                crate::deck::TapSource::Channel(first),
+                "the first",
+                W,
+                H,
+            )
+            .expect("a tap");
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/transform.fs");
+            let shader = crate::isf::ISFShader::from_file(path).expect("a shader");
+            tap.add_effect(crate::deck::Effect::new(&gpu, shader).expect("an effect"));
+            tap.effects[0].params.set_float("scale", scale);
+            mixer.channel_mut(1).expect("the second").add_deck(tap);
+            if elsewhere {
+                let third = mixer.add_channel(&gpu, W, H).expect("a third");
+                let first = mixer.channel(0).expect("the first").uuid().to_string();
+                let mut small = crate::deck::Deck::new_from_tap(
+                    &gpu,
+                    crate::deck::TapSource::Channel(first),
+                    "the first, small",
+                    W,
+                    H,
+                )
+                .expect("a tap");
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/transform.fs");
+                let shader = crate::isf::ISFShader::from_file(path).expect("a shader");
+                small.add_effect(crate::deck::Effect::new(&gpu, shader).expect("an effect"));
+                small.effects[0].params.set_float("scale", 0.5);
+                mixer.channel_mut(third).expect("the third").add_deck(small);
+            }
+            render(&gpu, &mut mixer);
+            render(&gpu, &mut mixer);
+            assert_eq!(
+                mixer.channel(0).expect("the first").coded_view().is_some(),
+                coded && (scale != 1.0 || elsewhere),
+                "its copy, while some layer shows it scaled"
+            );
+            let from_the_copy = coded && scale != 1.0;
+            let layers = mixer
+                .merge_layers(Side::Channel(0), Side::Channel(1))
+                .expect("the first input's layers");
+            assert_eq!(layers.len(), 1, "its picture, one layer");
+            let framing = layers[0].framing.as_ref().expect("framed");
+            assert_eq!(framing.placed.coded, from_the_copy, "coded {coded}, at {scale}");
+            let channel = mixer.channel(0).expect("the first");
+            let tap = &mixer.channel(1).expect("the second").decks[0].deck;
+            assert_eq!(tap.external_source_coded_view.is_some(), from_the_copy);
+            let want = if from_the_copy {
+                channel.coded_view().expect("its copy")
+            } else {
+                &channel.composite_view
+            };
+            assert!(
+                framing.source == Some(want),
+                "coded {coded}, at {scale}, elsewhere {elsewhere}: the same picture"
+            );
+            let rest = Placed {
+                coded: false,
+                ..framing.placed
+            };
+            assert_eq!(rest, WHOLE, "and whole");
+        }
+    }
+
+    /// Of two layers of one input in the other side, the picture travels
+    /// as the one that SHOWS draws it: from the input's copy where that one
+    /// shows it scaled — whatever a second layer beside it would draw from,
+    /// that is muted, or at no strength, or not the one soloed. (Such a
+    /// layer at the input's own size draws from the picture itself: counted
+    /// in, it had the picture travel as light — thinner and paler on the
+    /// way than where it lands.)
+    #[test]
+    fn a_layer_that_does_not_show_says_nothing_of_the_one_that_travels() {
+        use crate::mixer::blank_tests::{headless_gpu, render, H, W};
+        let gpu = headless_gpu();
+        let tap_at = |mixer: &Mixer, scale: f32| {
+            let first = mixer.channel(0).expect("the first").uuid().to_string();
+            let mut tap =
+                crate::deck::Deck::new_from_tap(&gpu, crate::deck::TapSource::Channel(first), "the first", W, H)
+                    .expect("a tap");
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/transform.fs");
+            let shader = crate::isf::ISFShader::from_file(path).expect("a shader");
+            tap.add_effect(crate::deck::Effect::new(&gpu, shader).expect("an effect"));
+            tap.effects[0].params.set_float("scale", scale);
+            tap
+        };
+        for hidden in ["muted", "at no strength", "not the one soloed", "shown too"] {
+            let mut mixer = Mixer::new(&gpu, W, H).expect("mixer");
+            let card = crate::deck::Deck::new_solid_color(&gpu, [0.0, 0.0, 1.0, 1.0], W, H).expect("a card");
+            mixer.channel_mut(0).expect("the first").add_deck(card);
+            // The one that shows: at half the size, from the copy. Beside
+            // it one at the input's own size, from the picture itself.
+            let (small, whole) = (tap_at(&mixer, 0.5), tap_at(&mixer, 1.0));
+            let second = mixer.channel_mut(1).expect("the second");
+            second.add_deck(small);
+            second.add_deck(whole);
+            match hidden {
+                "muted" => second.decks[1].mute = true,
+                "at no strength" => second.set_deck_opacity(1, 0.0),
+                "not the one soloed" => second.decks[0].solo = true,
+                _ => {}
+            }
+            render(&gpu, &mut mixer);
+            render(&gpu, &mut mixer);
+            let decks = &mixer.channel(1).expect("the second").decks;
+            assert!(decks[0].deck.external_source_coded_view.is_some(), "{hidden}: the small one, from the copy");
+            assert!(decks[1].deck.external_source_coded_view.is_none(), "{hidden}: the whole one, from the picture");
+            let layers = mixer
+                .merge_layers(Side::Channel(0), Side::Channel(1))
+                .expect("the first input's layers");
+            let framing = layers[0].framing.as_ref().expect("framed");
+            // (Both showing, they do not draw it one way: as light.)
+            let both = hidden == "shown too";
+            assert_eq!(framing.placed.coded, !both, "the second layer {hidden}");
+            let channel = mixer.channel(0).expect("the first");
+            let want = if both {
+                &channel.composite_view
+            } else {
+                channel.coded_view().expect("its copy")
+            };
+            assert!(framing.source == Some(want), "the second layer {hidden}: the picture that travels");
+        }
+    }
+
+    /// What a merge says it does, as the take starts (the log, and the word
+    /// to the operator when a layer both sides show only fades across): an
+    /// input taken to one that shows it small in a frame of Nida's MOVES —
+    /// said so, with nothing said to fade across — as it does without the
+    /// frame; behind an effect that could put it anywhere, it is said to
+    /// fade across, as it does.
+    #[test]
+    fn a_framed_layer_is_said_to_move() {
+        use crate::mixer::blank_tests::{headless_gpu, render, H, W};
+        use crate::mixer::{MainSource, MainTransition, MixMode};
+        let gpu = headless_gpu();
+        let effect = |name: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("shaders")
+                .join(format!("{name}.fs"));
+            let shader = crate::isf::ISFShader::from_file(path).expect("the shader");
+            crate::deck::Effect::new(&gpu, shader).expect("an effect")
+        };
+        let plan_with = |effects: &[&str]| -> MergePlan {
+            let mut mixer = Mixer::new(&gpu, W, H).expect("mixer");
+            let card = crate::deck::Deck::new_solid_color(&gpu, [0.0, 0.0, 1.0, 1.0], W, H).expect("a card");
+            mixer.channel_mut(0).expect("the first").add_deck(card);
+            let first = mixer.channel(0).expect("the first").uuid().to_string();
+            let second = mixer.channel(1).expect("the second").uuid().to_string();
+            let mut tap = crate::deck::Deck::new_from_tap(
+                &gpu,
+                crate::deck::TapSource::Channel(first.clone()),
+                "the first",
+                W,
+                H,
+            )
+            .expect("a tap");
+            for name in effects {
+                tap.add_effect(effect(name));
+                if *name == "transform" {
+                    let transform = tap.effects.last_mut().expect("just added");
+                    transform.params.set_float("scale", 0.5);
+                    transform.params.set_float("pos_x", 0.25);
+                    transform.params.set_float("pos_y", 0.25);
+                }
+            }
+            mixer.channel_mut(1).expect("the second").add_deck(tap);
+            mixer.set_mix_mode(MixMode::Program);
+            mixer.main_mut().take(MainSource::Channel(first), false);
+            mixer.main_mut().transition = MainTransition::Merge;
+            mixer.prepare_taps(&gpu);
+            render(&gpu, &mut mixer);
+            mixer.main_mut().take(MainSource::Channel(second), true);
+            mixer.prepare_taps(&gpu);
+            render(&gpu, &mut mixer);
+            mixer
+                .merge_plan()
+                .expect("a merge runs")
+                .expect("both sides taken apart")
+        };
+        let framed = plan_with(&["crop", "frame_neon_tube", "transform"]);
+        assert!(framed.crossfaded.is_empty(), "nothing said to fade across: {framed:?}");
+        assert!(
+            framed.text.starts_with("moves '") && framed.text.contains("0.50×0.50"),
+            "said to move, to its place: {}",
+            framed.text
+        );
+        let plain = plan_with(&["transform"]);
+        assert!(plain.crossfaded.is_empty() && plain.text.starts_with("moves '"), "{plain:?}");
+        let anywhere = plan_with(&["invert", "transform"]);
+        assert_eq!(anywhere.crossfaded.len(), 1, "behind an effect that is no frame: {anywhere:?}");
+        assert!(anywhere.text.starts_with("moves nothing"), "{}", anywhere.text);
+    }
+
     /// Between two framings, a source is read as the framing it goes to
     /// reads it — coded or not — all the way: two sides drawing one source
     /// read it alike, and of two sources the old side's is read as its own
@@ -1476,6 +1759,107 @@ mod tests {
             .params
             .set("flip_x", crate::params::ParamValue::Bool(true));
         assert_eq!(layer_rect(&deck, &modulation), [0.0, 0.0, 0.5, 1.0]);
+    }
+
+    /// A frame leaves its layer where it was: the layer's place is its
+    /// crop's, moved and scaled by its Transform, with the frame between
+    /// them or after; a frame's Size makes the place that much smaller
+    /// about its middle; a frame of another shape leaves the box; and one
+    /// that something moves is taken, like any effect not known, to be
+    /// anywhere — the whole frame. A tap in such a frame is one its input's
+    /// own picture moves into; a plain one it is not.
+    #[test]
+    fn a_frame_leaves_its_layer_where_it_was() {
+        let Ok(gpu) = crate::renderer::GpuContext::new_headless() else {
+            return;
+        };
+        let effect = |name: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("shaders")
+                .join(format!("{name}.fs"));
+            let shader = crate::isf::ISFShader::from_file(path).expect("the shader");
+            crate::deck::Effect::new(&gpu, shader).expect("an effect")
+        };
+        let near = |got: [f32; 4], want: [f32; 4]| got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-5);
+        let mut modulation = crate::modulation::ModulationEngine::new();
+        let mut deck = Deck::new_from_tap(
+            &gpu,
+            crate::deck::TapSource::Channel("input".into()),
+            "an input",
+            64,
+            36,
+        )
+        .expect("a tap");
+        deck.add_effect(effect("crop"));
+        deck.add_effect(effect("frame_neon_tube"));
+        deck.add_effect(effect("transform"));
+        deck.effects[2].params.set_float("scale", 0.5);
+        deck.effects[2].params.set_float("pos_x", 0.25);
+        deck.effects[2].params.set_float("pos_y", 0.25);
+        // As it comes a frame's window is its layer's: the Transform's place.
+        deck.effects[1].params.set_float("window", 1.0);
+        deck.effects[1].params.set_long("shape", 0);
+        let placed = [0.5, 0.5, 1.0, 1.0];
+        assert_eq!(deck.effects[1].frame_window(&modulation), Some(1.0));
+        assert!(near(layer_rect(&deck, &modulation), placed), "{:?}", layer_rect(&deck, &modulation));
+        assert!(placed_tap(&deck, &modulation, true), "a tap that places its input, in a frame");
+        assert!(!plain_tap(&deck, &modulation), "not a plain one");
+        // Its Size at 0.8: that much smaller about its middle.
+        deck.effects[1].params.set_float("window", 0.8);
+        assert_eq!(deck.effects[1].frame_window(&modulation), Some(0.8));
+        assert!(near(layer_rect(&deck, &modulation), [0.55, 0.55, 0.95, 0.95]), "{:?}", layer_rect(&deck, &modulation));
+        // Another shape: the box, whatever the Size.
+        deck.effects[1].params.set_long("shape", 1);
+        assert_eq!(deck.effects[1].frame_window(&modulation), Some(1.0));
+        assert!(near(layer_rect(&deck, &modulation), placed));
+        deck.effects[1].params.set_long("shape", 0);
+        deck.effects[1].params.set_float("window", 1.0);
+        // Cropped first: the crop's part, placed.
+        deck.effects[0].params.set_float("crop_left", 0.5);
+        assert!(near(layer_rect(&deck, &modulation), [0.75, 0.5, 1.0, 1.0]), "{:?}", layer_rect(&deck, &modulation));
+        deck.effects[0].params.set_float("crop_left", 0.0);
+        // An effect that is no frame, and not one that keeps its place.
+        assert_eq!(effect("invert").frame_window(&modulation), None, "not a frame");
+        assert_eq!(effect("crop").frame_window(&modulation), None);
+        // A frame with a mask on it shows only inside the mask's shape: it
+        // may leave of its layer what it likes — anywhere.
+        deck.effects[1].mask = Some(crate::engine::value::mask::EffectMask {
+            shape: crate::engine::value::mask::MaskShape::Rectangle {
+                x: 0.1,
+                y: 0.1,
+                width: 0.5,
+                height: 0.5,
+            },
+            feather: 0.0,
+            invert: false,
+        });
+        assert_eq!(deck.effects[1].frame_window(&modulation), None, "a frame with a mask");
+        assert_eq!(layer_rect(&deck, &modulation), FRAME);
+        assert!(!placed_tap(&deck, &modulation, true));
+        deck.effects[1].mask = None;
+        assert_eq!(deck.effects[1].frame_window(&modulation), Some(1.0));
+        // An effect only NAMED as a frame — its file frame_…, a Size and a
+        // Shape among its settings — that does not ask for its picture's
+        // copy among its passes is not one of Nida's: anywhere.
+        let dir = tempfile::tempdir().expect("a folder");
+        let named = dir.path().join("frame_only_named.fs");
+        let own = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/frame_neon_tube.fs"),
+        )
+        .expect("a frame's shader");
+        assert!(own.contains("\"CODED_INPUT\": true,"), "the frame asks for the copy");
+        std::fs::write(&named, own.replace("\"CODED_INPUT\": true,", "")).expect("written");
+        let shader = crate::isf::ISFShader::from_file(&named).expect("the shader");
+        let only_named = crate::deck::Effect::new(&gpu, shader).expect("an effect");
+        assert!(only_named.shader.name().starts_with("frame_"));
+        assert_eq!(only_named.frame_window(&modulation), None, "only named as a frame");
+        // A frame something moves: anywhere.
+        let wave = modulation.add_source(crate::modulation::ModulationSource::sine_lfo(1.0));
+        let prefix = deck.effects[1].param_prefix().to_string();
+        modulation.assign(&format!("{prefix}:window"), &wave, 0.1, None);
+        assert_eq!(deck.effects[1].frame_window(&modulation), None);
+        assert_eq!(layer_rect(&deck, &modulation), FRAME);
+        assert!(!placed_tap(&deck, &modulation, true));
     }
 
     #[test]

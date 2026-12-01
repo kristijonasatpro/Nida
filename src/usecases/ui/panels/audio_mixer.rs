@@ -1923,7 +1923,7 @@ fn input_strip(
 /// The layer a source's sound comes with, if any.
 fn source_deck(source: &AudioSourceSnapshot) -> Option<&str> {
     match &source.kind {
-        AudioSourceKind::Clip { deck_uuid } | AudioSourceKind::Live { deck_uuid } => {
+        AudioSourceKind::Clip { deck_uuid } | AudioSourceKind::Live { deck_uuid, .. } => {
             Some(deck_uuid)
         }
         AudioSourceKind::Input { deck, .. } => deck.as_deref(),
@@ -1952,13 +1952,39 @@ fn describe(source: &AudioSourceSnapshot, data: &UIData) -> String {
                 .map_or_else(String::new, |c| format!(" on {}", c.name));
             format!("{}{channel} — double-click for its settings", source.name)
         }
-        AudioSourceKind::Live { deck_uuid } => {
-            let channel = data
-                .channels
-                .iter()
-                .find(|c| c.decks.iter().any(|d| &d.uuid == deck_uuid))
-                .map_or_else(String::new, |c| format!(" on {}", c.name));
-            format!("{}{channel}: its sound over NDI", source.name)
+        AudioSourceKind::Live { deck_uuid, also } => {
+            let of = |deck: &String| {
+                data.channels
+                    .iter()
+                    .find(|c| c.decks.iter().any(|d| &d.uuid == deck))
+            };
+            let own = of(deck_uuid);
+            let channel = own.map_or_else(String::new, |c| format!(" on {}", c.name));
+            // The other inputs showing the source, each said once — told
+            // apart by what they are, not by what they are called.
+            let mut others: Vec<(&str, &str)> = Vec::new();
+            for input in also.iter().filter_map(of) {
+                let another = own.is_none_or(|own| own.uuid != input.uuid);
+                if another && !others.iter().any(|(uuid, _)| *uuid == input.uuid) {
+                    others.push((&input.uuid, &input.name));
+                }
+            }
+            let shared = if also.is_empty() {
+                String::new()
+            } else if others.is_empty() {
+                " — one strip for every layer showing it".to_string()
+            } else {
+                let names: Vec<&str> = others.iter().map(|(_, name)| *name).collect();
+                format!(
+                    " — one strip for it, also shown on {}: with Audio Auto it is on \
+                     while any of them is on air where its Audio Auto looks",
+                    names.join(", ")
+                )
+            };
+            format!(
+                "{}{channel}: the sound that comes with its picture{shared}",
+                source.name
+            )
         }
         AudioSourceKind::Input { app: Some(app), .. } => {
             let why = source
@@ -2184,6 +2210,10 @@ fn source_settings(
             ui.ctx()
                 .memory_mut(|m| m.data.remove::<(Settings, egui::Pos2)>(settings_id()));
         }
+    } else if matches!(&source.kind, AudioSourceKind::Live { .. }) {
+        // Not removed here: it is its input's sound, and goes with it.
+        ui.separator();
+        new_live_sound_setting(ui, data, actions);
     } else {
         ui.separator();
         if ui.button("Remove input").clicked() {
@@ -2191,6 +2221,31 @@ fn source_settings(
                 uuid: source.uuid.clone(),
             });
         }
+    }
+}
+
+/// What the show's choice for new live sound is called.
+const NEW_LIVE_SOUND: &str = "Audio Auto for new NDI, stream and capture sound";
+
+/// The show's choice for sound that arrives with a live input: with Audio
+/// Auto, or off and the operator's to switch on — in the **+ Input** menu
+/// and in a live strip's settings.
+fn new_live_sound_setting(ui: &mut egui::Ui, data: &UIData, actions: &mut UIActions) {
+    let mut auto = !data.audio_mix.live_starts_off;
+    if ui
+        .checkbox(&mut auto, NEW_LIVE_SOUND)
+        .on_hover_text(
+            "Sound that arrives with a live input — an NDI source's, a stream's, a capture \
+             card's own — starts with Audio Auto: on while its picture is on air. Turn this \
+             off when the show has that sound another way already, as a call's taken from \
+             its app: each one's sound over NDI then starts off, yours to switch on, and adds \
+             no echo. Saved with the show; strips already here keep their setting",
+        )
+        .changed()
+    {
+        actions
+            .commands
+            .push(EngineCommand::SetLiveSoundStartsOff { off: !auto });
     }
 }
 
@@ -2394,6 +2449,8 @@ fn render_add_input(ui: &mut egui::Ui, data: &UIData, actions: &mut UIActions) {
             "An app's sound — a Zoom or Teams call's — straight from the app, no cable or \
              driver. macOS asks once whether Nida may record other apps' sound.",
         );
+        ui.separator();
+        new_live_sound_setting(ui, data, actions);
     })
     .response
     .on_hover_text("Add a microphone, line input, a USB mixer's return, or an app's sound");
@@ -4110,6 +4167,102 @@ mod tests {
             "{:?}",
             actions.commands
         );
+    }
+
+    /// The fixture's mixer with an NDI source's strip, held by the first
+    /// layer of Ch A and shown by `also` too.
+    fn with_live(also: &[&str]) -> UIData {
+        let mut data = mixer_data();
+        let mut live = clip("a0000001", "MEETING (Active Speaker)");
+        live.kind = AudioSourceKind::Live {
+            deck_uuid: "a0000001".into(),
+            also: also.iter().map(|d| (*d).to_string()).collect(),
+        };
+        data.audio_mix.sources = vec![live];
+        data
+    }
+
+    /// The show says whether sound that arrives with a live input starts
+    /// with Audio Auto: in the + Input menu, ticked unless the show has it
+    /// start off.
+    #[test]
+    fn the_show_says_whether_new_live_sound_starts_with_audio_auto() {
+        let choice = NEW_LIVE_SOUND;
+        let mut data = mixer_data();
+        let actions = run(&data, &["+ Input", choice]);
+        assert!(
+            matches!(
+                actions.commands.as_slice(),
+                [EngineCommand::SetLiveSoundStartsOff { off: true }]
+            ),
+            "{:?}",
+            actions.commands
+        );
+        data.audio_mix.live_starts_off = true;
+        let actions = run(&data, &["+ Input", choice]);
+        assert!(
+            matches!(
+                actions.commands.as_slice(),
+                [EngineCommand::SetLiveSoundStartsOff { off: false }]
+            ),
+            "{:?}",
+            actions.commands
+        );
+    }
+
+    /// A live source's strip has the show's choice in its settings, where
+    /// its own Audio Auto is — and no Remove: it goes with its input.
+    #[test]
+    fn a_live_strips_settings_hold_the_shows_choice_and_no_remove() {
+        let data = with_live(&[]);
+        let mut actions = UIActions::new();
+        {
+            let mut harness = harness(&data, &mut actions);
+            harness.run();
+            harness.get_by_label("Settings MEETING (Active Speaker)").click();
+            harness.run();
+            harness.get_by_label("Sound on while on air (Audio Auto)");
+            assert!(harness.query_by_label("Remove input").is_none());
+            harness.get_by_label(NEW_LIVE_SOUND).click();
+            harness.run();
+        }
+        assert!(
+            matches!(
+                actions.commands.as_slice(),
+                [EngineCommand::SetLiveSoundStartsOff { off: true }]
+            ),
+            "{:?}",
+            actions.commands
+        );
+    }
+
+    /// One strip for a source several inputs show says so, naming the
+    /// others once each — two inputs called the same are two; a source of
+    /// one input says nothing of it.
+    #[test]
+    fn a_live_strip_names_the_other_inputs_showing_its_source() {
+        let alone = with_live(&[]);
+        let said = describe(&alone.audio_mix.sources[0], &alone);
+        assert_eq!(
+            said,
+            "MEETING (Active Speaker) on Ch A: the sound that comes with its picture"
+        );
+        // A second layer of Ch A itself, and two of Ch B.
+        let shared = with_live(&["a0000002", "b0000001", "b0000002"]);
+        let said = describe(&shared.audio_mix.sources[0], &shared);
+        assert!(said.starts_with("MEETING (Active Speaker) on Ch A: the sound that comes"), "{said}");
+        assert!(said.contains("— one strip for it, also shown on Ch B:"), "{said}");
+        assert_eq!(said.matches("Ch B").count(), 1, "{said}");
+        assert!(said.ends_with("while any of them is on air where its Audio Auto looks"), "{said}");
+        // Only layers of its own input beside it: nothing to name.
+        let within = with_live(&["a0000002"]);
+        let said = describe(&within.audio_mix.sources[0], &within);
+        assert!(said.ends_with("one strip for every layer showing it"), "{said}");
+        // Another input called as its own is another input still.
+        let mut twins = with_live(&["b0000001"]);
+        twins.channels[1].name = "Ch A".into();
+        let said = describe(&twins.audio_mix.sources[0], &twins);
+        assert!(said.contains("also shown on Ch A:"), "{said}");
     }
 
     /// A bus is made a monitor mix in its ⚙.

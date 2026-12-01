@@ -417,12 +417,13 @@ Each capture deck in `GET /api/state` says what it is kept by: `screen_capture.t
 
 A **tap** re-enters Nida's own output as a deck source. The deck reads the program out of GPU memory. This is how you build video feedback, picture-in-picture of the program, and effect chains that process the whole mix.
 
-There are two tap points:
+There are three tap points:
 
 | Tap | Reads |
 |---|---|
 | **Master Program** | The full mix, **before** tonemap and LUT |
 | **Channel** | One channel's composite, after its own effect chain |
+| **Bus** | What a bus has on air, **as it is shown**: its region of the picture, at the region's size |
 
 ### This frame, or the one before
 
@@ -434,12 +435,25 @@ A tap reads the picture as it is, soft edges and see-through parts included. A t
 
 Master taps read before tonemapping on purpose. A feedback loop that read the tonemapped output and fed it back into the linear pipeline would apply the transfer curve again on every trip around the loop, and the image would crush toward the roll-off within a second or two.
 
+### A bus as an input
+
+A **bus** tap shows whatever that bus has on air right now — the input it is cut to, a fade from one to the next while it runs, the lower thirds sent to the bus — as a layer you can crop, place and send anywhere: the LED wall's picture in a corner of the stream, say, or its middle part over a background. Its source is as large as the bus's **region** (a 3840×1024 bus gives a 3840×1024 picture), and it starts shown whole (**Fit**), since a bus is seldom the show's shape, with what is under the layer showing round it (**Transparent**); when the region is changed, the layer's source follows. The bus's own picture is **solid**, coloured as the bus's screens show it: where the bus has nothing — an input that does not fill its frame — the layer is black, as those screens are.
+
+A bus is put together after every input, so its picture reaches the layer **one frame later** than it reaches the bus's own screens (20 ms at 50 fps). That frame is also what keeps a loop from locking up — but a loop it is: a bus showing an input that has a layer of that bus, or a bus that follows **Main** while the input with its layer is on Main, shows itself inside itself, a frame later each time, on the bus's own screens too (see **Feedback** below). For a bus that feeds a wall, keep its layer out of what the bus itself shows.
+
+Four things to know:
+
+- **No sound comes with it**, and Audio Auto does not follow a picture through a bus: an input is on air to its strip where the input itself is shown.
+- **It is the picture as shown**, after the tone curve — and, for a bus that shows the master, after the show's LUT. With the default **Bypass** and no LUT that is the same picture; with a curve or a LUT chosen, a bus shown as a layer gets it a second time.
+- **A bus that is removed** leaves its layers in place, showing nothing from the next frame and marked *(missing)* till they are given another source.
+- **A Nida from before this opens such a show**, with those layers showing nothing (to it they are layers of a channel that is not there, named `bus:` and the bus's UUID); saved there, the show has them as the bus's layers still when it is opened here again.
+
 ### Usage
 
 1. In the Library, open the **🔁 Taps** section
-2. **Drag** either **Master Program** or a channel onto a channel to create a tap deck
+2. **Drag** **Master Program**, a channel or a bus onto a channel to create a tap deck
 
-The list is built from the live channel list rather than a device scan, so there is nothing to rescan. Select a tap deck to get a **Source** dropdown in the deck detail panel, which repoints it between Master Program and any channel without recreating the deck.
+The list is built from the live channels and buses rather than a device scan, so there is nothing to rescan. Select a tap deck to get a **Source** dropdown in the deck detail panel, which repoints it between Master Program, any channel and any bus without recreating the deck.
 
 ### Feedback
 
@@ -462,11 +476,18 @@ curl -X POST http://localhost:8080/api/channels/<ch_uuid>/decks/tap \
   -H "Content-Type: application/json" \
   -d '{"source": {"kind": "channel", "uuid": "<other_ch_uuid>"}}'
 
+# Show a bus as a layer (its UUID: GET /api/state → buses)
+curl -X POST http://localhost:8080/api/channels/<ch_uuid>/decks/tap \
+  -H "Content-Type: application/json" \
+  -d '{"source": {"kind": "bus", "uuid": "<bus_uuid>"}}'
+
 # Repoint an existing tap deck
 curl -X PUT http://localhost:8080/api/decks/<deck_uuid>/tap/source \
   -H "Content-Type: application/json" \
   -d '{"source": {"kind": "master_program"}}'
 ```
+
+In the state, a tap deck's `tap` says what it shows: `kind` (`master_program`, `channel` or `bus`), `channel_uuid` or `bus_uuid`, and `bound` — false when that channel or bus is gone.
 
 ---
 

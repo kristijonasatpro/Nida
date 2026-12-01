@@ -25,7 +25,9 @@ use super::blank_tests::{
     W,
 };
 use super::{GpuTimingFrame, Mixer};
-use crate::channel::{BlendMode, DeckAutoTransition, DeckTransitionPhase, DurationSpec};
+use crate::channel::{
+    BlendMode, DeckAutoTransition, DeckTransitionPhase, DurationSpec, TransitionTrigger,
+};
 use crate::deck::{Deck, Effect, ScalingMode, ScreenCaptureState, TapSource};
 use crate::renderer::GpuContext;
 use crate::screen_capture::backend::{CaptureConfig, TargetIdentity};
@@ -795,6 +797,183 @@ fn a_clip(dir: &Path) -> Option<PathBuf> {
     made.then_some(path)
 }
 
+/// A clip drawn has its decoder called, to work for the show's next frame
+/// (`VideoDecodeHandle::drawn`): at every draw, the ones that find no frame
+/// to take as well — the show's frame went by all the same.
+#[test]
+fn a_clip_drawn_has_its_decoder_called_at_every_draw() {
+    let gpu = headless_gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let Some(path) = a_clip(dir.path()) else {
+        eprintln!("ffmpeg not available — skipping");
+        return;
+    };
+    let deck = Deck::new_from_video(&gpu, &path, W, H).expect("a clip");
+    let mut mixer = mixer_with(&gpu, deck);
+    let calls = |mixer: &Mixer| over(mixer).decks[0].deck.clip_calls();
+    // Its first frame in: a clip added is paused on it, and gives no more.
+    let until = Instant::now() + Duration::from_secs(20);
+    while clip_frames(&mixer) == 0 {
+        assert!(Instant::now() < until, "the clip's first frame never came");
+        frame(&gpu, &mut mixer);
+    }
+    let with_a_frame = calls(&mixer);
+    assert!(with_a_frame >= 1, "called at the draws so far: {with_a_frame}");
+    for _ in 0..5 {
+        render(&gpu, &mut mixer);
+    }
+    assert_eq!(clip_frames(&mixer), 1, "paused on its first frame: none taken since");
+    assert_eq!(calls(&mixer), with_a_frame + 5, "and called at each all the same");
+}
+
+/// A clip's end sets off its layer's transition whenever the frames look:
+/// a clip that plays out and stops while no frame is drawn — its end flag
+/// up for a tick of its decoder, and down again — is found ended by the
+/// next frame all the same (`PlaybackState::ends`).
+#[test]
+fn a_clips_end_sets_off_its_transition_though_no_frame_saw_it_come() {
+    let gpu = headless_gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "testsrc2=size=320x180:rate=25", "-t", "0.5"])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !made {
+        eprintln!("ffmpeg not available — skipping");
+        return;
+    }
+    let deck = Deck::new_from_video(&gpu, &path, W, H).expect("a clip");
+    assert!(deck.video_set_playing(false));
+    assert!(deck.video_set_loop_mode(crate::video::LoopMode::OneShot));
+    let mut mixer = mixer_with(&gpu, deck);
+    over_mut(&mut mixer).decks[0].auto_transition = Some(DeckAutoTransition {
+        enabled: true,
+        trigger: TransitionTrigger::ClipEnd,
+        ..DeckAutoTransition::new()
+    });
+    // Its turn begins — and not one look more before its clip plays out:
+    // the count of the clip's ends is taken as it begins.
+    over_mut(&mut mixer).tick_auto_transitions(0.02, None);
+    let phase = over(&mixer).decks[0].transition_phase();
+    assert!(matches!(phase, DeckTransitionPhase::Playing { .. }), "playing: {phase:?}");
+    // It plays out and stops, no frame drawn and no look taken meanwhile:
+    // the flag of its end is up for a tick, and down again.
+    assert!(over(&mixer).decks[0].deck.video_set_playing(true));
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let playback = over(&mixer).decks[0].deck.playback_snapshot().expect("a clip");
+        if playback.ends > 0 && !playback.playing && !playback.reached_end {
+            break;
+        }
+        assert!(Instant::now() < until, "the clip never played out: {playback:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    over_mut(&mut mixer).tick_auto_transitions(0.02, None);
+    let phase = over(&mixer).decks[0].transition_phase();
+    assert!(
+        matches!(phase, DeckTransitionPhase::Transitioning { .. }),
+        "its end found by the next frame that looks: {phase:?}"
+    );
+}
+
+/// A layer's clip that ends while the layer is in the arrangement's hands,
+/// or goes by its timer, has not ended for a wait for its end begun after:
+/// the count of its ends is kept up through both, and the look after finds
+/// nothing — and the end after that sets the transition off.
+#[test]
+fn a_clips_ends_while_its_layer_did_not_wait_for_one_are_not_waited_for_after() {
+    let gpu = headless_gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "testsrc2=size=320x180:rate=25", "-t", "0.3"])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !made {
+        eprintln!("ffmpeg not available — skipping");
+        return;
+    }
+    let deck = Deck::new_from_video(&gpu, &path, W, H).expect("a clip");
+    assert!(deck.video_set_playing(false));
+    assert!(deck.video_set_loop_mode(crate::video::LoopMode::Loop));
+    let mut mixer = mixer_with(&gpu, deck);
+    over_mut(&mut mixer).decks[0].auto_transition = Some(DeckAutoTransition {
+        enabled: true,
+        trigger: TransitionTrigger::ClipEnd,
+        play_duration: DurationSpec::Seconds(600.0),
+        ..DeckAutoTransition::new()
+    });
+    let ends = |mixer: &Mixer| {
+        let playback = over(mixer).decks[0].deck.playback_snapshot();
+        playback.expect("a clip").ends
+    };
+    // The clip goes round at least once more, and stands still again.
+    let round = |mixer: &Mixer| {
+        let (from, until) = (ends(mixer), Instant::now() + Duration::from_secs(10));
+        assert!(over(mixer).decks[0].deck.video_set_playing(true));
+        while ends(mixer) == from {
+            assert!(Instant::now() < until, "the clip never went round");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(over(mixer).decks[0].deck.video_set_playing(false));
+        let mut stood = ends(mixer);
+        loop {
+            std::thread::sleep(Duration::from_millis(150));
+            if ends(mixer) == stood {
+                break;
+            }
+            stood = ends(mixer);
+        }
+    };
+    let phase = |mixer: &Mixer| over(mixer).decks[0].transition_phase();
+    over_mut(&mut mixer).tick_auto_transitions(0.02, None);
+    assert!(matches!(phase(&mixer), DeckTransitionPhase::Playing { .. }));
+
+    // In the arrangement's hands while the clip goes round.
+    over_mut(&mut mixer).decks[0].arrangement_authority = true;
+    round(&mixer);
+    over_mut(&mut mixer).tick_auto_transitions(0.02, None);
+    over_mut(&mut mixer).decks[0].arrangement_authority = false;
+    over_mut(&mut mixer).tick_auto_transitions(0.02, None);
+    assert!(
+        matches!(phase(&mixer), DeckTransitionPhase::Playing { .. }),
+        "handed back: the ends meanwhile were none it waited for: {:?}",
+        phase(&mixer)
+    );
+
+    // Going by its timer while the clip goes round.
+    let timed = |mixer: &mut Mixer, trigger| {
+        let transition = over_mut(mixer).decks[0].auto_transition.as_mut();
+        transition.expect("set above").trigger = trigger;
+    };
+    timed(&mut mixer, TransitionTrigger::Timer);
+    round(&mixer);
+    over_mut(&mut mixer).tick_auto_transitions(0.02, None);
+    timed(&mut mixer, TransitionTrigger::ClipEnd);
+    over_mut(&mut mixer).tick_auto_transitions(0.02, None);
+    assert!(
+        matches!(phase(&mixer), DeckTransitionPhase::Playing { .. }),
+        "waiting for its end again: the ends meanwhile were none it waited for: {:?}",
+        phase(&mixer)
+    );
+
+    // And the end after that is one.
+    round(&mixer);
+    over_mut(&mut mixer).tick_auto_transitions(0.02, None);
+    assert!(
+        matches!(phase(&mixer), DeckTransitionPhase::Transitioning { .. }),
+        "the next end: {:?}",
+        phase(&mixer)
+    );
+}
+
 /// How many frames the clip looked at has given.
 fn clip_frames(mixer: &Mixer) -> u64 {
     over(mixer).decks[0].deck.clip_frames()
@@ -1341,4 +1520,505 @@ fn a_live_source_kept_counts_its_frames_shown() {
 
     let drawn_after = over(&mixer).decks[0].deck.rendered_frames();
     assert_eq!(drawn_after, drawn_before, "its frame kept throughout");
+}
+
+/// A camera's picture drawn by its layer from the code values the camera
+/// sent (see `CameraManager::coded_view`): where it is drawn at twice its
+/// size, thin dark lines on white keep their weight — filtered as code
+/// values, as every other video tool resizes; filtered as light (the
+/// layer given no such view, as before) they come out pale. And it is the
+/// picture it always was: read as coded, made light once — a mid grey the
+/// same grey.
+#[test]
+fn a_cameras_picture_is_drawn_bigger_from_its_code_values() {
+    use crate::camera::{CameraDeviceInfo, CameraManager, CameraMode, Frame, Sink};
+    // Half the show's size. Its left half: a black column in every four,
+    // on white. Its right half: mid grey.
+    const CW: u32 = W / 2;
+    const CH: u32 = H / 2;
+    fn lines_and_grey(
+        _: &CameraDeviceInfo,
+        _: Option<CameraMode>,
+        sink: &std::sync::Arc<Sink>,
+        stop: &std::sync::atomic::AtomicBool,
+        opened: &std::sync::mpsc::Sender<anyhow::Result<CameraMode>>,
+    ) {
+        let _ = opened.send(Ok(CameraMode {
+            width: CW,
+            height: CH,
+            fps: 60,
+        }));
+        let row: Vec<u8> = (0..CW)
+            .flat_map(|x| {
+                let v = if x >= CW / 2 {
+                    128
+                } else if x % 4 == 1 {
+                    0
+                } else {
+                    255
+                };
+                [v, v, v, 255]
+            })
+            .collect();
+        let picture = row.repeat(CH as usize);
+        while !stop.load(Ordering::Relaxed) {
+            sink.put(
+                Frame {
+                    data: picture.clone(),
+                    width: CW,
+                    height: CH,
+                },
+                crate::host_clock::host_seconds(),
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let gpu = headless_gpu();
+    let mut cameras = CameraManager::with_devices(&[("a", "USB Capture HDMI")], lines_and_grey);
+    let id = cameras.devices()[0].id;
+    cameras.open_camera(id, &gpu.device, None).expect("open");
+    let needed = std::collections::HashSet::from([id]);
+    let mut deck =
+        Deck::new_from_camera(&gpu, id, "USB Capture HDMI", CW, CH, W, H).expect("its layer");
+    deck.set_external_source_size(CW, CH);
+    deck.external_source_view = cameras.texture_view(id).cloned();
+    deck.external_source_coded_view = cameras.coded_view(id).cloned();
+    assert!(deck.external_source_coded_view.is_some(), "read as coded");
+    let mut mixer = mixer_with(&gpu, deck);
+    let row = (H / 2 * W) as usize;
+    let grey_at = row + (W * 3 / 4) as usize;
+    // The darkest of the lines, well inside the left half.
+    let darkest = |picture: &[[f32; 4]]| {
+        (W / 8..W * 3 / 8)
+            .map(|x| picture[row + x as usize][0])
+            .fold(1.0_f32, f32::min)
+    };
+    let mut picture = Vec::new();
+    let start = Instant::now();
+    // (Till its first picture is in: nothing of it, the card under it.)
+    while start.elapsed() < Duration::from_secs(3) {
+        cameras.update_selective(&gpu, &needed, crate::host_clock::host_seconds());
+        render(&gpu, &mut mixer);
+        picture = main_picture(&gpu, &mixer);
+        if picture[grey_at][0] > 0.1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // 128 of 255, as light: 0.2158.
+    let grey = picture[grey_at];
+    for (channel, value) in grey.iter().take(3).enumerate() {
+        assert!((value - 0.2158).abs() < 0.01, "channel {channel} of {grey:?}");
+    }
+    // From its code values a line's darkest is 0.02 of light; as light, 0.13.
+    let as_coded = darkest(&picture);
+    assert!(as_coded < 0.05, "as coded, the lines' darkest is {as_coded}");
+
+    over_mut(&mut mixer).decks[0].deck.external_source_coded_view = None;
+    render(&gpu, &mut mixer);
+    let as_light = darkest(&main_picture(&gpu, &mixer));
+    cameras.release_camera(id);
+    assert!(as_light > 0.09, "as light, the lines' darkest is {as_light}");
+}
+
+/// What `fine_lines_through_a_tap` finds.
+struct ThroughATap {
+    /// The red of Main's middle pixel.
+    middle: f32,
+    /// Whether the layer drew from the input's copy as code values.
+    from_the_copy: bool,
+    /// How many copies the input made, over the frames drawn.
+    copies: u32,
+}
+
+/// Lines white and black by turns, a pixel each, all down the frame, alone
+/// in a third input `size` large, and the overlay showing that input
+/// through a tap — set up by `how` before it goes in — with the mixer
+/// filtering such layers as code values, or (`coded` not) as light. Three
+/// frames drawn.
+fn fine_lines_through_a_tap(
+    gpu: &GpuContext,
+    coded: bool,
+    own_frame: bool,
+    (width, height): (u32, u32),
+    how: impl FnOnce(&mut Deck),
+) -> ThroughATap {
+    let lines = image::RgbaImage::from_fn(width, height, |x, _| {
+        let v = if x % 2 == 0 { 255 } else { 0 };
+        image::Rgba([v, v, v, 255])
+    });
+    let lines = Deck::new_from_pixels(gpu, &lines, "lines".to_string(), "", width, height)
+        .expect("a picture");
+    let mut mixer = mixer_with(gpu, picture(gpu, RED));
+    mixer.filter_taps_as_coded(coded);
+    let shown = mixer.add_channel(gpu, width, height).expect("a third input");
+    let _ = over_mut(&mut mixer).remove_deck(0).expect("the picture");
+    let uuid = {
+        let channel = mixer.channel_mut(shown).expect("the third input");
+        channel.add_deck(lines);
+        channel.uuid().to_string()
+    };
+    let mut tap = Deck::new_from_tap(gpu, TapSource::Channel(uuid), "the third input", W, H)
+        .expect("a tap");
+    how(&mut tap);
+    over_mut(&mut mixer).add_deck(tap);
+    if own_frame {
+        thumbnail_on_screen(&mut mixer);
+    }
+    for _ in 0..3 {
+        render(gpu, &mut mixer);
+    }
+    assert_eq!(
+        over(&mixer).drawn_onto,
+        usize::from(!own_frame),
+        "drawn straight from the other's picture, or its own frame of it"
+    );
+    let input = mixer.channel(shown).expect("the third input");
+    ThroughATap {
+        middle: main_picture(gpu, &mixer)[(H / 2 * W + W / 2) as usize][0],
+        from_the_copy: over(&mixer).decks[0].deck.external_source_coded_view.is_some(),
+        copies: input.coded_made,
+    }
+}
+
+/// A Transform at `scale`, in the middle of the frame.
+fn scaled_to(gpu: &GpuContext, scale: f32) -> impl FnOnce(&mut Deck) + '_ {
+    move |deck| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("shaders")
+            .join("transform.fs");
+        let shader = crate::isf::ISFShader::from_file(path).expect("a shader");
+        deck.add_effect(Effect::new(gpu, shader).expect("an effect"));
+        deck.effects[0].params.set_float("scale", scale);
+    }
+}
+
+/// An input shown in another through a tap at half the size is filtered
+/// as its picture's code values: fine lines, white and black, come out the
+/// grey half-way between them as coded (0.214 of light) — as dark as a
+/// camera's or a capture's drawn so, and as anything else that shrinks a
+/// picture makes them — where filtered as light they were the lighter grey
+/// half-way as light, text in the input thinner and paler each time it was
+/// shown smaller. From a copy of the input's picture as code values, made
+/// once though the frames go by (the picture stands). So drawn straight
+/// onto its input from the other's picture, and so in a frame of its own
+/// (its thumbnail on screen); and as light, with no copy made, where the
+/// mixer is told so (`NIDA_TAPS_CODED=0`).
+#[test]
+fn a_tap_drawn_smaller_is_filtered_as_its_code_values() {
+    let gpu = headless_gpu();
+    for own_frame in [false, true] {
+        let coded = fine_lines_through_a_tap(&gpu, true, own_frame, (W, H), scaled_to(&gpu, 0.5));
+        assert!((coded.middle - 0.214).abs() < 0.01, "own frame {own_frame}: {}", coded.middle);
+        assert!(coded.from_the_copy, "own frame {own_frame}: from the copy");
+        // (One as the layer comes, of the picture as it stood; one of the
+        // picture put together that frame; none after: the picture stands.)
+        assert_eq!(coded.copies, 2, "own frame {own_frame}: no copy of a picture that stands");
+        let light = fine_lines_through_a_tap(&gpu, false, own_frame, (W, H), scaled_to(&gpu, 0.5));
+        assert!((light.middle - 0.5).abs() < 0.01, "own frame {own_frame}, as light: {}", light.middle);
+        assert!(!light.from_the_copy && light.copies == 0, "own frame {own_frame}: no copy");
+    }
+}
+
+/// And so where the tap is fitted, not placed: an input twice the show's
+/// size shown whole through a tap with no effect of its own — in a frame
+/// of the tap's own, drawn by the plain copy.
+#[test]
+fn a_tap_fitted_smaller_is_filtered_as_its_code_values() {
+    let gpu = headless_gpu();
+    let twice = (2 * W, 2 * H);
+    let coded = fine_lines_through_a_tap(&gpu, true, true, twice, |_| {});
+    assert!((coded.middle - 0.214).abs() < 0.01, "{}", coded.middle);
+    assert!(coded.from_the_copy && coded.copies == 2);
+    let light = fine_lines_through_a_tap(&gpu, false, true, twice, |_| {});
+    assert!((light.middle - 0.5).abs() < 0.01, "as light: {}", light.middle);
+}
+
+/// At its own size a tap shows the input's very pixels, from its light as
+/// ever: no copy is made for it, nor one moved by whole pixels — and one
+/// moved by half a pixel is filtered, from the copy.
+#[test]
+fn a_tap_at_its_own_size_draws_the_very_picture_and_no_copy_is_made() {
+    let gpu = headless_gpu();
+    for own_frame in [false, true] {
+        let coded = fine_lines_through_a_tap(&gpu, true, own_frame, (W, H), |_| {});
+        let light = fine_lines_through_a_tap(&gpu, false, own_frame, (W, H), |_| {});
+        assert!(!coded.from_the_copy && coded.copies == 0, "own frame {own_frame}");
+        assert_eq!(coded.middle, light.middle, "own frame {own_frame}");
+        // (Main's middle column is an even one: white.)
+        assert!((coded.middle - 1.0).abs() < 0.01, "own frame {own_frame}: {}", coded.middle);
+    }
+    let moved = |pixels: f32| {
+        let gpu = &gpu;
+        move |deck: &mut Deck| {
+            scaled_to(gpu, 1.0)(deck);
+            deck.effects[0].params.set_float("pos_x", pixels / W as f32);
+        }
+    };
+    let whole = fine_lines_through_a_tap(&gpu, true, false, (W, H), moved(2.0));
+    assert!(!whole.from_the_copy && whole.copies == 0, "two pixels along: the very pixels");
+    let half = fine_lines_through_a_tap(&gpu, true, false, (W, H), moved(0.5));
+    assert!(half.from_the_copy && half.copies == 2, "half a pixel along: filtered");
+    let down = |pixels: f32| {
+        let gpu = &gpu;
+        move |deck: &mut Deck| {
+            scaled_to(gpu, 1.0)(deck);
+            deck.effects[0].params.set_float("pos_y", pixels / H as f32);
+        }
+    };
+    let whole = fine_lines_through_a_tap(&gpu, true, false, (W, H), down(3.0));
+    assert!(!whole.from_the_copy && whole.copies == 0, "three pixels down: the very pixels");
+    let half = fine_lines_through_a_tap(&gpu, true, false, (W, H), down(0.5));
+    assert!(half.from_the_copy && half.copies == 2, "half a pixel down: filtered");
+}
+
+/// A tap scaled one way only — half as wide and as high as it was, or as
+/// wide and half as high — is filtered, from the copy, as one scaled both
+/// ways is: across, its fine lines come out the grey half-way between them
+/// as coded. With its two scales set apart and both left at one, it shows
+/// the very pixels and no copy is made. (Every tap tried was scaled both
+/// ways alike: one scaled across only could be taken for not scaled —
+/// drawn as light, its lines thinner and paler — and nothing told.)
+#[test]
+fn a_tap_scaled_one_way_only_is_filtered_from_the_copy() {
+    let gpu = headless_gpu();
+    let one_way = |across: f32, down: f32| {
+        let gpu = &gpu;
+        move |deck: &mut Deck| {
+            scaled_to(gpu, 1.0)(deck);
+            let params = &mut deck.effects[0].params;
+            params.set_bool("scale_mode", true);
+            params.set_float("scale_x", across);
+            params.set_float("scale_y", down);
+        }
+    };
+    let narrow = fine_lines_through_a_tap(&gpu, true, false, (W, H), one_way(0.5, 1.0));
+    assert!(narrow.from_the_copy && narrow.copies == 2, "half as wide: filtered ({} copies)", narrow.copies);
+    assert!((narrow.middle - 0.214).abs() < 0.01, "half as wide: {}", narrow.middle);
+    let low = fine_lines_through_a_tap(&gpu, true, false, (W, H), one_way(1.0, 0.5));
+    assert!(low.from_the_copy && low.copies == 2, "half as high: filtered ({} copies)", low.copies);
+    let as_it_is = fine_lines_through_a_tap(&gpu, true, false, (W, H), one_way(1.0, 1.0));
+    assert!(!as_it_is.from_the_copy && as_it_is.copies == 0, "neither way: the very pixels");
+    assert!((as_it_is.middle - 1.0).abs() < 0.01, "neither way: {}", as_it_is.middle);
+}
+
+/// Only a layer of another input is one that draws an input scaled: a
+/// picture at half its size by its own Transform — or asked as if it showed
+/// an input of another size — is no such layer, and no input's copy is
+/// kept for it. A layer of an input is one at half its size, or of an
+/// input of another size than its frame; at its own size it is not. (The
+/// mixer asks only of layers of inputs; the deck says so itself too, and
+/// nothing told that it did.)
+#[test]
+fn only_a_layer_of_an_input_draws_an_input_scaled() {
+    let gpu = headless_gpu();
+    let modulation = crate::modulation::ModulationEngine::new();
+    let mut own = picture(&gpu, RED);
+    assert!(own.effects.is_empty());
+    scaled_to(&gpu, 0.5)(&mut own);
+    assert!(!own.tap_draws_scaled((W, H), &modulation), "a picture at half its size is no layer of an input");
+    assert!(!own.tap_draws_scaled((2 * W, 2 * H), &modulation), "nor asked as of an input twice the size");
+    let mut tap = Deck::new_from_tap(&gpu, TapSource::Channel("an input".into()), "an input", W, H).expect("a tap");
+    assert!(!tap.tap_draws_scaled((W, H), &modulation), "a layer of an input at its own size: not scaled");
+    assert!(tap.tap_draws_scaled((2 * W, 2 * H), &modulation), "of an input twice the size: scaled");
+    scaled_to(&gpu, 0.5)(&mut tap);
+    assert!(tap.tap_draws_scaled((W, H), &modulation), "at half its size: scaled");
+}
+
+/// Of two layers that show one input, the one at another size draws from
+/// the copy and the one at the input's own size from the picture itself.
+#[test]
+fn of_two_layers_of_an_input_only_the_scaled_one_draws_from_the_copy() {
+    let gpu = headless_gpu();
+    let mut mixer = mixer_with(&gpu, picture(&gpu, RED));
+    let shown = mixer.add_channel(&gpu, W, H).expect("a third input");
+    let its_picture = over_mut(&mut mixer).remove_deck(0).expect("the picture");
+    let uuid = {
+        let channel = mixer.channel_mut(shown).expect("the third input");
+        channel.add_deck(its_picture);
+        channel.uuid().to_string()
+    };
+    let whole = Deck::new_from_tap(&gpu, TapSource::Channel(uuid.clone()), "whole", W, H).expect("a tap");
+    let mut small = Deck::new_from_tap(&gpu, TapSource::Channel(uuid), "small", W, H).expect("a tap");
+    scaled_to(&gpu, 0.5)(&mut small);
+    over_mut(&mut mixer).add_deck(whole);
+    over_mut(&mut mixer).add_deck(small);
+    render(&gpu, &mut mixer);
+    render(&gpu, &mut mixer);
+    let decks = &over(&mixer).decks;
+    assert!(decks[0].deck.external_source_coded_view.is_none(), "at its own size: the picture");
+    assert!(decks[1].deck.external_source_coded_view.is_some(), "smaller: the copy");
+    assert!(decks[0].deck.external_source_view.is_some() && decks[1].deck.external_source_view.is_some());
+}
+
+/// An input that is half solid — its one layer at half strength — shown
+/// smaller keeps its colours' weight too: its fine lines the grey half-way
+/// as coded, half as solid (over black, as a layer of an input draws: half
+/// of 0.214), not a grey worked out of colour and solidity run together.
+#[test]
+fn a_half_solid_input_shown_smaller_is_filtered_by_its_colours() {
+    let gpu = headless_gpu();
+    let lines = image::RgbaImage::from_fn(W, H, |x, _| {
+        let v = if x % 2 == 0 { 255 } else { 0 };
+        image::Rgba([v, v, v, 255])
+    });
+    let lines = Deck::new_from_pixels(&gpu, &lines, "lines".to_string(), "", W, H).expect("a picture");
+    let mut mixer = mixer_with(&gpu, picture(&gpu, RED));
+    let shown = mixer.add_channel(&gpu, W, H).expect("a third input");
+    let _ = over_mut(&mut mixer).remove_deck(0).expect("the picture");
+    let uuid = {
+        let channel = mixer.channel_mut(shown).expect("the third input");
+        channel.add_deck(lines);
+        channel.set_deck_opacity(0, 0.5);
+        channel.uuid().to_string()
+    };
+    let mut tap = Deck::new_from_tap(&gpu, TapSource::Channel(uuid), "the third input", W, H).expect("a tap");
+    scaled_to(&gpu, 0.5)(&mut tap);
+    over_mut(&mut mixer).add_deck(tap);
+    for _ in 0..3 {
+        render(&gpu, &mut mixer);
+    }
+    assert!(over(&mixer).decks[0].deck.external_source_coded_view.is_some());
+    let middle = main_picture(&gpu, &mixer)[(H / 2 * W + W / 2) as usize];
+    assert!((middle[0] - 0.107).abs() < 0.008, "{middle:?}");
+    assert!((middle[1] - 0.107).abs() < 0.008, "{middle:?}");
+}
+
+/// The copy is kept only while a layer shows the input scaled, and made
+/// again only when the input's picture is another: the layer brought back
+/// to its own size, the copy is let go; the picture changed, one more is
+/// made.
+#[test]
+fn an_inputs_copy_as_code_values_is_kept_and_made_only_as_needed() {
+    let gpu = headless_gpu();
+    let mut mixer = mixer_with(&gpu, picture(&gpu, RED));
+    let shown = mixer.add_channel(&gpu, W, H).expect("a third input");
+    let its_picture = over_mut(&mut mixer).remove_deck(0).expect("the picture");
+    let uuid = {
+        let channel = mixer.channel_mut(shown).expect("the third input");
+        channel.add_deck(its_picture);
+        channel.uuid().to_string()
+    };
+    let mut tap = Deck::new_from_tap(&gpu, TapSource::Channel(uuid), "the third input", W, H)
+        .expect("a tap");
+    scaled_to(&gpu, 0.5)(&mut tap);
+    over_mut(&mut mixer).add_deck(tap);
+    let copies = |mixer: &Mixer| mixer.channel(shown).expect("the third input").coded_made;
+    let kept = |mixer: &Mixer| mixer.channel(shown).expect("the third input").coded_view().is_some();
+    for _ in 0..4 {
+        render(&gpu, &mut mixer);
+    }
+    assert!(kept(&mixer) && copies(&mixer) == 2, "kept, made as it came: {}", copies(&mixer));
+    mixer.channel_mut(shown).expect("the third input").decks[0]
+        .deck
+        .replace_picture(&gpu, &plain(GREEN));
+    for _ in 0..3 {
+        render(&gpu, &mut mixer);
+    }
+    assert_eq!(copies(&mixer), 3, "another picture: one more");
+    assert!(green(&main_picture(&gpu, &mixer)) > 100_000, "and it is the one shown");
+    over_mut(&mut mixer).decks[0].deck.effects[0]
+        .params
+        .set_float("scale", 1.0);
+    render(&gpu, &mut mixer);
+    assert!(!kept(&mixer), "shown at its own size: let go");
+    assert!(over(&mixer).decks[0].deck.external_source_coded_view.is_none());
+}
+
+/// An input asked for its copy makes one only where one is wanted of it —
+/// whoever asks: not wanted, it makes none and keeps none; wanted, one,
+/// and no second of the same picture; let go, none again. (The mixer asks
+/// only where one is wanted; the input says so itself too, and nothing
+/// told that it did: every test passed with an input that made a copy —
+/// a picture the size of the show — each time it was asked.)
+#[test]
+fn an_input_makes_a_copy_only_where_one_is_wanted_of_it() {
+    let gpu = headless_gpu();
+    let mut mixer = mixer_with(&gpu, picture(&gpu, RED));
+    render(&gpu, &mut mixer);
+    let copy = crate::renderer::blit::BlitPipeline::new(&gpu.device, gpu.compositing_format).expect("a copy pass");
+    let input = over_mut(&mut mixer);
+    assert!(!input.coded_wanted, "nothing shows it scaled");
+    assert!(!input.copy_as_coded(&gpu, &copy), "not wanted: none drawn");
+    assert_eq!(input.coded_made, 0, "none made");
+    assert!(input.coded_view().is_none(), "none kept");
+    input.want_coded(true);
+    assert!(input.copy_as_coded(&gpu, &copy), "wanted: drawn");
+    assert_eq!(input.coded_made, 1);
+    assert!(input.coded_view().is_some(), "and kept");
+    assert!(!input.copy_as_coded(&gpu, &copy), "of this very picture already");
+    assert_eq!(input.coded_made, 1);
+    input.want_coded(false);
+    assert!(input.coded_view().is_none(), "let go");
+    assert!(!input.copy_as_coded(&gpu, &copy), "not wanted any more: none drawn");
+    assert_eq!(input.coded_made, 1, "none made");
+    assert!(input.coded_view().is_none(), "none kept");
+    assert_eq!(gpu.errors.fault_count(), 0, "no GPU error");
+}
+
+/// An input that shows itself smaller — a loop, each frame the one before
+/// — reads the frame before's picture as light, as ever, and no copy is
+/// kept for it: the copy holds this frame's picture once the input has
+/// drawn, which is not the one such a layer shows.
+#[test]
+fn an_input_showing_itself_smaller_is_filtered_as_light_and_keeps_no_copy() {
+    let gpu = headless_gpu();
+    let mut mixer = mixer_with(&gpu, picture(&gpu, RED));
+    let over_uuid = over(&mixer).uuid().to_string();
+    let mut tap = Deck::new_from_tap(&gpu, TapSource::Channel(over_uuid), "itself", W, H).expect("a tap");
+    scaled_to(&gpu, 0.5)(&mut tap);
+    over_mut(&mut mixer).add_deck(tap);
+    for frame in 0..4 {
+        render(&gpu, &mut mixer);
+        assert!(
+            over(&mixer).decks[1].deck.external_source_coded_view.is_none(),
+            "frame {frame}: the frame before's, as light"
+        );
+        assert!(over(&mixer).decks[1].deck.external_source_view.is_some(), "frame {frame}");
+    }
+    assert!(over(&mixer).coded_view().is_none() && over(&mixer).coded_made == 0, "no copy");
+    assert!(red(&main_picture(&gpu, &mixer)) > 900_000, "and the input is on Main");
+}
+
+/// A layer muted in its input, or at no strength there, keeps the copy of
+/// the input it shows scaled: it may be on Main by itself, or feed a bus,
+/// and is drawn then as it would be shown.
+#[test]
+fn a_layer_muted_in_its_input_keeps_the_copy() {
+    let gpu = headless_gpu();
+    let mut mixer = mixer_with(&gpu, picture(&gpu, RED));
+    let shown = mixer.add_channel(&gpu, W, H).expect("a third input");
+    let its_picture = over_mut(&mut mixer).remove_deck(0).expect("the picture");
+    let uuid = {
+        let channel = mixer.channel_mut(shown).expect("the third input");
+        channel.add_deck(its_picture);
+        channel.uuid().to_string()
+    };
+    let mut tap = Deck::new_from_tap(&gpu, TapSource::Channel(uuid), "the third input", W, H)
+        .expect("a tap");
+    scaled_to(&gpu, 0.5)(&mut tap);
+    over_mut(&mut mixer).add_deck(tap);
+    let kept = |mixer: &Mixer| mixer.channel(shown).expect("the third input").coded_view().is_some();
+    render(&gpu, &mut mixer);
+    assert!(kept(&mixer), "shown: kept");
+    over_mut(&mut mixer).decks[0].mute = true;
+    render(&gpu, &mut mixer);
+    assert!(kept(&mixer), "muted: kept");
+    assert!(over(&mixer).decks[0].deck.external_source_coded_view.is_some(), "and its to draw from");
+    over_mut(&mut mixer).decks[0].mute = false;
+    over_mut(&mut mixer).set_deck_opacity(0, 0.0);
+    render(&gpu, &mut mixer);
+    assert!(kept(&mixer), "at no strength: kept");
+}
+
+/// `NIDA_TAPS_CODED=0` alone has inputs shown scaled filtered as light, as
+/// they were before; said nothing, or anything else, as their code values.
+#[test]
+fn taps_are_filtered_as_coded_unless_told_not_to() {
+    use super::taps_filtered_as_coded_of as of;
+    assert!(of(None));
+    assert!(of(Some("1")));
+    assert!(of(Some("")));
+    assert!(!of(Some("0")));
+    assert!(!of(Some(" 0 ")));
 }

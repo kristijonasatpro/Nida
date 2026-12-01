@@ -36,6 +36,17 @@ float fr_portion(float x, float tail) {
     float f = fract(x);
     return exp(-f / max(tail * 0.45, 1e-3)) + exp(-sq((f - 1.0) / 0.010));
 }
+// The light at a place `along` the way round the window (0–1): a portion
+// of it going round, two going opposite ways, three, all of it breathing,
+// or none.
+float fr_light(int anim, float turn, float t, float tail, float along) {
+    float light = anim == 0 ? fr_portion(turn - along, tail)
+        : anim == 1 ? fr_portion((turn - along) * 2.0, tail * 1.4)
+        : anim == 2 ? fr_portion(turn - along, tail * 0.6) + fr_portion(along + turn + 0.5, tail * 0.6)
+        : anim == 3 ? fr_portion((turn - along) * 3.0, tail)
+        : anim == 4 ? 0.5 + 0.5 * sin(t * 1.3) : 0.0;
+    return clamp(light, 0.0, 1.0);
+}
 """
 HELPERS = HELPERS.replace("// ---- end of helpers", DRAW.strip("\n") + "\n// ---- end of helpers")
 
@@ -45,9 +56,10 @@ layout(set = 0, binding = 2) uniform texture2D inputImage;
 layout(set = 0, binding = 3) uniform texture2D fr_cols;
 layout(set = 0, binding = 4) uniform texture2D fr_rows;
 layout(set = 0, binding = 5) uniform texture2D fr_box;
-layout(set = 0, binding = 6) uniform texture2D frame_art;
+layout(set = 0, binding = 6) uniform texture2D fr_coded;
+layout(set = 0, binding = 7) uniform texture2D frame_art;
 
-layout(set = 0, binding = 7) uniform UserParams {"""
+layout(set = 0, binding = 8) uniform UserParams {"""
 
 # What a frame holds is what shows of the layer's picture: its box, found
 # from the picture's own alpha each time, in three small passes before the
@@ -61,6 +73,13 @@ PASSES = [
     {"TARGET": "fr_cols", "WIDTH": "$WIDTH/2", "HEIGHT": "1", "FLOAT": True},
     {"TARGET": "fr_rows", "WIDTH": "1", "HEIGHT": "$HEIGHT/2", "FLOAT": True},
     {"TARGET": "fr_box", "WIDTH": "1", "HEIGHT": "1", "FLOAT": True},
+    # The layer's picture as its code values, the layer's size: what the
+    # last pass filters where it draws the picture at another size (see
+    # scaled_picture.glsl). Nida's own to make, not the shader's
+    # (CODED_INPUT), and not made at all while the frame draws the picture
+    # as it is: not inside the frame, in a window the layer's size and
+    # shape (SKIPPED_AT).
+    {"TARGET": "fr_coded", "CODED_INPUT": True, "SKIPPED_AT": {"inside": 0, "window": 1.0, "shape": 0}},
     {},
 ]
 BOX = """
@@ -217,11 +236,20 @@ BODY = """
     vec2 room = inside != 0u ? hs - inset : hs;
     float scale = fill != 0u ? max(room.x / (0.5 * aspect), room.y / 0.5) : min(room.x / (0.5 * aspect), room.y / 0.5);
     vec2 at = q / (max(scale, 1e-4) * vec2(aspect, 1.0)) + 0.5;
-    vec4 pic = texture(sampler2D(inputImage, texSampler), kept_lo + clamp(at, 0.0, 1.0) * kept_size);
-    // Nothing of it beyond its own edges (half a pixel soft).
+    // Fitted at another size than it is, it is drawn with a filter that
+    // keeps it sharp (see `sp_picture`), not one sample.
+    vec2 pic_covers = vec2(textureSize(sampler2D(inputImage, texSampler), 0)) / (max(scale, 1e-4) * max(RENDERSIZE, vec2(1.0)));
+    // Nothing of it beyond its own edges (half a pixel soft) — and there
+    // one sample does: the filter's several are for what is seen.
     vec2 texel = 0.5 / max(RENDERSIZE * kept_size, vec2(1.0));
     vec2 in_pic = clamp((0.5 - abs(at - 0.5)) / texel + 0.5, 0.0, 1.0);
     float within = in_pic.x * in_pic.y;
+    vec4 pic;
+    if (within > 0.0) {
+        pic = sp_picture(kept_lo + clamp(at, 0.0, 1.0) * kept_size, pic_covers);
+    } else {
+        pic = textureLod(sampler2D(inputImage, texSampler), kept_lo + clamp(at, 0.0, 1.0) * kept_size, 0.0);
+    }
     vec2 from_open = abs(q) - (hs - inset);
     if (max(from_open.x, from_open.y) < -REACH * unit) {
         fragColor = vec4(pic.rgb * within, mix(1.0, pic.a, within));
@@ -245,6 +273,9 @@ BODY = """
         : yl > 1.0 - ky ? 1.0 - (1.0 - yl) / thick
         : mix(ay, 1.0 - ay, (yl - ky) / max(1.0 - 2.0 * ky, 1e-5));
     vec4 art = textureLod(sampler2D(frame_art, texSampler), clamp(vec2(ua, va), 0.0, 1.0), 0.0);
+    // (How see-through it is there — its glow is faint, under six tenths
+    // there everywhere; its metal's soft edges are over seven.)
+    float faint = 1.0 - smoothstep(0.55, 0.70, art.a);
     // Nothing of the art or the picture outside the window's box. Inside
     // it, where the picture does not reach (its shape another than the
     // window's), the frame is backed with black, as a screen is.
@@ -257,24 +288,17 @@ BODY = """
     // Seconds, at Speed 1; how far round the window a point is (0–1,
     // clockwise from the top left).
     float t = PHASE_TIME_0 * 10.0;
+    // (By each of the window's sides — top, right, bottom, left — and by
+    // the nearest of them.)
     vec2 edge = abs(q) - hs;
-    float ul;
-    if (edge.x > edge.y) {
-        ul = q.x > 0.0 ? 2.0 * hs.x + (q.y + hs.y) : 4.0 * hs.x + 2.0 * hs.y + (hs.y - q.y);
-    } else {
-        ul = q.y < 0.0 ? q.x + hs.x : 2.0 * hs.x + 2.0 * hs.y + (hs.x - q.x);
-    }
-    float along = ul / (4.0 * (hs.x + hs.y));
-    // The light: a portion of it going round, two going opposite ways,
-    // three, all of it breathing, or none.
+    float way_round = 4.0 * (hs.x + hs.y);
+    vec4 by = vec4(q.x + hs.x, 2.0 * hs.x + (q.y + hs.y), 2.0 * hs.x + 2.0 * hs.y + (hs.x - q.x),
+        4.0 * hs.x + 2.0 * hs.y + (hs.y - q.y)) / way_round;
+    float along = edge.x > edge.y ? (q.x > 0.0 ? by.y : by.w) : (q.y < 0.0 ? by.x : by.z);
+    // The light there.
     float tail = mix(0.04, 0.55, light_size);
     float turn = t * 0.085;
-    float light = anim == 0 ? fr_portion(turn - along, tail)
-        : anim == 1 ? fr_portion((turn - along) * 2.0, tail * 1.4)
-        : anim == 2 ? fr_portion(turn - along, tail * 0.6) + fr_portion(along + turn + 0.5, tail * 0.6)
-        : anim == 3 ? fr_portion((turn - along) * 3.0, tail)
-        : anim == 4 ? 0.5 + 0.5 * sin(t * 1.3) : 0.0;
-    light = clamp(light, 0.0, 1.0);
+    float light = fr_light(anim, turn, t, tail, along);
     vec3 lc = light_colour.rgb;
     // The art's own lights are what is bright and coloured in it. Frame
     // colour (it starts as the colour they were drawn in) is the colour
@@ -283,6 +307,9 @@ BODY = """
     float mx = max(c.r, max(c.g, c.b));
     float mn = min(c.r, min(c.g, c.b));
     float emis = smoothstep(0.25, 0.60, mx) * smoothstep(0.10, 0.30, mx - mn);
+    // Its glow: what of the art is faint and coloured, bright or dim. (Its
+    // soft shadows are grey.)
+    float its_glow = faint * smoothstep(0.2, 0.5, (mx - mn) / max(mx, 0.02));
     float fmax = max(frame_colour.r, max(frame_colour.g, frame_colour.b));
     c = vec3(mn) + (mx - mn) * frame_colour.rgb / max(fmax, 0.02);
     float solid = step(0.999, art.a);
@@ -291,11 +318,25 @@ BODY = """
     float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
     c = mix(c, mix(lc, vec3(1.0), 0.3) * (0.8 + 0.6 * mx), emis * light * 0.85);
     c += lc * light * (0.05 + 0.9 * lum) * 0.55 * (1.0 - emis) * solid;
-    float into = max(-max(from_open.x, from_open.y), 0.0) / unit;
-    vec3 spill = lc * light * mix(0.0, 0.55, glow) * exp(-into / 0.030) * step(max(from_open.x, from_open.y), 0.0);
+    // It glows in from each of the opening's four sides, by the light
+    // going by on that side: at a corner from two, the one going over into
+    // the other; in a narrow opening from both sides. (By the nearest
+    // side's light alone it had an edge along a corner's diagonal while
+    // the light's head went by — a wedge of haze over the picture, there
+    // whenever Glow was up.)
+    vec2 opening = hs - inset;
+    vec4 into = max(vec4(opening.y + q.y, opening.x - q.x, opening.y - q.y, opening.x + q.x), 0.0) / unit;
+    vec4 lit = vec4(fr_light(anim, turn, t, tail, by.x), fr_light(anim, turn, t, tail, by.y),
+        fr_light(anim, turn, t, tail, by.z), fr_light(anim, turn, t, tail, by.w)) * exp(-into / 0.030);
+    float glows_in = 1.0 - (1.0 - lit.x) * (1.0 - lit.y) * (1.0 - lit.z) * (1.0 - lit.w);
+    vec3 spill = lc * glows_in * mix(0.0, 0.55, glow) * step(max(from_open.x, from_open.y), 0.0);
     pic.rgb += spill * step(0.001, pic.a);
     // The art's own glow in the window (its see-through part) breathes a little.
     art.a = clamp(art.a * (1.0 + (1.0 - solid) * emis * (0.5 * light + 0.12 * sin(t * 0.9)) * mix(0.3, 1.0, glow)), 0.0, 1.0);
+    // Glow is how much of that glow there is: all of it from a half up,
+    // none at 0 — it was there whatever Glow said, a haze over the
+    // picture's corners that no setting took away.
+    art.a *= mix(1.0, min(glow * 2.0, 1.0), its_glow);
     // A light passes over the metal now and then.
     float sweep = exp(-sq((q.x * 0.75 + q.y * 0.66 - mix(-1.6, 1.6, fract(t * 0.05))) * 6.0));
     c += vec3(0.9, 0.95, 1.0) * sweep * mix(0.1, 0.5, glow) * (0.06 + lum) * (1.0 - emis) * solid;
@@ -340,6 +381,12 @@ def art_frame(name, description, box, art_aspect, lights, keep=0.52, keepv=0.30,
     assert "frame_art" in uniforms
     src += uniforms
     src += HELPERS
+    if USE_BOX:
+        # How a frame draws its picture where it shows at another size than
+        # it is: the lines every frame has for it, word for word.
+        src += "\n" + (HERE / "scaled_picture.glsl").read_text()
+    else:
+        src += "\nvec4 sp_picture(vec2 at, vec2 covers) {\n    return textureLod(sampler2D(inputImage, texSampler), at, 0.0);\n}\n"
     body = (BODY.replace("BOX", ", ".join(f"{v:.4f}" for v in box)).replace("ART_ASPECT", f"{art_aspect:.5f}")
             .replace("KEEPV", f"{keepv:.3f}").replace("KEEP", f"{keep:.3f}").replace("REACH", f"{reach:.3f}"))
     src += "\nvoid main() {" + KEEP_ALIVE.replace("KEEP_PARAMS", keep_alive) + (BOX if USE_BOX else BOX_FROM_CROP) + body + "}\n"

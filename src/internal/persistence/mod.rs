@@ -6,6 +6,7 @@
 //! - `midi.json`  — MIDI controller mappings (device-name-keyed)
 //! - `presets/`   — saved deck and channel presets
 
+pub mod backups;
 pub mod presets;
 pub mod writer;
 
@@ -610,16 +611,29 @@ pub fn snapshot_scene(
                                 colour: slot.deck.camera_colour,
                                 profile: slot.deck.camera_profile.clone(),
                                 lowest_latency: slot.deck.camera_lowest_latency,
+                                scaling_mode: slot.deck.scaling_mode().unwrap_or_default(),
                             }
                         }
+                        // An NDI source, a stream and a page are saved by
+                        // the address the layer was made with, not by what
+                        // it is called now: a preset saved or loaded names
+                        // the layer after itself, and saved by that name
+                        // the input was looked for under it when the show
+                        // was next opened — and never found. (A Syphon
+                        // server still goes by its layer's name: its late
+                        // binding and its guard against a second layer of
+                        // one server do too.)
                         "ndi" => {
                             // Store the NDI source name (strip the 📡 prefix we add)
                             let name = slot
                                 .deck
-                                .source_name()
+                                .made_as()
                                 .trim_start_matches("📡 ")
                                 .to_string();
-                            SourceConfig::Ndi { name }
+                            SourceConfig::Ndi {
+                                name,
+                                scaling_mode: slot.deck.scaling_mode().unwrap_or_default(),
+                            }
                         }
                         "syphon" => {
                             // Store the Syphon server name (strip the 🔗 prefix we add)
@@ -628,51 +642,83 @@ pub fn snapshot_scene(
                                 .source_name()
                                 .trim_start_matches("🔗 ")
                                 .to_string();
-                            SourceConfig::Syphon { name }
+                            SourceConfig::Syphon {
+                                name,
+                                scaling_mode: slot.deck.scaling_mode().unwrap_or_default(),
+                            }
                         }
                         "srt" => {
                             let url = slot
                                 .deck
-                                .source_name()
+                                .made_as()
                                 .trim_start_matches("📺 ")
                                 .to_string();
-                            let mode = "caller".to_string();
-                            SourceConfig::Srt { url, mode }
+                            // As its receiver takes the stream: said by
+                            // the input, the address does not. Written
+                            // "caller" for every one, an input that
+                            // listened was made again as one that calls —
+                            // by a show opened, an undo, a preset, a copy —
+                            // and received nothing.
+                            let mode = if slot.deck.listens() {
+                                "listener"
+                            } else {
+                                "caller"
+                            };
+                            SourceConfig::Srt {
+                                url,
+                                mode: mode.to_string(),
+                                scaling_mode: slot.deck.scaling_mode().unwrap_or_default(),
+                            }
                         }
                         "hls" => {
                             let url = slot
                                 .deck
-                                .source_name()
+                                .made_as()
                                 .trim_start_matches("📡 ")
                                 .to_string();
-                            SourceConfig::Hls { url }
+                            SourceConfig::Hls {
+                                url,
+                                scaling_mode: slot.deck.scaling_mode().unwrap_or_default(),
+                            }
                         }
                         "dash" => {
                             let url = slot
                                 .deck
-                                .source_name()
+                                .made_as()
                                 .trim_start_matches("📡 ")
                                 .to_string();
-                            SourceConfig::Dash { url }
+                            SourceConfig::Dash {
+                                url,
+                                scaling_mode: slot.deck.scaling_mode().unwrap_or_default(),
+                            }
                         }
                         "rtmp" => {
                             let url = slot
                                 .deck
-                                .source_name()
+                                .made_as()
                                 .trim_start_matches("📺 ")
                                 .to_string();
+                            let mode = if slot.deck.listens() {
+                                "listen"
+                            } else {
+                                "pull"
+                            };
                             SourceConfig::Rtmp {
                                 url,
-                                mode: "pull".to_string(),
+                                mode: mode.to_string(),
+                                scaling_mode: slot.deck.scaling_mode().unwrap_or_default(),
                             }
                         }
                         "html" => {
                             let url = slot
                                 .deck
-                                .source_name()
+                                .made_as()
                                 .trim_start_matches("🌐 ")
                                 .to_string();
-                            SourceConfig::Html { url }
+                            SourceConfig::Html {
+                                url,
+                                scaling_mode: slot.deck.scaling_mode().unwrap_or_default(),
+                            }
                         }
                         "depth_sensor" => {
                             // Store the sensor's name, not the layer's label
@@ -1352,7 +1398,7 @@ pub fn restore_scene(
             // once the named server appears (see VardaApp::reconcile_syphon).
             // This replaces the old hard-fail stub that dropped the channel to a
             // black_hole placeholder and spammed "restoration not yet implemented".
-            if let SourceConfig::Syphon { name } = &deck_config.source {
+            if let SourceConfig::Syphon { name, .. } = &deck_config.source {
                 #[cfg(target_os = "macos")]
                 {
                     log::info!(
@@ -1440,7 +1486,9 @@ pub fn restore_scene(
         .collect();
     for slot in mixer.channels_mut().iter_mut().flat_map(|ch| &mut ch.decks) {
         if let Some(tap) = &slot.deck.tap {
-            let name = format!("🔁 {}", tap.source.label(&labels));
+            // (A bus is the app's, not the scene's: a layer showing one is
+            // named after it at the first frame — `Mixer::prepare_taps`.)
+            let name = format!("🔁 {}", tap.source.label(&labels, &[]));
             slot.deck.set_source_name(name);
         }
     }
@@ -1831,6 +1879,7 @@ pub(crate) fn restore_deck(
             colour,
             profile,
             lowest_latency,
+            ..
         } => {
             // Found by its device's unique ID, or else by name. One not
             // plugged in, or not allowed yet, is kept as a black deck that
@@ -2029,7 +2078,7 @@ pub(crate) fn restore_deck(
             // fail. A source that no longer exists simply renders black until
             // the channel returns. See spec/program-tap.md.
             let tap_source = crate::deck::TapSource::from(source);
-            let label = tap_source.label(&[]);
+            let label = tap_source.label(&[], &[]);
             let mut deck =
                 Deck::new_from_tap(context, tap_source, &label, render_width, render_height)?;
             deck.set_scaling_mode(*scaling_mode);
@@ -2105,7 +2154,7 @@ pub(crate) fn restore_deck(
             }
             deck
         }
-        SourceConfig::Ndi { name } => match ndi_manager.start_receive(name, &context.device) {
+        SourceConfig::Ndi { name, .. } => match ndi_manager.start_receive(name, &context.device) {
             Some(receiver_idx) => {
                 let (src_w, src_h) = ndi_manager
                     .receiver_dimensions(receiver_idx)
@@ -2126,7 +2175,7 @@ pub(crate) fn restore_deck(
                 ));
             }
         },
-        SourceConfig::Syphon { name } => {
+        SourceConfig::Syphon { name, .. } => {
             // Syphon sources are resolved at runtime — skip if not on macOS
             log::warn!(
                 "Syphon source '{name}' restoration not yet implemented (needs SyphonManager)"
@@ -2135,7 +2184,7 @@ pub(crate) fn restore_deck(
                 "Syphon source '{name}' not available for restore"
             ));
         }
-        SourceConfig::Srt { url, mode } => {
+        SourceConfig::Srt { url, mode, .. } => {
             let srt_mode = match mode.as_str() {
                 "listener" => crate::stream::SrtMode::Listener,
                 "caller" => crate::stream::SrtMode::Caller,
@@ -2158,6 +2207,7 @@ pub(crate) fn restore_deck(
                         render_width,
                         render_height,
                     )?
+                    .listening(stream_manager.receiver_listens(receiver_idx))
                 }
                 None => {
                     return Err(anyhow::anyhow!(
@@ -2166,7 +2216,7 @@ pub(crate) fn restore_deck(
                 }
             }
         }
-        SourceConfig::Hls { url } => {
+        SourceConfig::Hls { url, .. } => {
             match stream_manager.start_receive(
                 url,
                 crate::stream::StreamProtocol::Hls,
@@ -2193,7 +2243,7 @@ pub(crate) fn restore_deck(
                 }
             }
         }
-        SourceConfig::Dash { url } => {
+        SourceConfig::Dash { url, .. } => {
             match stream_manager.start_receive(
                 url,
                 crate::stream::StreamProtocol::Dash,
@@ -2220,7 +2270,7 @@ pub(crate) fn restore_deck(
                 }
             }
         }
-        SourceConfig::Rtmp { url, mode } => {
+        SourceConfig::Rtmp { url, mode, .. } => {
             let rtmp_mode = match mode.as_str() {
                 "listen" | "Listen" => crate::stream::RtmpMode::Listen,
                 _ => crate::stream::RtmpMode::Pull,
@@ -2239,6 +2289,7 @@ pub(crate) fn restore_deck(
                         render_width,
                         render_height,
                     )?
+                    .listening(stream_manager.receiver_listens(receiver_idx))
                 }
                 None => {
                     return Err(anyhow::anyhow!(
@@ -2247,7 +2298,7 @@ pub(crate) fn restore_deck(
                 }
             }
         }
-        SourceConfig::Html { url } => {
+        SourceConfig::Html { url, .. } => {
             match html_manager.start_render(url, render_width, render_height, &context.device) {
                 Some(instance_idx) => {
                     let (src_w, src_h) = html_manager
@@ -2313,9 +2364,29 @@ pub(crate) fn restore_deck(
         }
     };
 
+    // A live source's picture is fitted as saved. (A clip's, a picture's
+    // and the others' modes are set above, where each is made.)
+    if let Some(mode) = config.source.live_scaling_mode() {
+        deck.set_scaling_mode(mode);
+    }
+
     // Restore UUID from config
     if !config.uuid.is_empty() {
         deck.set_uuid(config.uuid.clone());
+    }
+    // A layer made by its source's address is called after it; one saved
+    // under another name — a preset's — is called that again.
+    let made_by_address = matches!(
+        &config.source,
+        SourceConfig::Ndi { .. }
+            | SourceConfig::Srt { .. }
+            | SourceConfig::Hls { .. }
+            | SourceConfig::Dash { .. }
+            | SourceConfig::Rtmp { .. }
+            | SourceConfig::Html { .. }
+    );
+    if made_by_address && deck.offline().is_none() && !config.name.is_empty() {
+        deck.set_source_name(label_now(&config.name));
     }
 
     // Restore effects
@@ -2351,6 +2422,7 @@ pub(crate) fn restore_effect(
         .mask
         .clone()
         .and_then(crate::engine::value::mask::EffectMask::sanitized);
+    effect.carried.clone_from(&config.carried);
     let mut params = config.params.clone();
     if effect.shader.name() == "transform" {
         migrate_legacy_transform(&mut params);
@@ -2434,6 +2506,7 @@ pub(crate) fn offline_effect(
     effect.set_uuid(config.uuid.clone());
     effect.enabled = config.enabled;
     effect.mask.clone_from(&config.mask);
+    effect.carried.clone_from(&config.carried);
     effect.params.values.clone_from(&config.params);
     effect.keep_show_path(config.path.clone());
     effect.set_offline(format!("{why:#}"));
@@ -2546,19 +2619,17 @@ pub(crate) fn source_configs_match(deck: &Deck, config: &SourceConfig) -> bool {
         ("camera", SourceConfig::Camera { name, .. }) => {
             deck.source_name().trim_start_matches("📹 ") == name
         }
-        ("ndi", SourceConfig::Ndi { name }) => deck.source_name().trim_start_matches("📡 ") == name,
-        ("syphon", SourceConfig::Syphon { name }) => {
+        // By the address it was made with, as it is saved (see
+        // `snapshot_scene`): a layer renamed since is the same source still.
+        ("ndi", SourceConfig::Ndi { name, .. }) => deck.made_as().trim_start_matches("📡 ") == name,
+        ("syphon", SourceConfig::Syphon { name, .. }) => {
             deck.source_name().trim_start_matches("🔗 ") == name
         }
-        ("srt", SourceConfig::Srt { url, .. }) => {
-            deck.source_name().trim_start_matches("📺 ") == url
-        }
-        ("hls", SourceConfig::Hls { url }) => deck.source_name().trim_start_matches("📡 ") == url,
-        ("dash", SourceConfig::Dash { url }) => deck.source_name().trim_start_matches("📡 ") == url,
-        ("rtmp", SourceConfig::Rtmp { url, .. }) => {
-            deck.source_name().trim_start_matches("📺 ") == url
-        }
-        ("html", SourceConfig::Html { url }) => deck.source_name().trim_start_matches("🌐 ") == url,
+        ("srt", SourceConfig::Srt { url, .. }) => deck.made_as().trim_start_matches("📺 ") == url,
+        ("hls", SourceConfig::Hls { url, .. }) => deck.made_as().trim_start_matches("📡 ") == url,
+        ("dash", SourceConfig::Dash { url, .. }) => deck.made_as().trim_start_matches("📡 ") == url,
+        ("rtmp", SourceConfig::Rtmp { url, .. }) => deck.made_as().trim_start_matches("📺 ") == url,
+        ("html", SourceConfig::Html { url, .. }) => deck.made_as().trim_start_matches("🌐 ") == url,
         ("depth_sensor", SourceConfig::DepthSensor { name, .. }) => {
             sensor_of(deck.source_name()) == name
         }
@@ -2734,6 +2805,7 @@ mod tests {
             enabled: true,
             params: HashMap::new(),
             mask: None,
+            carried: std::collections::BTreeSet::new(),
         };
         let effect = restore_effect(
             &cfg,
@@ -2820,11 +2892,15 @@ mod tests {
                 colour: crate::engine::value::camera::CameraColour::default(),
                 profile: crate::engine::value::camera::CameraProfile::Normal,
                 lowest_latency: false,
+                scaling_mode: crate::deck::ScalingMode::default(),
             }
         ));
         assert!(!source_configs_match(
             &deck,
-            &SourceConfig::Ndi { name: "src".into() }
+            &SourceConfig::Ndi {
+                name: "src".into(),
+                scaling_mode: crate::deck::ScalingMode::default(),
+            }
         ));
     }
 
@@ -2867,6 +2943,55 @@ mod tests {
         assert_eq!(deck.camera_id(), Some(2));
     }
 
+    /// A live source's layer — a camera's, an NDI or Syphon source's, a
+    /// stream's, a page's — is saved with how its picture is fitted to the
+    /// frame. (None was: a camera's layer set to Fit came back as Fill each
+    /// time its show was opened.)
+    #[test]
+    fn a_live_sources_layer_is_saved_with_how_its_picture_is_fitted() {
+        use crate::deck::{Deck, ScalingMode};
+        let gpu = headless_gpu();
+        let mut mixer = Mixer::new(&gpu, 64, 64).unwrap();
+        mixer.channels_mut().clear();
+        let mut ch = crate::channel::Channel::new("Live".into(), &gpu, 64, 64).unwrap();
+        // No camera, receiver or page is opened: each layer is only named
+        // after one.
+        let layers = vec![
+            ("Camera", Deck::new_from_camera(&gpu, 1, "USB Capture HDMI", 1920, 1200, 64, 64)),
+            ("Ndi", Deck::new_from_ndi(&gpu, 0, "STUDIO (Speaker)", 1920, 1080, 64, 64)),
+            ("Syphon", Deck::new_from_syphon(&gpu, 0, "Simple Server", 1920, 1080, 64, 64)),
+            ("Srt", Deck::new_from_srt(&gpu, 0, "srt://venue:9000", 1920, 1080, 64, 64)),
+            ("Hls", Deck::new_from_hls(&gpu, 0, "https://cdn.example.com/a.m3u8", 1920, 1080, 64, 64)),
+            ("Dash", Deck::new_from_dash(&gpu, 1, "https://cdn.example.com/a.mpd", 1920, 1080, 64, 64)),
+            ("Rtmp", Deck::new_from_rtmp(&gpu, 2, "rtmp://live.example.com/app/a", 1920, 1080, 64, 64)),
+            ("Html", Deck::new_from_html(&gpu, 0, "https://example.com/page.html", 1920, 1080, 64, 64)),
+        ];
+        let modes = [ScalingMode::Fit, ScalingMode::Stretch, ScalingMode::Center];
+        let mut set = Vec::new();
+        for (at, (kind, deck)) in layers.into_iter().enumerate() {
+            let mut deck = deck.unwrap();
+            assert_eq!(deck.scaling_mode(), Some(ScalingMode::Fill), "{kind} starts as Fill");
+            deck.set_scaling_mode(modes[at % modes.len()]);
+            set.push((kind.to_string(), Some(modes[at % modes.len()])));
+            ch.add_deck(deck);
+        }
+        mixer.channels_mut().push(ch);
+
+        let config = snapshot_scene(&mixer, None, 64, 64);
+        let saved: Vec<(String, Option<ScalingMode>)> = config.channels[0]
+            .decks
+            .iter()
+            .map(|layer| {
+                let kind = serde_json::to_value(&layer.source).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                (kind, layer.source.live_scaling_mode())
+            })
+            .collect();
+        assert_eq!(saved, set);
+    }
+
     #[test]
     fn a_camera_is_saved_with_the_format_chosen_for_it() {
         let gpu = headless_gpu();
@@ -2903,6 +3028,7 @@ mod tests {
                 colour: saved_colour,
                 profile: saved_profile,
                 lowest_latency,
+                ..
             } => {
                 assert!(*lowest_latency, "and its lowest latency");
                 assert_eq!(name, "Blackmagic Design");
@@ -2929,6 +3055,7 @@ mod tests {
             enabled: true,
             params: HashMap::new(),
             mask: None,
+            carried: std::collections::BTreeSet::new(),
         };
         // Should fail (file doesn't exist) but shouldn't be a compile error
         assert!(restore_effect(
@@ -2964,6 +3091,7 @@ mod tests {
             enabled: false,
             params: legacy(&[("crop_left", 0.25)]),
             mask: None,
+            carried: std::collections::BTreeSet::new(),
         };
         let effect = restore_effect(
             &cfg,

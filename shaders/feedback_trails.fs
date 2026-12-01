@@ -48,6 +48,14 @@ void main() {
     // Keep all uniforms alive
     float _k = (audio_level+audio_bass+audio_mid+audio_treble+audio_bpm+audio_beat_phase
                +TIMEDELTA+float(FRAMEINDEX)+DATE.x+DATE.y+DATE.z+DATE.w) * 1e-7;
+    // Kept in a branch never taken, so that none is stripped from the block
+    // the engine fills by position — and nowhere in the picture: added to
+    // it, however small its share, the frame count and the time of day made
+    // the picture brighter by the hour.
+    if (uv.x < -1.0) {
+        fragColor = vec4(_k);
+        return;
+    }
 
     vec4 cur = texture(sampler2D(inputImage, samp), uv);
 
@@ -77,12 +85,12 @@ void main() {
         // Where static: just let old trails keep fading.
         vec3 result = mix(oldTrail, cur.rgb, motion);
 
-        fragColor = vec4(result + _k, 1.0);
+        fragColor = vec4(result, 1.0);
     }
 
     // ── Pass 1: write prevFrame (store clean current for next frame) ─
     else if (PASSINDEX == 1) {
-        fragColor = vec4(cur.rgb + _k, 1.0);
+        fragColor = vec4(cur.rgb, 1.0);
     }
 
     // ── Final pass: composite to screen ─────────────────────────────
@@ -95,6 +103,6 @@ void main() {
         // Screen blend: bright trails glow, dark areas stay clean.
         vec3 out_color = 1.0 - (1.0 - cur.rgb) * (1.0 - trail * 0.6);
 
-        fragColor = vec4(out_color + _k, 1.0);
+        fragColor = vec4(out_color, 1.0);
     }
 }

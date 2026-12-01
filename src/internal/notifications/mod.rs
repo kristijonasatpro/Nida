@@ -118,6 +118,19 @@ impl NotificationSystem {
         self.notify(NotificationLevel::Error, message);
     }
 
+    /// A warning, unless the same words are still up: what is said again
+    /// and again while it is being read — a button pressed over and over —
+    /// must not fill the notices and push the others out. Returns whether
+    /// it was said.
+    pub fn warn_unless_up(&mut self, message: impl Into<String>) -> bool {
+        let message = message.into();
+        if self.active.iter().any(|n| n.message == message) {
+            return false;
+        }
+        self.warn(message);
+        true
+    }
+
     /// Emit a notification at most once per unique `key` for the lifetime of the
     /// system. Returns true if the notification was emitted (first time for the
     /// key), false if it was deduplicated.
@@ -215,6 +228,25 @@ mod tests {
         ns.warn("Warning");
         ns.error("Error");
         assert_eq!(ns.visible().len(), 3);
+    }
+
+    /// The same warning is not said again while it is still up — and is,
+    /// once it has gone; other words are their own.
+    #[test]
+    fn a_warning_still_up_is_not_said_again() {
+        let mut ns = NotificationSystem::new();
+        assert!(ns.warn_unless_up("kept"));
+        for _ in 0..6 {
+            assert!(!ns.warn_unless_up("kept"));
+        }
+        assert_eq!(ns.visible().len(), 1);
+        assert!(ns.warn_unless_up("another"));
+        assert_eq!(ns.visible().len(), 2);
+        let ids: Vec<u64> = ns.visible().iter().map(|n| n.id).collect();
+        for id in ids {
+            ns.dismiss(id);
+        }
+        assert!(ns.warn_unless_up("kept"), "gone, it is said again");
     }
 
     #[test]

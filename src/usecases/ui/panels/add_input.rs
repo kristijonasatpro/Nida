@@ -2020,6 +2020,7 @@ mod tests {
         shows_a.channels[1].decks[0].tap = Some(crate::usecases::ui::TapUI {
             kind: "channel".into(),
             channel_uuid: Some(a.clone()),
+            bus_uuid: None,
             label: a_name.clone(),
             bound: true,
         });

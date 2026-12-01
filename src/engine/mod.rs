@@ -667,6 +667,13 @@ pub enum EngineCommand {
     SetStopFade {
         secs: f32,
     },
+    /// Whether sound that comes with a live input — an NDI source's, a
+    /// stream's, a camera's own — starts off and without Audio Auto (`off`),
+    /// the operator's to switch on, or with Audio Auto as a clip's does.
+    /// Saved with the show; strips there already keep their settings.
+    SetLiveSoundStartsOff {
+        off: bool,
+    },
     /// Show one item of a playlist now — with its transition while playing,
     /// at once while stopped — and play on from it.
     ShowPlaylistItem {
@@ -1976,6 +1983,24 @@ pub enum EngineCommand {
     /// JSON file beside the log. Answers with the file's path.
     TracePresents {
         secs: f32,
+    },
+
+    // ── Stills ─────────────────────────────────────────────────
+    /// Save a picture of the show as a JPEG in Downloads — the camera
+    /// button under Preview and under Program. `channel_uuid`: the channel
+    /// whose picture, as Preview shows it (named "Nida Preview <date>
+    /// <time>.jpg"); none: Main's ("Nida Main …"). At the show's size, of the
+    /// frame drawn next after the asking — a channel's as it was last drawn,
+    /// which for one nothing shows may be long ago; never over a file that
+    /// is there.
+    /// The answer says only that it was taken: the file is written by a
+    /// thread of its own, which says in a notice and in the log where it is,
+    /// or why there is none. (Started with `NIDA_STILLS_FOLDER` set to a
+    /// whole path, Nida saves them there instead: for checks on a Mac nobody
+    /// sits at, where macOS would ask about Downloads.)
+    SaveStill {
+        #[serde(default)]
+        channel_uuid: Option<String>,
     },
 
     // ── Presets ────────────────────────────────────────────────

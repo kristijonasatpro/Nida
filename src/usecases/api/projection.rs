@@ -336,6 +336,7 @@ pub(crate) mod tests {
             midi: MidiSnapshot {
                 devices: vec![],
                 mappings: vec![],
+                waiting: vec![],
                 learn_active: false,
                 learn_target: None,
             },
