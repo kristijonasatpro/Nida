@@ -21,7 +21,7 @@ lower third over it, say. It offers the same kinds, all but **Audio Input**.
 | **Camera** | Cameras and capture cards, with their **Format** and **Audio** — below |
 | **NDI** | NDI sources on the network — below |
 | **Desktop Capture** | A whole display or one window, at a frame rate, with or without the mouse pointer |
-| **Stream / SRT** | An SRT stream (**Listen** for the sender to call in, or **Call** out to it), an RTMP stream (**Listen** for OBS or an encoder to push to this computer, or **Pull** from a server), or an HLS address |
+| **Stream / SRT** | An SRT stream (**Listen** for the sender to call in, or **Call** out to it), an RTMP stream (**Listen** for OBS or an encoder to push to this computer, or **Pull** from a server), a camera's own RTSP stream, or an HLS address. A camera's `rtsp://` address or a web address typed under SRT or RTMP is added as what it is, and the tab says so under the address; an SRT address under RTMP (or an RTMP one under SRT) is sent to its own tab |
 | **Web Browser** | A web page by its address (in builds with the web engine) |
 | **Colour** | A solid colour. **Pick** beside it, then a click anywhere on the screen — a picture in Nida too — takes that colour (Esc cancels; macOS). A colour layer's colour can be changed later in its **Source** tab |
 | **Generator** | A generator from the shader library, found by typing part of its name |
@@ -242,6 +242,18 @@ The log says once, per camera opened, what it sends and how it is read
 (`Camera '…' frames: '420v' 1920×1080, matrix Bt601 (tagged ITU_R_601_4),
 read as limited range`). The same is `{"SetCameraColour": {"deck_uuid":
 "…", "colour": {"range": "full", "matrix": "bt709"}}}` to `POST /api/command`.
+
+**Ten bits** (a Blackmagic input — UltraStudio, DeckLink): takes the input in
+at ten bits a channel, 4:2:2 ('v210'), and keeps them into the show — its
+picture is made on the GPU, in light, at 16 bits — where it is otherwise
+taken in at eight. For a key or a grade on a camera that sends ten bits.
+Turning it reopens the input (a moment of black). Off as Nida comes, and an
+input it is off for is taken in exactly as before. Where the box does not
+give ten bits at the format coming in, eight are taken. A **picture
+profile** (Log, LUT) is not applied to a ten-bit picture; RGB coming in is
+taken at eight bits. `GET /api/state` shows it in the input's
+`camera_colour.ten_bit`; by the API it is set with the range and matrix
+(`SetCameraColour`).
 
 A camera set to a log or HLG picture sends a flat, grey image that keeps its
 highlights for grading; **Camera picture** → **Picture profile** turns it into

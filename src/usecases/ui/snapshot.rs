@@ -138,6 +138,7 @@ pub(crate) fn build_ui_data(
                         camera_profile: d.camera_profile.clone(),
                         camera_lowest_latency: d.camera_lowest_latency,
                         camera_signal: d.camera_signal.clone(),
+                        stream: d.stream.clone(),
                         camera_id: d.camera_id,
                         camera_mode: d.camera_mode,
                         is_html_interactive: d.is_html_interactive,
@@ -321,6 +322,7 @@ pub(crate) fn build_ui_data(
     };
 
     // Outputs: build unified OutputUI list from VardaApp's outputs
+    let now = std::time::Instant::now();
     let outputs: Vec<OutputUI> = app
         .output
         .outputs
@@ -448,9 +450,22 @@ pub(crate) fn build_ui_data(
                     crate::renderer::context::UnifiedOutput::Window(_) => None,
                 },
                 led: o.led().cloned(),
+                held_frames: match o {
+                    crate::renderer::context::UnifiedOutput::Window(w) => {
+                        w.on_screen.held_frames(now)
+                    }
+                    crate::renderer::context::UnifiedOutput::Headless(_) => 0,
+                },
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let held_output = outputs
+        .iter()
+        .filter(|output| output.held_frames > 0)
+        // The first of equals.
+        .rev()
+        .max_by_key(|output| output.held_frames)
+        .map(|output| (output.name.clone(), output.held_frames));
 
     let surfaces = engine
         .outputs
@@ -716,9 +731,12 @@ pub(crate) fn build_ui_data(
         ndi_available: engine.ndi_available,
         syphon_sources: engine.syphon_sources.clone(),
         syphon_available: engine.syphon_available,
+        // (SRT's own: an RTMP, HLS or RTSP input, listed among the
+        // receivers too, dragged in from here would be called as SRT.)
         srt_library_configs: engine
             .stream_receivers
             .iter()
+            .filter(|r| matches!(r.mode.as_str(), "listener" | "caller"))
             .map(|r| {
                 let mode = match r.mode.as_str() {
                     "listener" => crate::stream::SrtMode::Listener,
@@ -823,6 +841,7 @@ pub(crate) fn build_ui_data(
             .unwrap_or_else(|| app.mixer_ref().gpu_utilization()),
         gpu_utilization_measured: app.frame_stats.system_monitor.gpu_busy().is_some(),
         late_frames: crate::app::late_frames(&app.frame_stats.intervals, app.target_fps()),
+        held_output,
         nida_gpu: app.frame_stats.system_monitor.nida_gpu(),
         nida_ram: app.frame_stats.system_monitor.nida_ram(),
         cpu_usage: app.frame_stats.system_monitor.cpu_usage(),

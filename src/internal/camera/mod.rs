@@ -244,11 +244,84 @@ pub(crate) fn picture_matrix(colour: CameraColour, said: YuvStandardMatrix) -> Y
     }
 }
 
-/// A camera's picture, RGBA, as its capture left it.
+/// A camera's picture as its capture left it: RGBA — or, of a picture
+/// kept at more than eight bits, its planes (see [`FramePlanes`]).
 pub(crate) struct Frame {
     pub data: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    pub planes: Option<FramePlanes>,
+}
+
+/// A picture kept at its bits (a Blackmagic input taken in at ten):
+/// `Frame::data` holds its luma samples row by row, 16 bits each with the
+/// picture's bits at the top, then its colour planes' samples, Cb and Cr
+/// side by side — for the GPU to make the picture of (see
+/// `renderer::yuv_planes`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FramePlanes {
+    /// The colour planes' size, each.
+    pub chroma: (u32, u32),
+    pub encoding: crate::renderer::yuv_planes::PlanesEncoding,
+}
+
+impl FramePlanes {
+    /// The picture as eight-bit RGBA, for what reads a camera's picture on
+    /// the CPU (surface detection, a captured still): `data` as a frame of
+    /// planes holds it. Black where `data` is short. The nearest colour
+    /// sample for each pixel — good enough for those, and nothing the show
+    /// draws.
+    pub(crate) fn rgba(self, data: &[u8], width: u32, height: u32) -> Vec<u8> {
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (self.chroma.0 as usize, self.chroma.1 as usize);
+        // (Sizes that do not multiply out are no picture's.)
+        let Some(pixels) = w.checked_mul(h).filter(|n| n.checked_mul(4).is_some()) else {
+            return Vec::new();
+        };
+        let needed = cw
+            .checked_mul(ch)
+            .and_then(|pairs| pairs.checked_mul(4))
+            .and_then(|colour| colour.checked_add(pixels * 2));
+        let mut out = vec![0_u8; pixels * 4];
+        if cw == 0 || ch == 0 || needed.is_none_or(|needed| data.len() < needed) {
+            for px in out.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            return out;
+        }
+        let (luma, colour) = data.split_at(w * h * 2);
+        let sample = |plane: &[u8], at: usize| {
+            f64::from(u16::from_le_bytes([plane[at * 2], plane[at * 2 + 1]])) / 256.0
+        };
+        let coding = self.encoding;
+        // (As eight-bit codes: a sample's top eight bits and a fraction —
+        // so full range's top code, 1023 of ten bits, is 255.75 here.)
+        let depth = coding.depth.clamp(8, 16);
+        let top = f64::from((1_u32 << depth) - 1) * f64::from(1_u32 << (16 - depth)) / 256.0;
+        let (luma_from, luma_span, colour_span) = if coding.full_range {
+            (0.0, top, top)
+        } else {
+            (16.0, 219.0, 224.0)
+        };
+        let green_part = 1.0 - coding.kr - coding.kb;
+        for row in 0..h {
+            let chroma_row = (row * ch / h).min(ch - 1);
+            for across in 0..w {
+                let chroma_at = chroma_row * cw + (across * cw / w).min(cw - 1);
+                let light = (sample(luma, row * w + across) - luma_from) / luma_span;
+                let blue_ward = (sample(colour, chroma_at * 2) - 128.0) / colour_span;
+                let red_ward = (sample(colour, chroma_at * 2 + 1) - 128.0) / colour_span;
+                let red = light + 2.0 * (1.0 - coding.kr) * red_ward;
+                let blue = light + 2.0 * (1.0 - coding.kb) * blue_ward;
+                let green = (light - coding.kr * red - coding.kb * blue) / green_part;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[(row * w + across) * 4..][..4]
+                    .copy_from_slice(&[byte(red), byte(green), byte(blue), 255]);
+            }
+        }
+        out
+    }
 }
 
 /// Where a camera's capture leaves its pictures for the render loop, each
@@ -716,12 +789,20 @@ impl Sink {
         self.pictures.try_lock().ok()?.latency()
     }
 
-    /// A copy of the newest picture not yet taken. Never waits.
+    /// A copy of the newest picture not yet taken, RGBA — one that came
+    /// as planes made RGBA for it (see [`FramePlanes::rgba`]). Never waits.
     fn peek(&self) -> Option<(Vec<u8>, u32, u32)> {
-        let pictures = self.pictures.try_lock().ok()?;
-        pictures
-            .newest()
-            .map(|f| (f.data.clone(), f.width, f.height))
+        // (Copied under the lock; made RGBA once it is let go.)
+        let (data, width, height, planes) = {
+            let pictures = self.pictures.try_lock().ok()?;
+            let newest = pictures.newest()?;
+            (newest.data.clone(), newest.width, newest.height, newest.planes)
+        };
+        let data = match planes {
+            Some(planes) => planes.rgba(&data, width, height),
+            None => data,
+        };
+        Some((data, width, height))
     }
 
     /// How many pictures have come.
@@ -984,6 +1065,9 @@ struct ActiveCamera {
     failed: Option<CameraProfile>,
     /// When its last new picture was put in its texture.
     last_picture: Option<std::time::Instant>,
+    /// Its planes, while its picture comes at more than eight bits (see
+    /// [`FramePlanes`]): `texture` is then the picture made of them.
+    planes: Option<crate::renderer::yuv_planes::PlanesPicture>,
 }
 
 /// `profile`, if it is `from`, named `to`.
@@ -995,7 +1079,7 @@ fn relocate_lut(profile: &mut CameraProfile, from: &CameraProfile, to: &CameraPr
 
 /// What a camera's thread runs: opens the device, says so (or why not)
 /// through `opened`, and captures into the sink until told to stop.
-type RunCamera = fn(
+pub(crate) type RunCamera = fn(
     &CameraDeviceInfo,
     Option<CameraMode>,
     &Arc<Sink>,
@@ -1035,6 +1119,9 @@ pub struct CameraManager {
     /// The GPU pipelines converting cameras' pictures, made when a camera
     /// first has a profile.
     profile_passes: Option<ProfilePasses>,
+    /// What makes pictures of planes (see [`FramePlanes`]), once one has
+    /// come.
+    planes_maker: Option<crate::renderer::yuv_planes::YuvPlanes>,
     /// Blackmagic's devices as last looked for (see
     /// [`CameraManager::blackmagic_changed`]).
     blackmagic_seen: u64,
@@ -1387,6 +1474,7 @@ impl CameraManager {
             effects_warned: Vec::new(),
             effects_due: None,
             profile_passes: None,
+            planes_maker: None,
             blackmagic_seen: 0,
         }
     }
@@ -2046,6 +2134,7 @@ impl CameraManager {
                 converted: None,
                 failed: None,
                 last_picture: None,
+                planes: None,
             },
         );
         (width, height)
@@ -2367,6 +2456,7 @@ impl CameraManager {
                         data: rgba_buf,
                         width: w,
                         height: h,
+                        planes: None,
                     },
                     crate::host_clock::host_seconds(),
                 );
@@ -2592,15 +2682,27 @@ impl CameraManager {
     ) {
         let (device, queue) = (&context.device, &context.queue);
         let mut encoder: Option<wgpu::CommandEncoder> = None;
+        // The pictures made of planes this frame (see `FramePlanes`).
+        let mut made: Vec<wgpu::CommandBuffer> = Vec::new();
         for (id, active) in &mut self.active {
             if !needed_ids.contains(id) {
                 continue;
             }
-            let uploaded = Self::upload_frame(*id, active, device, queue, show_at);
+            let uploaded = Self::upload_frame(
+                *id,
+                active,
+                device,
+                queue,
+                show_at,
+                &mut self.planes_maker,
+                &mut made,
+            );
             if uploaded {
                 active.last_picture = Some(std::time::Instant::now());
             }
-            if active.profile.is_normal() {
+            // (A picture kept at ten bits is drawn as it comes: the
+            // profiles read eight-bit code values.)
+            if active.profile.is_normal() || active.planes.is_some() {
                 active.converted = None;
                 continue;
             }
@@ -2651,26 +2753,67 @@ impl CameraManager {
                 }
             }
         }
-        if let Some(encoder) = encoder {
-            context.submit([encoder.finish()]);
+        made.extend(encoder.map(wgpu::CommandEncoder::finish));
+        if !made.is_empty() {
+            context.submit(made);
         }
     }
 
     /// Upload the camera's picture for the show frame due at `show_at`;
-    /// whether there was a new one.
+    /// whether there was a new one. A picture that comes as planes (see
+    /// [`FramePlanes`]) has the commands that make it put in `made`.
     fn upload_frame(
         id: CameraId,
         active: &mut ActiveCamera,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         show_at: f64,
+        maker: &mut Option<crate::renderer::yuv_planes::YuvPlanes>,
+        made: &mut Vec<wgpu::CommandBuffer>,
     ) -> bool {
         let Some(frame) = active.sink.take(show_at, id) else {
             return false;
         };
+        if let Some(planes) = frame.planes {
+            let size = (frame.width, frame.height);
+            let luma = size.0 as usize * size.1 as usize * 2;
+            if size.0 > 0 && size.1 > 0 && frame.data.len() >= luma {
+                let maker = maker
+                    .get_or_insert_with(|| crate::renderer::yuv_planes::YuvPlanes::new(device));
+                if active.planes.as_ref().is_none_or(|p| !p.fits(size, planes.chroma)) {
+                    log::info!(
+                        "Camera picture is {}×{}, {} bits kept",
+                        size.0,
+                        size.1,
+                        planes.encoding.depth
+                    );
+                    let picture = maker.picture_with_coded(device, "Camera", size, planes.chroma);
+                    active.texture = picture.texture.clone();
+                    active.texture_view = picture.view.clone();
+                    // (Read as coded if the one before was.)
+                    active.coded_view = active
+                        .coded_view
+                        .is_some()
+                        .then(|| picture.coded.as_ref().map(|(_, view)| view.clone()))
+                        .flatten();
+                    active.planes = Some(picture);
+                    (active.width, active.height) = size;
+                }
+                if let Some(picture) = active.planes.as_mut() {
+                    let (luma, colour) = frame.data.split_at(luma);
+                    made.extend(maker.convert(device, queue, picture, luma, colour, planes.encoding));
+                }
+            }
+            active.sink.recycle(frame.data);
+            return true;
+        }
         // A device set to another size — or started again at one — sends
-        // pictures of that size: the texture follows.
-        if (frame.width, frame.height) != (active.width, active.height) {
+        // pictures of that size: the texture follows. And one whose
+        // pictures came as planes till now (let go of whatever the size:
+        // kept, planes of the old size coming back were made into a
+        // picture nothing showed any more).
+        let was_planes = active.planes.take().is_some();
+        if was_planes || (frame.width, frame.height) != (active.width, active.height) {
             log::info!(
                 "Camera picture is now {}×{} (was {}×{})",
                 frame.width,
@@ -3405,6 +3548,7 @@ mod tests {
                 data: vec![1; 16],
                 width: 2,
                 height: 2,
+                planes: None,
             },
             10.0,
         );
@@ -3436,6 +3580,7 @@ mod tests {
                 data,
                 width: 2,
                 height: 2,
+                planes: None,
             },
             10.0,
         );
@@ -3508,6 +3653,7 @@ mod tests {
                 data: vec![0; 16],
                 width: 2,
                 height: 2,
+                planes: None,
             },
             now,
         );
@@ -3533,6 +3679,7 @@ mod tests {
                     data: vec![0; 16],
                     width: 2,
                     height: 2,
+                    planes: None,
                 },
                 now + f64::from(n) * 1e-4,
             );
@@ -3635,6 +3782,7 @@ mod tests {
                     data: vec![0; 16],
                     width: 2,
                     height: 2,
+                    planes: None,
                 },
                 10.0 + f64::from(i) / 50.0,
             );
@@ -3668,6 +3816,7 @@ mod tests {
                 data: vec![0; 16],
                 width: 2,
                 height: 2,
+                planes: None,
             },
             now,
         );
@@ -3692,6 +3841,7 @@ mod tests {
                     data: vec![k; 4],
                     width: 1,
                     height: 1,
+                    planes: None,
                 },
                 at,
             );
@@ -3874,6 +4024,7 @@ mod tests {
         let full = CameraColour {
             range: CameraRange::Full,
             matrix: CameraMatrix::Bt709,
+            ten_bit: false,
         };
         mgr.set_colours(&HashMap::from([(7, full), (9, full)]));
         assert_eq!(mgr.opening[&7].sink.colour(), full, "while starting");
@@ -3930,6 +4081,161 @@ mod tests {
         sink
     }
 
+    /// A ten-bit picture made RGBA for what reads it on the CPU: its
+    /// middle grey is 128 at video levels and at full range alike (full
+    /// range's top is the ten-bit 1023, not 255 of 256), sizes that do not
+    /// multiply out give no picture, and bytes too few give black.
+    #[test]
+    fn a_ten_bit_pictures_rgba_is_its_colours() {
+        let word = |code: u16| (code << 6).to_le_bytes();
+        let planes = |full_range| FramePlanes {
+            chroma: (1, 2),
+            encoding: crate::renderer::yuv_planes::PlanesEncoding {
+                kr: 0.2126,
+                kb: 0.0722,
+                full_range,
+                depth: 10,
+            },
+        };
+        // 2×2 of one grey, colour none: (luma code, range).
+        for (code, full_range) in [(502_u16, false), (514, true), (512, true)] {
+            let mut data = Vec::new();
+            for _ in 0..4 {
+                data.extend_from_slice(&word(code));
+            }
+            for _ in 0..4 {
+                data.extend_from_slice(&word(512));
+            }
+            let rgba = planes(full_range).rgba(&data, 2, 2);
+            assert_eq!(rgba, [128, 128, 128, 255].repeat(4), "{code} full {full_range}");
+        }
+        assert_eq!(planes(false).rgba(&[0; 4], 2, 2), [0, 0, 0, 255].repeat(4), "too few bytes");
+        let huge = FramePlanes {
+            chroma: (u32::MAX, u32::MAX),
+            ..planes(false)
+        };
+        assert_eq!(huge.rgba(&[0; 2], 1, 1), [0, 0, 0, 255], "no such planes: black");
+    }
+
+    /// KJ, 8 Dec 2026: "will i have 10bit 422 capture via bm ultrastudio
+    /// mini?" A picture that comes as planes (a Blackmagic input taken in
+    /// at ten bits) is made on the GPU into a 16-bit picture — its light
+    /// for a layer at its own size, its code values beside it for one that
+    /// scales it — with no GPU error; a picture profile is not run on it
+    /// (the profiles read eight-bit code values: run, the camera would be
+    /// taken out of the show); and eight-bit pictures after it are shown
+    /// as ever.
+    #[test]
+    fn a_ten_bit_cameras_planes_are_made_into_its_picture() {
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            return;
+        };
+        if !crate::renderer::yuv_planes::YuvPlanes::supported(&gpu.device) {
+            return;
+        }
+        let mut mgr = CameraManager::disabled();
+        mgr.coded = true;
+        let sink = open_seven(&mut mgr, &gpu);
+        let needed = std::collections::HashSet::from([7]);
+        // 12×4 of 4:2:2: mid grey, colour none.
+        let ten_bit = || {
+            let word = |code: u16| (code << 6).to_le_bytes();
+            let mut data = Vec::new();
+            for _ in 0..12 * 4 {
+                data.extend_from_slice(&word(502));
+            }
+            for _ in 0..6 * 4 * 2 {
+                data.extend_from_slice(&word(512));
+            }
+            Frame {
+                data,
+                width: 12,
+                height: 4,
+                planes: Some(FramePlanes {
+                    chroma: (6, 4),
+                    encoding: crate::renderer::yuv_planes::PlanesEncoding {
+                        kr: 0.2126,
+                        kb: 0.0722,
+                        full_range: false,
+                        depth: 10,
+                    },
+                }),
+            }
+        };
+        let eight_bit = Frame {
+            data: vec![128; 12 * 4 * 4],
+            width: 12,
+            height: 4,
+            planes: None,
+        };
+        sink.put(ten_bit(), 10.0);
+        mgr.update_selective(&gpu, &needed, 10.05);
+        let active = &mgr.active[&7];
+        assert!(active.planes.is_some(), "its planes kept");
+        assert_eq!(active.texture.format(), wgpu::TextureFormat::Rgba16Float);
+        assert_eq!((active.width, active.height), (12, 4));
+        let light = mgr.texture_view(7).expect("its picture").clone();
+        let coded = mgr.coded_view(7).expect("and its code values").clone();
+        assert!(coded != light && coded.texture().format() == wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(gpu.errors.fault_count(), 0, "no GPU error");
+
+        // A profile set on it is not run.
+        mgr.set_profiles(&HashMap::from([(7, CameraProfile::SonySLog3Cine)]));
+        sink.put(ten_bit(), 10.1);
+        mgr.update_selective(&gpu, &needed, 10.15);
+        assert!(mgr.active[&7].converted.is_none(), "no profile on ten bits");
+        assert!(mgr.texture_view(7) == Some(&light), "the same picture, drawn anew");
+        assert_eq!(gpu.errors.fault_count(), 0, "no GPU error");
+        mgr.set_profiles(&HashMap::from([(7, CameraProfile::Normal)]));
+
+        // Eight bits again (the switch turned off, or nothing plugged in).
+        sink.put(eight_bit, 10.2);
+        mgr.update_selective(&gpu, &needed, 10.25);
+        let active = &mgr.active[&7];
+        assert!(active.planes.is_none());
+        assert_eq!(active.texture.format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert!(mgr.coded_view(7).is_some(), "read as coded still");
+        assert_eq!(gpu.errors.fault_count(), 0, "no GPU error");
+
+        // What reads its picture on the CPU (surface detection, a still)
+        // is given RGBA, not the planes' bytes taken for it: mid grey.
+        sink.put(ten_bit(), 10.3);
+        let (rgba, width, height) = mgr.snapshot_frame(7).expect("its newest picture");
+        assert_eq!((width, height, rgba.len()), (12, 4, 12 * 4 * 4));
+        assert!(
+            rgba.as_chunks::<4>().0.iter().all(|px| {
+                px[..3].iter().all(|c| (126..=130).contains(c)) && px[3] == 255
+            }),
+            "{:?}",
+            &rgba[..8]
+        );
+
+        // Ten bits, then eight at ANOTHER size, then ten again: the picture
+        // shown is the one made of the planes that came last.
+        mgr.update_selective(&gpu, &needed, 10.35);
+        let ten = mgr.texture_view(7).expect("its picture").clone();
+        sink.put(
+            Frame {
+                data: vec![128; 8 * 4 * 4],
+                width: 8,
+                height: 4,
+                planes: None,
+            },
+            10.4,
+        );
+        mgr.update_selective(&gpu, &needed, 10.45);
+        assert!(mgr.active[&7].planes.is_none(), "its planes let go of");
+        sink.put(ten_bit(), 10.5);
+        mgr.update_selective(&gpu, &needed, 10.55);
+        let active = &mgr.active[&7];
+        let planes = active.planes.as_ref().expect("planes again");
+        assert!(mgr.texture_view(7) == Some(&planes.view), "the picture made of them is shown");
+        assert!(mgr.texture_view(7) != Some(&ten), "made anew");
+        assert_eq!((active.width, active.height), (12, 4));
+        assert_eq!(gpu.errors.fault_count(), 0, "no GPU error");
+        mgr.release_camera(7);
+    }
+
     /// A camera's picture can be read as the code values it sent — for a
     /// layer that draws it bigger or smaller (see `coded_view`): another
     /// view of the same picture, still there when the camera sends another
@@ -3951,6 +4257,7 @@ mod tests {
             data: vec![128; (width * height * 4) as usize],
             width,
             height,
+            planes: None,
         };
         let own = mgr.texture_view(7).expect("open").clone();
         let coded = mgr.coded_view(7).expect("as coded").clone();
@@ -4034,6 +4341,7 @@ mod tests {
             data: vec![128; 8 * 4 * 4],
             width: 8,
             height: 4,
+            planes: None,
         };
 
         sink.put(frame(), 10.0);
@@ -4066,6 +4374,7 @@ mod tests {
         let set = CameraColour {
             range: CameraRange::Full,
             matrix: CameraMatrix::Bt2020,
+            ten_bit: false,
         };
         assert_eq!(
             picture_range(auto, yuvutils_rs::YuvRange::Limited),

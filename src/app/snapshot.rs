@@ -289,6 +289,7 @@ pub(crate) fn build_mixer_snapshot(app: &VardaApp) -> MixerSnapshot {
                             .then(|| slot.deck.camera_id())
                             .flatten()
                             .and_then(|id| app.camera_manager.signal(id)),
+                        stream: slot.deck.stream_receiver().and_then(|i| stream_of(app, i)),
                         camera_id: (slot.deck.source_type() == "camera")
                             .then(|| slot.deck.camera_id())
                             .flatten()
@@ -951,7 +952,7 @@ fn build_pacing_snapshot(app: &VardaApp) -> crate::engine::PacingSnapshot {
             }
             crate::renderer::context::UnifiedOutput::Headless(_) => None,
         })
-        .collect();
+        .collect::<Vec<_>>();
     #[allow(clippy::cast_possible_truncation)]
     let inputs = app
         .camera_manager
@@ -979,6 +980,7 @@ fn build_pacing_snapshot(app: &VardaApp) -> crate::engine::PacingSnapshot {
         interval_max_ms: intervals.iter().copied().fold(0.0, f32::max),
         intervals: u32::try_from(intervals.len()).unwrap_or(u32::MAX),
         late_frames: super::late_frames(&stats.intervals, app.target_fps),
+        held_frames: crate::engine::most_held(&outputs).map_or(0, |(_, held)| held),
         outputs,
         inputs,
         parts: stats.parts.stats(),
@@ -1059,6 +1061,47 @@ pub(crate) fn build_engine_state(app: &VardaApp) -> EngineState {
     }
 }
 
+/// What receiver `i` adds to its stream's delay, ms (see `StreamManager::delay`).
+fn delay_ms(app: &VardaApp, i: usize) -> Option<u32> {
+    app.external_io
+        .stream_manager
+        .delay(i)
+        .map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX))
+}
+
+/// Whole seconds receiver `i` has shown no new picture since its sender
+/// stopped (see `StreamManager::quiet`).
+fn quiet_s(app: &VardaApp, i: usize) -> Option<u32> {
+    app.external_io
+        .stream_manager
+        .quiet(i)
+        .map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
+}
+
+/// Receiver `i` as it is now (see `StreamReceiverSnapshot`), for the layer
+/// that shows it.
+fn stream_of(app: &VardaApp, i: usize) -> Option<crate::engine::types::StreamReceiverSnapshot> {
+    use crate::stream::StreamProtocol;
+    let manager = &app.external_io.stream_manager;
+    let url = manager.receiver_url(i)?;
+    let mode = match manager.receiver_protocol(i)? {
+        StreamProtocol::Srt { mode } => format!("{mode}").to_lowercase(),
+        StreamProtocol::Rtmp { mode } => format!("{mode}").to_lowercase(),
+        StreamProtocol::Hls if crate::stream::is_rtsp(url) => "rtsp".to_string(),
+        StreamProtocol::Hls => "hls".to_string(),
+        StreamProtocol::Dash => "dash".to_string(),
+    };
+    Some(crate::engine::types::StreamReceiverSnapshot {
+        url: url.to_string(),
+        mode,
+        connected: manager.is_connected(i),
+        delay_ms: delay_ms(app, i),
+        problem: manager.problem(i),
+        quiet_s: quiet_s(app, i),
+        bits: manager.bits(i),
+    })
+}
+
 /// Build stream library snapshots: library entries merged with active receiver status.
 fn build_stream_receiver_snapshots(
     app: &VardaApp,
@@ -1067,28 +1110,82 @@ fn build_stream_receiver_snapshots(
 
     // Add library entries (configured but possibly not connected)
     for (url, mode) in &app.external_io.stream_library {
-        let connected = (0..app.external_io.stream_manager.receiver_count()).any(|i| {
-            app.external_io.stream_manager.receiver_url(i) == Some(url.as_str())
-                && app.external_io.stream_manager.is_connected(i)
+        // Its receiver: the one showing, if one is; else the one in use
+        // for the address (not one taken off: that is nothing of the
+        // show's any more).
+        let of_this = (0..app.external_io.stream_manager.receiver_count()).rev().find(|i| {
+            app.external_io.stream_manager.receiver_url(*i) == Some(url.as_str())
+                && !app.external_io.stream_manager.taken_off(*i)
+        });
+        let showing = (0..app.external_io.stream_manager.receiver_count()).find(|i| {
+            app.external_io.stream_manager.receiver_url(*i) == Some(url.as_str())
+                && app.external_io.stream_manager.is_connected(*i)
         });
         result.push(crate::engine::types::StreamReceiverSnapshot {
             url: url.clone(),
             mode: format!("{mode}").to_lowercase(),
-            connected,
+            connected: showing.is_some(),
+            delay_ms: showing.and_then(|i| delay_ms(app, i)),
+            // (All of one receiver: the one showing, when one is.)
+            problem: showing
+                .or(of_this)
+                .and_then(|i| app.external_io.stream_manager.problem(i)),
+            quiet_s: showing.or(of_this).and_then(|i| quiet_s(app, i)),
+            bits: showing
+                .or(of_this)
+                .and_then(|i| app.external_io.stream_manager.bits(i)),
         });
     }
 
     // Add active receivers not already in the library (e.g. restored from scene)
-    for i in 0..app.external_io.stream_manager.receiver_count() {
-        if let (Some(url), Some(mode)) = (
-            app.external_io.stream_manager.receiver_url(i),
-            app.external_io.stream_manager.receiver_mode(i),
-        ) {
+    // (Of several for one address — one taken off and added again — the
+    // one showing, else the latest: the first here is the one listed.)
+    let mut receivers: Vec<usize> = (0..app.external_io.stream_manager.receiver_count()).collect();
+    receivers.sort_by_key(|i| {
+        (
+            !app.external_io.stream_manager.is_connected(*i),
+            std::cmp::Reverse(*i),
+        )
+    });
+    for i in receivers {
+        // (Every kind: asked only for an SRT input's mode, an RTMP, HLS or
+        // DASH input not in the library was left out of the list.)
+        use crate::stream::StreamProtocol;
+        // (Not one taken off: an input deleted was listed on, not
+        // connected, for as long as Nida ran — Max5, 9 Dec 2026.)
+        if app.external_io.stream_manager.taken_off(i) {
+            continue;
+        }
+        let mode = match app.external_io.stream_manager.receiver_protocol(i) {
+            Some(StreamProtocol::Srt { mode }) => Some(format!("{mode}")),
+            Some(StreamProtocol::Rtmp { mode }) => Some(format!("{mode}")),
+            // (The address kind: an RTSP camera's too.)
+            Some(StreamProtocol::Hls) => Some(
+                if app
+                    .external_io
+                    .stream_manager
+                    .receiver_url(i)
+                    .is_some_and(crate::stream::is_rtsp)
+                {
+                    "rtsp"
+                } else {
+                    "hls"
+                }
+                .to_string(),
+            ),
+            Some(StreamProtocol::Dash) => Some("dash".to_string()),
+            None => None,
+        };
+        if let (Some(url), Some(mode)) = (app.external_io.stream_manager.receiver_url(i), mode) {
             if !result.iter().any(|r| r.url == url) {
                 result.push(crate::engine::types::StreamReceiverSnapshot {
                     url: url.to_string(),
-                    mode: format!("{mode}").to_lowercase(),
+                    mode: mode.to_lowercase(),
                     connected: app.external_io.stream_manager.is_connected(i),
+                    delay_ms: delay_ms(app, i),
+                    problem: app.external_io.stream_manager.problem(i),
+                    quiet_s: quiet_s(app, i),
+                    bits: app.external_io.stream_manager.bits(i),
                 });
             }
         }
@@ -1585,5 +1682,161 @@ mod tests {
             deduped.len(),
             "duplicate stream receivers found"
         );
+    }
+
+    /// KJ, 9 Dec 2026, added his camera's `rtsp://` address from the RTMP
+    /// tab (set to Listen): an input listening for a push, never connected;
+    /// and the same address added after as the camera it is was given that
+    /// receiver (Max5). Through the commands: the camera's address is its
+    /// own stream whatever it is asked as, and an address in the show read
+    /// one way is not added another way beside it — it is refused, in
+    /// words, where it was silently the first one's before.
+    #[test]
+    fn a_stream_address_is_added_as_what_it_is_and_one_way_only() {
+        use crate::engine::{CommandResult, EngineCommand as C};
+        use crate::stream::{RtmpMode, SrtMode, StreamProtocol};
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        let channel = app.mixer.channels()[0].uuid().to_string();
+        // (Nobody answers at either.)
+        let camera = "rtsp://127.0.0.1:9/live_stream";
+        let first = app.execute_command(C::AddRtmpDeck {
+            channel_uuid: channel.clone(),
+            url: camera.into(),
+            mode: RtmpMode::Listen,
+        });
+        let CommandResult::OkWithId { uuid: first } = first else {
+            panic!("{first:?}");
+        };
+        assert_eq!(
+            app.external_io.stream_manager.in_use_as(camera),
+            Some(&StreamProtocol::Hls)
+        );
+        let deck = |app: &super::super::VardaApp, uuid: &str| {
+            app.mixer
+                .channels()
+                .iter()
+                .flat_map(|ch| &ch.decks)
+                .find(|slot| slot.deck.uuid() == uuid)
+                .and_then(|slot| slot.deck.external_source_kind())
+        };
+        assert!(
+            matches!(deck(&app, &first), Some(crate::deck::ExternalSourceKind::Hls(_))),
+            "a layer of its address, not an RTMP one: {:?}",
+            deck(&app, &first)
+        );
+        let listed = build_stream_receiver_snapshots(&app);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].mode, "rtsp");
+        // The same address as the camera it is: another layer of the same.
+        let again = app.execute_command(C::AddHlsDeck {
+            channel_uuid: channel.clone(),
+            url: camera.into(),
+        });
+        assert!(matches!(again, CommandResult::OkWithId { .. }), "{again:?}");
+        assert_eq!(build_stream_receiver_snapshots(&app).len(), 1);
+
+        // An SRT address calling; then asked to listen on it: refused.
+        let address = "srt://127.0.0.1:9";
+        let srt = |mode| C::AddSrtDeck {
+            channel_uuid: channel.clone(),
+            url: address.into(),
+            mode,
+        };
+        let calling = app.execute_command(srt(SrtMode::Caller));
+        let CommandResult::OkWithId { uuid: calling } = calling else {
+            panic!("{calling:?}");
+        };
+        let refused = app.execute_command(srt(SrtMode::Listener));
+        let CommandResult::Err { message, .. } = &refused else {
+            panic!("added: {refused:?}");
+        };
+        assert!(
+            message.contains("in the show already, called")
+                && message.contains("cannot be listened on"),
+            "{message}"
+        );
+        // Read by its address beside that: the same end calling — shared,
+        // as it always was.
+        let by_address = app.execute_command(C::AddHlsDeck {
+            channel_uuid: channel.clone(),
+            url: address.into(),
+        });
+        let CommandResult::OkWithId { uuid: by_address } = by_address else {
+            panic!("{by_address:?}");
+        };
+        // The same way: another layer of it.
+        let same = app.execute_command(srt(SrtMode::Caller));
+        let CommandResult::OkWithId { uuid: same } = same else {
+            panic!("{same:?}");
+        };
+        // Its layers taken off, it can be added the other way.
+        for uuid in [calling, same, by_address] {
+            assert!(matches!(
+                app.execute_command(C::RemoveDeck { deck_uuid: uuid }),
+                CommandResult::Ok
+            ));
+        }
+        assert_eq!(app.external_io.stream_manager.in_use_as(address), None);
+        let listening = app.execute_command(srt(SrtMode::Listener));
+        assert!(matches!(listening, CommandResult::OkWithId { .. }), "{listening:?}");
+        assert_eq!(
+            app.external_io.stream_manager.in_use_as(address),
+            Some(&StreamProtocol::Srt {
+                mode: SrtMode::Listener
+            })
+        );
+    }
+
+    /// Max5, 9 Dec 2026: KJ's SRT layer deleted (his camera moved to RTSP),
+    /// and `srt://10.98.32.1:9091` was listed on in /api/state, not
+    /// connected, minutes later. A stream input taken off is not one of the
+    /// show's streams; an address kept in the library stays listed, with
+    /// nothing said of the receiver it once had.
+    #[test]
+    fn a_stream_input_taken_off_is_not_listed() {
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        // (Nobody answers there.)
+        let address = "srt://127.0.0.1:9";
+        let device = app.context.device.clone();
+        let receiver = app
+            .external_io
+            .stream_manager
+            .start_srt_receive(address, crate::stream::SrtMode::Caller, &device)
+            .expect("a receiver");
+        let listed = build_stream_receiver_snapshots(&app);
+        assert_eq!(listed.len(), 1, "an input of the show: listed");
+        assert_eq!((listed[0].url.as_str(), listed[0].mode.as_str()), (address, "caller"));
+
+        app.external_io.stream_manager.stop_receive(receiver);
+        assert!(
+            build_stream_receiver_snapshots(&app).is_empty(),
+            "taken off: no stream of the show's"
+        );
+
+        // Kept in the library: listed, as an address to add — not as a
+        // stream that stopped.
+        app.external_io
+            .stream_library
+            .push((address.to_string(), crate::stream::SrtMode::Caller));
+        let listed = build_stream_receiver_snapshots(&app);
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].connected);
+        assert_eq!(listed[0].problem, None);
+        assert_eq!(listed[0].quiet_s, None);
+        assert_eq!(listed[0].bits, None);
+
+        // Added again: the new receiver is the one listed, once.
+        let again = app
+            .external_io
+            .stream_manager
+            .start_srt_receive(address, crate::stream::SrtMode::Caller, &device)
+            .expect("a receiver");
+        assert_ne!(again, receiver);
+        assert_eq!(build_stream_receiver_snapshots(&app).len(), 1);
+        app.external_io.stream_manager.stop_receive(again);
     }
 }

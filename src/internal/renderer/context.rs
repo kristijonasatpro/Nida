@@ -619,6 +619,21 @@ impl GpuContext {
         self.submit_gate.submit(&self.queue, command_buffers)
     }
 
+    /// Have `done` called once the GPU has finished the work submitted so
+    /// far. Prefer this over `context.queue.on_submitted_work_done()`: the
+    /// ask submits what was written to the queue since its last submit, and
+    /// a surface's configure must not meet it. See `submit_gate`.
+    pub fn when_work_done(&self, done: impl FnOnce() + Send + 'static) {
+        self.submit_gate.when_done(&self.queue, done);
+    }
+
+    /// Hand `frame` to its screen. Prefer this over
+    /// `context.queue.present()`: on Metal a present submits, and a
+    /// surface's configure must not meet it. See `submit_gate`.
+    pub fn present(&self, frame: wgpu::SurfaceTexture) {
+        self.submit_gate.present(&self.queue, frame);
+    }
+
     /// Configure `surface` as `config` says, with no submit from any thread
     /// meanwhile — which wgpu would refuse the configure for, leaving the
     /// surface its old size. See `submit_gate`.
@@ -906,6 +921,116 @@ pub fn fitted_in_format(
     aspect_fit_rect(aspect, width, height)
 }
 
+/// Whether what was asked `asked`-th is still to be done, `done` being the
+/// number of the latest done — which it then is. What is asked of an
+/// output's window is done on the main thread: at once when asked there,
+/// later when asked by the engine thread. So two things asked one after the
+/// other can be done the other way round; the one asked later holds, and the
+/// other is left undone.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn newer(done: &mut u64, asked: u64) -> bool {
+    if asked > *done {
+        *done = asked;
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether a window at `window` (left, bottom, width, height, in points on
+/// the desktop) covers the screen at `screen`: to within two points each
+/// way.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn covers(window: [f64; 4], screen: [f64; 4]) -> bool {
+    window.iter().zip(&screen).all(|(a, b)| (a - b).abs() <= 2.0)
+}
+
+/// An output window found off the screen it is set to cover: since when, and
+/// how many times it has been put back for it.
+///
+/// Told to cover a screen, a window was taken to be covering it from then
+/// on. On a show day two screens dropped out for two seconds; Nida made its
+/// outputs' windows again as the screens came back, and told each to cover
+/// its screen — and the screens showed the desktop for the next quarter of
+/// an hour, one output's window lying on the control window's screen, with
+/// nothing in Nida to say so (2026-12-02). A screen only just back may have
+/// no place on the desktop yet when the window is told, and macOS moves
+/// windows about as screens come and go.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Strayed {
+    /// Found off its screen since.
+    since: Option<std::time::Instant>,
+    /// Put back this many times without having been found on it between.
+    tries: u8,
+    /// Last looked at.
+    looked: Option<std::time::Instant>,
+}
+
+impl Strayed {
+    /// How often a window is looked at.
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+    /// How long it must have been off its screen to be put back: a window
+    /// only just told to cover a screen is on its way there.
+    const AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+    /// How many times it is put back without having got there before the
+    /// operator is told: it is put back all the same, as long as it is off.
+    pub const TRIES: u8 = 5;
+
+    /// Whether the window is to be looked at now: not looked at for
+    /// [`Self::EVERY`].
+    pub fn due(&mut self, now: std::time::Instant) -> bool {
+        if self.looked.is_some_and(|at| now.saturating_duration_since(at) < Self::EVERY) {
+            return false;
+        }
+        self.looked = Some(now);
+        true
+    }
+
+    /// The window was looked at, `off` its screen or on it (`None`: it
+    /// covers none, or it cannot be told): what is to be done.
+    pub fn found(&mut self, off: Option<bool>, now: std::time::Instant) -> PutBack {
+        match off {
+            Some(true) => {
+                let since = *self.since.get_or_insert(now);
+                if now.saturating_duration_since(since) < Self::AFTER {
+                    return PutBack::No;
+                }
+                self.tries = self.tries.saturating_add(1);
+                // (Looked for there again from now.)
+                self.since = Some(now);
+                if self.tries == Self::TRIES {
+                    PutBack::YesAndSay
+                } else {
+                    PutBack::Yes
+                }
+            }
+            Some(false) => {
+                *self = Self {
+                    looked: self.looked,
+                    ..Self::default()
+                };
+                PutBack::No
+            }
+            None => {
+                self.since = None;
+                PutBack::No
+            }
+        }
+    }
+}
+
+/// What is to be done with an output window looked at (see [`Strayed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutBack {
+    /// Nothing: it is on its screen, or on its way.
+    No,
+    /// It is off its screen: put back.
+    Yes,
+    /// Put back, as each time before — and the operator told it does not
+    /// stay.
+    YesAndSay,
+}
+
 /// What became of an output window's presents, kept where the engine thread
 /// presents them after handing the engine back (see [`PresentJob`]).
 #[derive(Debug, Default)]
@@ -1118,7 +1243,7 @@ impl PresentJob {
         }
         context.submit(std::iter::once(encoder.finish()));
         TRACE.note(&self.name, self.frame, Step::Submitted);
-        context.queue.present(output);
+        context.present(output);
         TRACE.note(&self.name, self.frame, Step::Presented);
         self.stats.presents.fetch_add(1, Relaxed);
         self.stats.presented.store(true, Relaxed);
@@ -1227,6 +1352,22 @@ pub struct OutputWindow {
     /// screens listed, if it is (see `VardaApp::release_lost_displays`).
     pub covered_monitor: Option<winit::monitor::MonitorHandle>,
     pub display_missing_since: Option<std::time::Instant>,
+    /// Whether it has been found off the screen it is set to cover, since
+    /// when, and how often it has been put back (see [`Strayed`]).
+    pub strayed: Strayed,
+    /// Whether the pointer is left in sight over this window as it covers a
+    /// screen (see [`Self::show_pointer`]).
+    pointer_shown: bool,
+    /// How many times the pointer over this window has been asked hidden or
+    /// shown (see [`newer`]).
+    pointer_asked: u64,
+    /// How many times this window has been asked to cover a screen or to be
+    /// a plain window again (see [`newer`]).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    cover_asked: u64,
+    /// Whether it was off its screen when last asked, and when (see
+    /// [`Self::off_its_screen_lately`]).
+    off_screen_seen: Option<(std::time::Instant, Option<bool>)>,
     /// Whether this window has presented a frame — the compositor has mapped it.
     pub presented: bool,
     /// macOS: whether this window is currently covering a screen (see
@@ -1484,6 +1625,11 @@ impl OutputWindow {
             awaiting_display: None,
             covered_monitor: None,
             display_missing_since: None,
+            strayed: Strayed::default(),
+            pointer_shown: false,
+            pointer_asked: 0,
+            cover_asked: 0,
+            off_screen_seen: None,
             presented: false,
             #[cfg(target_os = "macos")]
             covering_screen: false,
@@ -1546,12 +1692,18 @@ impl OutputWindow {
             .and_then(winit::monitor::MonitorHandle::refresh_rate_millihertz)
             .filter(|mhz| *mhz > 0)
             .map(|mhz| std::time::Duration::from_secs_f64(1000.0 / f64::from(mhz)));
+        let was = (self.refresh.and_then(|(interval, _)| interval), self.display_id);
         #[cfg(target_os = "macos")]
         {
             use winit::platform::macos::MonitorHandleExtMacOS as _;
             self.display_id = monitor
                 .as_ref()
                 .map(winit::monitor::MonitorHandle::native_id);
+        }
+        // On another screen, or its screen at another rate: its frames were
+        // judged against the old one's till now (see `OnScreen`).
+        if self.refresh.is_some() && was != (interval, self.display_id) {
+            self.on_screen.screen_changed();
         }
         self.screen = monitor;
         self.refresh = Some((interval, now));
@@ -1585,6 +1737,95 @@ impl OutputWindow {
     /// The screen the window is on, as last read.
     pub fn screen(&self) -> Option<&winit::monitor::MonitorHandle> {
         self.screen.as_ref()
+    }
+
+    /// Whether the window, set to cover a screen, is not covering it now —
+    /// not that screen's place and size on the desktop (main thread; `None`
+    /// where it covers none, or it cannot be told: the screen has no place
+    /// on the desktop at this moment).
+    ///
+    /// A window is told once to cover its screen, and macOS need not have
+    /// done it: a screen that has only just come back has no place on the
+    /// desktop yet for a moment, and as screens come and go macOS moves
+    /// windows about by itself (see `VardaApp::put_back_strayed_outputs`).
+    pub fn off_its_screen(&self) -> Option<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.covering_screen
+                || !matches!(self.target, OutputTarget::Display { .. })
+                || self.awaiting_display.is_some()
+            {
+                return None;
+            }
+            let covered = self.covered_monitor.as_ref()?;
+            let window = self.window.get()?;
+            let (at, screen) = macos_window::frames(window, covered)?;
+            Some(!covers(at, screen))
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    /// [`Self::off_its_screen`], asked of the window four times a second at
+    /// most: for what is looked at every frame (see
+    /// `VardaApp::mind_outputs_over_controls`) — or `afresh`, for what a
+    /// key is weighed by.
+    pub fn off_its_screen_lately(&mut self, afresh: bool) -> Option<bool> {
+        let now = std::time::Instant::now();
+        if let (Some((at, seen)), false) = (self.off_screen_seen, afresh) {
+            if now.duration_since(at) < std::time::Duration::from_millis(250) {
+                return seen;
+            }
+        }
+        let seen = self.off_its_screen();
+        self.off_screen_seen = Some((now, seen));
+        seen
+    }
+
+    /// Put the window on the screen it is set to cover once more: what
+    /// `set_target` asked for and the window is found not to be doing. Its
+    /// frame and level only — what is known of the screen's showing its
+    /// frames stays as it is (see `cover_screen`).
+    pub fn cover_its_screen_again(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(covered) = self.covered_monitor.clone() {
+            self.window.on_main(move |window| {
+                window.set_decorations(false);
+                macos_window::cover(window, &covered);
+            });
+        }
+    }
+
+    /// Leave the pointer in sight over this window while it covers a screen,
+    /// or hide it there again. Hidden is right on a show's screen; over the
+    /// control window's it is the operator's own pointer, and a screen gone
+    /// to one picture with no pointer on it looks like a Mac that hangs.
+    /// Asked every frame: the window is told when the answer changes — and
+    /// after it is made to cover a screen anew, which hides the pointer.
+    /// (This is done at once, on the main thread; a cover asked for by the
+    /// engine thread just before is done after it, and would hide the
+    /// pointer again for good — so each is numbered: see [`newer`].)
+    pub fn show_pointer(&mut self, shown: bool) {
+        if self.pointer_shown == shown {
+            return;
+        }
+        self.pointer_shown = shown;
+        let asked = self.next_pointer_ask();
+        self.window.on_main(move |window| {
+            #[cfg(target_os = "macos")]
+            macos_window::set_pointer_over(window, asked, !shown);
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = asked;
+                window.set_cursor_visible(shown);
+            }
+        });
+    }
+
+    /// The number of the next thing asked of the pointer over this window.
+    fn next_pointer_ask(&mut self) -> u64 {
+        self.pointer_asked += 1;
+        self.pointer_asked
     }
 
     /// The display the window is on (a `CGDirectDisplayID`), as last read.
@@ -1847,7 +2088,12 @@ impl OutputWindow {
         let shown = take_presented_times(&self.surface);
         if !shown.is_empty() {
             let refresh = self.refresh_interval().map_or(0.0, |r| r.as_secs_f64());
-            self.on_screen.record(&shown, self.frame_period.max(refresh));
+            self.on_screen.record_on_screen(
+                &shown,
+                self.frame_period,
+                refresh,
+                std::time::Instant::now(),
+            );
             if TRACE.recording() {
                 let times = shown.clone();
                 TRACE.note(&self.name, 0, Step::Shown { times });
@@ -2123,6 +2369,11 @@ impl OutputWindow {
         monitor: Option<winit::monitor::MonitorHandle>,
     ) {
         let bound = monitor.clone();
+        // Covering hides the pointer and a plain window shows it: what
+        // `show_pointer` last asked for holds no longer, and is asked again.
+        if matches!(target, OutputTarget::Windowed | OutputTarget::Display { .. }) {
+            self.pointer_shown = false;
+        }
         match &target {
             OutputTarget::Windowed => {
                 #[cfg(target_os = "macos")]
@@ -2152,6 +2403,7 @@ impl OutputWindow {
             OutputTarget::Display { .. } => bound,
             _ => None,
         };
+        self.off_screen_seen = None;
         self.display_missing_since = None;
         self.awaiting_display = None;
         self.target = target;
@@ -2177,7 +2429,16 @@ impl OutputWindow {
         self.unshown = super::on_screen::Unshown::new(std::time::Instant::now(), self.presents);
         self.screen_says = ScreenSays::Counting(0);
         let name = self.name.clone();
+        let asked = self.next_pointer_ask();
+        self.cover_asked += 1;
+        let cover_asked = self.cover_asked;
         self.window.on_main(move |window| {
+            // Asked by the show's thread and done here later — after an
+            // Esc, done at once, has made it a plain window again: left
+            // undone (see `newer`).
+            if !macos_window::newer_cover(window.id(), cover_asked) {
+                return;
+            }
             let Some(monitor) = monitor.or_else(|| window.current_monitor()) else {
                 log::warn!("Output '{name}': no screen to cover");
                 return;
@@ -2187,7 +2448,7 @@ impl OutputWindow {
             }
             window.set_decorations(false);
             macos_window::cover(window, &monitor);
-            macos_window::hide_pointer_over(window);
+            macos_window::set_pointer_over(window, asked, true);
         });
     }
 
@@ -2201,15 +2462,28 @@ impl OutputWindow {
         if self.reopen == Some(Reopen::Unshown) {
             self.reopen = None;
         }
+        if !covering {
+            // Nothing to undo — and no number taken: an uncover asked
+            // before this one, and done after, is still to be done.
+            self.window.on_main(|window| {
+                if window.fullscreen().is_some() {
+                    window.set_fullscreen(None);
+                }
+            });
+            return;
+        }
+        let asked = self.next_pointer_ask();
+        self.cover_asked += 1;
+        let cover_asked = self.cover_asked;
         self.window.on_main(move |window| {
+            if !macos_window::newer_cover(window.id(), cover_asked) {
+                return;
+            }
             if window.fullscreen().is_some() {
                 window.set_fullscreen(None);
             }
-            if !covering {
-                return;
-            }
             macos_window::uncover(window);
-            macos_window::show_pointer_over(window.id());
+            macos_window::set_pointer_over(window, asked, false);
             window.set_decorations(true);
             let _ = window.request_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
         });
@@ -2247,7 +2521,7 @@ impl OutputWindow {
         drop(self.surface);
         self.window.on_main(|window| {
             #[cfg(target_os = "macos")]
-            macos_window::show_pointer_over(window.id());
+            macos_window::forget_pointer_over(window.id());
             // Reclaim the leaked Box<Window> so it gets dropped, which closes the OS window.
             // Safety: the pointer was created by Box::leak in create_pending_outputs,
             // and we are the sole owner (no other references exist after removal from the vec).
@@ -3189,6 +3463,51 @@ mod macos_window {
         drop(hider);
     }
 
+    thread_local! {
+        /// The number of what was last done to the pointer over each output
+        /// window (see `super::newer`). Main thread only.
+        static POINTER_DONE: std::cell::RefCell<std::collections::HashMap<winit::window::WindowId, u64>> =
+            std::cell::RefCell::default();
+    }
+
+    /// Hide the pointer over `window`, or show it — asked `asked`-th of this
+    /// window: left undone if something asked later was done already (main
+    /// thread).
+    pub(super) fn set_pointer_over(window: &winit::window::Window, asked: u64, hidden: bool) {
+        let id = window.id();
+        let wanted = POINTER_DONE.with_borrow_mut(|done| super::newer(done.entry(id).or_insert(0), asked));
+        if !wanted {
+            return;
+        }
+        if hidden {
+            hide_pointer_over(window);
+        } else {
+            show_pointer_over(id);
+        }
+    }
+
+    /// Window `id` is going: the pointer shown, and nothing kept of it
+    /// (main thread).
+    pub(super) fn forget_pointer_over(id: winit::window::WindowId) {
+        show_pointer_over(id);
+        POINTER_DONE.with_borrow_mut(|done| done.remove(&id));
+        COVER_DONE.with_borrow_mut(|done| done.remove(&id));
+    }
+
+    thread_local! {
+        /// The number of the last cover or uncover done to each output
+        /// window (see `super::newer`). Main thread only.
+        static COVER_DONE: std::cell::RefCell<std::collections::HashMap<winit::window::WindowId, u64>> =
+            std::cell::RefCell::default();
+    }
+
+    /// Whether the cover or uncover asked `asked`-th of window `id` is
+    /// still to be done: not if one asked later was done already (main
+    /// thread).
+    pub(super) fn newer_cover(id: winit::window::WindowId, asked: u64) -> bool {
+        COVER_DONE.with_borrow_mut(|done| super::newer(done.entry(id).or_insert(0), asked))
+    }
+
     /// Hides the pointer while it is over one output window. macOS gives a
     /// window that is not the key one no cursor of its own — winit's
     /// `set_cursor_visible` works only while the window has focus, and the
@@ -3319,15 +3638,41 @@ mod macos_window {
         // Safety: see `ns_window`; `ns_screen` is winit's live NSScreen for
         // this monitor, and these messages take and return plain values.
         unsafe {
-            let _: () = msg_send![ns_window, setLevel: COVERING_LEVEL];
-            let _: () = msg_send![ns_window, setCollectionBehavior: COVERING_BEHAVIOR];
-            if let Some(screen) = monitor
+            let Some(screen) = monitor
                 .ns_screen()
                 .and_then(|s| s.cast::<AnyObject>().as_ref())
-            {
-                let frame: objc2_foundation::NSRect = msg_send![screen, frame];
-                let _: () = msg_send![ns_window, setFrame: frame, display: Bool::YES];
-            }
+            else {
+                // A screen only just back: the window is left as it is —
+                // not raised above all else where it happens to lie, over
+                // the control window as likely as not — and is looked for
+                // on its screen again (see `Strayed`).
+                log::warn!("An output's screen has no place on the desktop yet: its window is not put on it");
+                return;
+            };
+            let _: () = msg_send![ns_window, setLevel: COVERING_LEVEL];
+            let _: () = msg_send![ns_window, setCollectionBehavior: COVERING_BEHAVIOR];
+            let frame: objc2_foundation::NSRect = msg_send![screen, frame];
+            let _: () = msg_send![ns_window, setFrame: frame, display: Bool::YES];
+        }
+    }
+
+    /// Where `window` and the screen `monitor` lie on the desktop, in points
+    /// (left, bottom, width, height): `None` while that screen has no place
+    /// there (main thread).
+    pub(super) fn frames(
+        window: &winit::window::Window,
+        monitor: &winit::monitor::MonitorHandle,
+    ) -> Option<([f64; 4], [f64; 4])> {
+        use winit::platform::macos::MonitorHandleExtMacOS;
+        let ns_window = ns_window(window)?;
+        // Safety: see `ns_window`; `ns_screen` is winit's live NSScreen for
+        // this monitor, and these messages return plain values.
+        unsafe {
+            let screen = monitor.ns_screen().and_then(|s| s.cast::<AnyObject>().as_ref())?;
+            let of_screen: objc2_foundation::NSRect = msg_send![screen, frame];
+            let of_window: objc2_foundation::NSRect = msg_send![ns_window, frame];
+            let rect = |r: objc2_foundation::NSRect| [r.origin.x, r.origin.y, r.size.width, r.size.height];
+            Some((rect(of_window), rect(of_screen)))
         }
     }
 
@@ -4051,6 +4396,94 @@ mod tests {
                 "the device must request RGBA16 normalized texture support"
             );
         }
+    }
+
+    /// An output's window found off the screen it is set to cover is put
+    /// back on it — once it has been off for a second (a window only just
+    /// told is on its way), again a second after if it is still off, five
+    /// times in all; found on its screen, the count begins anew. A show's
+    /// screens showed the desktop for a quarter of an hour after two of
+    /// them had dropped out for two seconds: each window was told to cover
+    /// its screen as the screens came back, and none was looked at after.
+    #[test]
+    fn a_window_found_off_its_screen_is_put_back() {
+        use super::{PutBack, Strayed};
+        let s = std::time::Duration::from_secs_f64;
+        let start = std::time::Instant::now();
+        let mut strayed = Strayed::default();
+        assert!(strayed.due(start), "looked at at once");
+        assert!(!strayed.due(start + s(0.5)) && strayed.due(start + s(1.0)), "and once a second");
+        // On its screen: nothing to do.
+        assert_eq!(strayed.found(Some(false), start), PutBack::No);
+        // Off it: not at once, after a second.
+        assert_eq!(strayed.found(Some(true), start + s(1.0)), PutBack::No, "on its way, perhaps");
+        assert_eq!(strayed.found(Some(true), start + s(2.0)), PutBack::Yes);
+        // Still off a second on: again; and on it after: all is forgotten.
+        assert_eq!(strayed.found(Some(true), start + s(2.5)), PutBack::No, "given a second to get there");
+        assert_eq!(strayed.found(Some(true), start + s(3.0)), PutBack::Yes);
+        assert_eq!(strayed.found(Some(false), start + s(4.0)), PutBack::No);
+        assert_eq!(strayed.found(Some(true), start + s(5.0)), PutBack::No);
+        assert_eq!(strayed.found(Some(true), start + s(6.0)), PutBack::Yes, "counted anew");
+        // One that will not stay: put back every second for as long as it
+        // is off, and at the fifth time the operator is told.
+        let mut strayed = Strayed::default();
+        let done: Vec<PutBack> = (0..9).map(|k| strayed.found(Some(true), start + s(f64::from(k)))).collect();
+        assert_eq!(
+            done,
+            [
+                PutBack::No,
+                PutBack::Yes,
+                PutBack::Yes,
+                PutBack::Yes,
+                PutBack::Yes,
+                PutBack::YesAndSay,
+                PutBack::Yes,
+                PutBack::Yes,
+                PutBack::Yes
+            ]
+        );
+        // What cannot be told — it covers no screen, its screen has no
+        // place on the desktop yet — counts as neither: its time off begins
+        // anew, and nothing is counted against it.
+        let mut strayed = Strayed::default();
+        assert_eq!(strayed.found(Some(true), start), PutBack::No);
+        assert_eq!(strayed.found(None, start + s(1.0)), PutBack::No);
+        assert_eq!(strayed.found(Some(true), start + s(1.5)), PutBack::No, "off anew");
+        assert_eq!(strayed.found(Some(true), start + s(2.5)), PutBack::Yes);
+    }
+
+    /// What is asked of the pointer over an output's window is numbered:
+    /// asked later, it holds — done first or last (see `newer`).
+    #[test]
+    fn what_was_asked_of_the_pointer_later_holds_whichever_is_done_first() {
+        // Asked: 1 cover (hide, by the engine thread), 2 show (the output is
+        // over the controls). Done in that order: both.
+        let mut done = 0;
+        assert!(super::newer(&mut done, 1));
+        assert!(super::newer(&mut done, 2));
+        // (A cover and an uncover likewise: an Esc's uncover done at once,
+        // the show's cover asked before it and done after — left undone.)
+        // Done the other way round — the show at once, the cover's hide
+        // when the main thread comes to it: the hide is left undone.
+        let mut done = 0;
+        assert!(super::newer(&mut done, 2));
+        assert!(!super::newer(&mut done, 1), "the pointer stays in sight");
+        assert!(!super::newer(&mut done, 2), "nor done twice");
+        assert!(super::newer(&mut done, 3));
+    }
+
+    /// A window covers a screen when it is at its place and of its size, to
+    /// within two points: not one of another size on it, nor one of its
+    /// size lying elsewhere.
+    #[test]
+    fn a_window_covers_a_screen_at_its_place_and_of_its_size() {
+        use super::covers;
+        let wall = [4480.0, -287.0, 3840.0, 1824.0];
+        assert!(covers(wall, wall));
+        assert!(covers([4481.0, -288.5, 3838.5, 1825.0], wall), "to within two points");
+        assert!(!covers([4480.0, -287.0, 1280.0, 720.0], wall), "a plain window on it");
+        assert!(!covers([0.0, 30.0, 3840.0, 1824.0], wall), "its size, elsewhere");
+        assert!(!covers([4480.0, -287.0, 3840.0, 1080.0], wall), "the screen changed its size");
     }
 
     #[test]

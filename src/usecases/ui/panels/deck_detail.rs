@@ -605,6 +605,61 @@ fn render_capture_controls(
     });
 }
 
+/// What a stream input's line says of it (see [`render_stream_state`]):
+/// the words, and whether they are a warning.
+fn stream_state(stream: &crate::engine::types::StreamReceiverSnapshot) -> (String, bool) {
+    let kind = match stream.mode.as_str() {
+        "listener" => "SRT, listening",
+        "caller" => "SRT, calling",
+        "listen" => "RTMP, listening",
+        "pull" => "RTMP",
+        "rtsp" => "RTSP",
+        "hls" => "HLS",
+        "dash" => "DASH",
+        other => other,
+    };
+    if let Some(why) = &stream.problem {
+        return (format!("{kind} · cannot connect: {why}"), true);
+    }
+    if let Some(quiet) = stream.quiet_s {
+        return (
+            format!("{kind} · no picture for {quiet} s — its last one stays up till it is back"),
+            true,
+        );
+    }
+    if !stream.connected {
+        return (format!("{kind} · waiting for its sender"), false);
+    }
+    let mut parts = vec![kind.to_string(), "showing".to_string()];
+    if let Some(bits) = stream.bits {
+        parts.push(format!("{bits} bits"));
+    }
+    if let Some(ms) = stream.delay_ms {
+        parts.push(format!("shown {ms} ms after it arrives"));
+    }
+    (parts.join(" · "), false)
+}
+
+/// A stream layer's state in a line: showing — with the bits kept and how
+/// long after a picture arrives it is shown (Nida's own part of its delay)
+/// — waiting, or why it cannot connect.
+fn render_stream_state(ui: &mut egui::Ui, stream: &crate::engine::types::StreamReceiverSnapshot) {
+    ui.separator();
+    ui.label(egui::RichText::new("📡 Stream").strong().size(12.0));
+    let (words, warning) = stream_state(stream);
+    let text = egui::RichText::new(words);
+    ui.label(if warning {
+        text.color(egui::Color32::from_rgb(240, 180, 90))
+    } else {
+        text.weak()
+    })
+    .on_hover_text(
+        "\"Shown … ms after it arrives\" is what Nida adds: its decoding and the moment it \
+         holds each picture to keep them even. The sender's own delay and the network's are \
+         not in it",
+    );
+}
+
 /// What to do when a camera's picture differs from its own output.
 const CAMERA_COLOUR_HINT: &str = "If blacks look crushed and highlights clipped next to the \
      camera's own output, choose Full; if washed out, Limited.";
@@ -616,6 +671,7 @@ fn render_camera_colour(
     ui: &mut egui::Ui,
     deck: &DeckUIInfo,
     colour: crate::engine::value::camera::CameraColour,
+    blackmagic: bool,
     actions: &mut UIActions,
 ) {
     use crate::engine::value::camera::{CameraMatrix, CameraRange};
@@ -651,6 +707,17 @@ fn render_camera_colour(
             .labelled_by(label.id)
             .on_hover_text("The camera's own tag unless set; HD is usually BT.709.");
     });
+    // Shown set for any camera it is set on, so that it can be taken off.
+    if blackmagic || colour.ten_bit {
+        ui.checkbox(&mut chosen.ten_bit, "Ten bits")
+            .on_hover_text(
+                "Take this Blackmagic input in at ten bits a channel (4:2:2) and keep them \
+                 into the show — for a key or a grade on a camera that sends ten. The input \
+                 is opened again (a moment of black). Its picture is then made on the GPU; \
+                 a picture profile (Log, LUT) is not applied to it. Eight bits where the \
+                 box does not give ten at the format coming in",
+            );
+    }
     if chosen != colour {
         actions.commands.push(EngineCommand::SetCameraColour {
             deck_uuid: deck.uuid.clone(),
@@ -1699,9 +1766,20 @@ pub(super) fn render_source_settings(
         super::lower_third::render_controls(ui, data, deck, lower, actions);
     }
 
+    // A stream's state: showing or why not, its bits, how soon it is shown
+    if let Some(stream) = &deck.stream {
+        render_stream_state(ui, stream);
+    }
+
     // A camera's colour range and matrix, and what its picture is coded as
     if let Some(colour) = deck.camera_colour {
-        render_camera_colour(ui, deck, colour, actions);
+        // (A Blackmagic input can be taken in at ten bits.)
+        let blackmagic = deck.camera_id.is_some_and(|id| {
+            data.cameras
+                .iter()
+                .any(|(name, of)| *of == id && name.ends_with("(Blackmagic)"))
+        });
+        render_camera_colour(ui, deck, colour, blackmagic, actions);
         render_camera_format(ui, deck, data, actions);
     }
     if let Some(on) = deck.camera_lowest_latency {
@@ -3013,6 +3091,53 @@ fn render_effect_param_widgets(
 
 #[cfg(test)]
 mod tests {
+    /// A stream input says in a line how it is: showing, with its bits and
+    /// how soon after a picture arrives it is shown; waiting; no longer
+    /// sending; or why it cannot connect — the last two as warnings.
+    #[test]
+    fn a_stream_input_says_how_it_is() {
+        use crate::engine::types::StreamReceiverSnapshot;
+        let stream = StreamReceiverSnapshot {
+            url: "rtsp://10.98.32.1/live_stream".into(),
+            mode: "rtsp".into(),
+            connected: true,
+            delay_ms: Some(47),
+            problem: None,
+            quiet_s: None,
+            bits: Some(10),
+        };
+        assert_eq!(
+            super::stream_state(&stream),
+            ("RTSP · showing · 10 bits · shown 47 ms after it arrives".to_string(), false)
+        );
+        let waiting = StreamReceiverSnapshot {
+            mode: "listener".into(),
+            connected: false,
+            delay_ms: None,
+            bits: None,
+            ..stream.clone()
+        };
+        assert_eq!(
+            super::stream_state(&waiting),
+            ("SRT, listening · waiting for its sender".to_string(), false)
+        );
+        let stopped = StreamReceiverSnapshot {
+            connected: false,
+            quiet_s: Some(12),
+            ..stream.clone()
+        };
+        let (words, warning) = super::stream_state(&stopped);
+        assert!(warning && words.contains("no picture for 12 s"), "{words}");
+        let refused = StreamReceiverSnapshot {
+            mode: "listener".into(),
+            connected: false,
+            problem: Some("Address already in use".into()),
+            ..stream
+        };
+        let (words, warning) = super::stream_state(&refused);
+        assert!(warning && words.ends_with("cannot connect: Address already in use"), "{words}");
+    }
+
     use super::*;
     use crate::usecases::ui::{ParamUIInfo, ShaderParamsUI};
     use egui_kittest::kittest::Queryable;
@@ -3532,6 +3657,7 @@ mod tests {
         deck.camera_colour = Some(CameraColour {
             range: CameraRange::Auto,
             matrix: CameraMatrix::Bt709,
+            ten_bit: false,
         });
         let deck_uuid = deck.uuid.clone();
         let mut actions = UIActions::new();
@@ -3559,6 +3685,7 @@ mod tests {
             [CameraColour {
                 range: CameraRange::Full,
                 matrix: CameraMatrix::Bt709,
+                ten_bit: false,
             }]
         );
     }
@@ -3670,7 +3797,7 @@ mod tests {
             deck.camera_signal = Some(signal(fps));
             let mut actions = UIActions::new();
             let mut h = egui_kittest::Harness::new_ui(|ui| {
-                render_camera_colour(ui, &deck, CameraColour::default(), &mut actions);
+                render_camera_colour(ui, &deck, CameraColour::default(), false, &mut actions);
             });
             h.run();
             assert_eq!(
@@ -3703,7 +3830,7 @@ mod tests {
             let mut actions = UIActions::new();
             let offered = {
                 let mut h = egui_kittest::Harness::new_ui(|ui| {
-                    render_camera_colour(ui, &deck, colour, &mut actions);
+                    render_camera_colour(ui, &deck, colour, false, &mut actions);
                 });
                 h.run();
                 assert!(h.query_by_label_contains("Signal: 1920×1080").is_some());

@@ -273,6 +273,9 @@ impl Effect {
             coded_copy,
             coded_input: crate::deck::coded_input_said(),
             on_layer: false,
+            screen_probe: None,
+            given_till: None,
+            given: None,
             mask: None,
             mask_pass: None,
             show_path: None,
@@ -317,6 +320,106 @@ impl Effect {
     /// Keep `path`, the show's, as the one [`Effect::saved_path`] gives.
     pub(crate) fn keep_show_path(&mut self, path: String) {
         self.show_path = Some(path);
+    }
+
+    /// Keep a copy of the picture this effect is given for `for_ms` more,
+    /// for the settings window to show (see `given_till`); none: no longer.
+    pub fn show_given(&mut self, for_ms: u32) {
+        if for_ms == 0 {
+            self.given_till = None;
+            self.given = None;
+        } else {
+            self.given_till = Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(u64::from(for_ms)),
+            );
+        }
+    }
+
+    /// The copy of the picture this effect is given, while one is asked for
+    /// and made (see `given_till`). None as soon as its time is over,
+    /// whether the effect has been drawn since or not.
+    pub fn given_view(&self) -> Option<&wgpu::TextureView> {
+        let till = self.given_till?;
+        (std::time::Instant::now() < till)
+            .then(|| self.given.as_ref().map(|given| &given.view))
+            .flatten()
+    }
+
+    /// Whether a copy of what it is given is asked for now.
+    pub fn given_asked(&self) -> bool {
+        self.given_till.is_some_and(|till| std::time::Instant::now() < till)
+    }
+
+    /// Draw `input_view` into the copy (see `given_till`), made to its size
+    /// and kind.
+    fn copy_given(
+        &mut self,
+        context: &crate::renderer::context::GpuContext,
+        input_view: &wgpu::TextureView,
+        cmd_buffers: &mut Vec<wgpu::CommandBuffer>,
+    ) {
+        let from = input_view.texture();
+        let (size, format) = (from.size(), from.format());
+        if self
+            .given
+            .as_ref()
+            .is_none_or(|given| given.texture.size() != size || given.texture.format() != format)
+        {
+            let Ok(blit) = crate::renderer::blit::BlitPipeline::with_blend(
+                &context.device,
+                format,
+                wgpu::BlendState::REPLACE,
+            ) else {
+                return;
+            };
+            let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Effect: the picture as given"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.given = Some(super::GivenCopy {
+                texture,
+                view,
+                blit,
+            });
+        }
+        let Some(given) = self.given.as_ref() else {
+            return;
+        };
+        let bind = given.blit.create_bind_group(&context.device, input_view);
+        let mut encoder = context
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Effect As Given"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Effect As Given"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &given.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            given.blit.render(&mut pass, &bind);
+        }
+        cmd_buffers.push(encoder.finish());
     }
 
     /// Frames this effect has been run on a deck. Neutral crop and transform
@@ -881,6 +984,24 @@ impl Effect {
         };
         if !self.enabled {
             return;
+        }
+
+        // A reading of what the effect is given, asked for: copied out now.
+        if let Some(probe) = self.screen_probe.as_mut() {
+            probe.copy_from(context, input_view.texture(), cmd_buffers);
+        }
+
+        // A copy of what the effect is given, kept while asked for (see
+        // `given_till`): for the settings window to show in the layer's
+        // place. The effect itself runs as ever — nothing an output reads
+        // is touched.
+        if let Some(till) = self.given_till {
+            if std::time::Instant::now() >= till {
+                self.given_till = None;
+                self.given = None;
+            } else {
+                self.copy_given(context, input_view, cmd_buffers);
+            }
         }
 
         // Ensure user params buffer exists and update it (with modulation if available)

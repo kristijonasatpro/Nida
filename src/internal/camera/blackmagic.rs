@@ -8,8 +8,8 @@
 //! others till one comes.
 
 use super::{
-    choose, stalled, CallBack, CameraColour, CameraDeviceInfo, CameraMode, Found, Frame, Rate,
-    SignalSeen, Sink, RETRY_EVERY,
+    choose, stalled, CallBack, CameraColour, CameraDeviceInfo, CameraMode, Found, Frame,
+    FramePlanes, Rate, SignalSeen, Sink, RETRY_EVERY,
 };
 use crate::decklink::input::{
     self, Capture, Colorspace, Connection, InputDevice, Picture, Pixels, Taker,
@@ -143,6 +143,7 @@ impl Into {
             seen.height,
             match seen.pixels {
                 Some(Pixels::Uyvy) => "2vuy",
+                Some(Pixels::V210) => "v210 (ten bits)",
                 Some(Pixels::Bgra) => "BGRA",
                 None => "(a layout Nida does not read)",
             },
@@ -168,8 +169,23 @@ impl Taker for Into {
         let colour = sink.colour();
         let mut data = sink.buffer();
         let fresh = data.capacity() == 0;
-        let size = if picture.no_signal {
+        // Ten bits come as planes, kept so (see `read_planes`); a device
+        // with nothing plugged in shows black either way.
+        let mut planes = None;
+        let size = if picture.no_signal && picture.pixels == Some(Pixels::V210) {
+            // (Black as planes too: as RGBA, each coming and going of the
+            // signal made the camera's textures anew.)
+            black_planes(picture, &mut data, colour).map(|(size, as_planes)| {
+                planes = Some(as_planes);
+                size
+            })
+        } else if picture.no_signal {
             black(&mut data, picture.width, picture.height)
+        } else if picture.pixels == Some(Pixels::V210) {
+            read_planes(picture, &mut data, colour).map(|(size, as_planes)| {
+                planes = Some(as_planes);
+                size
+            })
         } else {
             read(picture, &mut data, colour)
         };
@@ -186,6 +202,7 @@ impl Taker for Into {
                     data,
                     width,
                     height,
+                    planes,
                 },
                 called,
                 Some(CallBack {
@@ -225,6 +242,8 @@ fn read(picture: &Picture<'_>, out: &mut Vec<u8>, colour: CameraColour) -> Optio
     }
     out.resize(width * height * 4, 0);
     match picture.pixels? {
+        // (Ten bits are kept as planes: see `read_planes`.)
+        Pixels::V210 => return None,
         Pixels::Uyvy => {
             let row = width.div_ceil(2) * 4;
             let pixels = super::avf::tight(picture.data, picture.row_bytes, row, height)?;
@@ -259,6 +278,147 @@ fn read(picture: &Picture<'_>, out: &mut Vec<u8>, colour: CameraColour) -> Optio
         blend_fields(out, width * 4);
     }
     Some((w, h))
+}
+
+/// A ten-bit picture ('v210') into planes in `out` — its luma samples, 16
+/// bits each with the ten at the top, then its colour samples, Cb and Cr
+/// side by side, half as many across — for the GPU to make the picture of
+/// (see `renderer::yuv_planes`): its size and how it is coded, or none for
+/// bytes that are not such a picture.
+///
+/// KJ, 8 Dec 2026: "will i have 10bit 422 capture via bm ultrastudio
+/// mini?" — the box gives ten bits; taken as '2vuy' they were eight from
+/// the first byte on.
+fn read_planes(
+    picture: &Picture<'_>,
+    out: &mut Vec<u8>,
+    colour: CameraColour,
+) -> Option<((u32, u32), FramePlanes)> {
+    let (w, h) = (picture.width, picture.height);
+    let (width, height) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
+    // Six pixels to sixteen bytes, whole groups to a row.
+    let groups = width.div_ceil(6);
+    if width == 0
+        || height == 0
+        || picture.row_bytes < groups * 16
+        || picture.data.len() < picture.row_bytes * height
+    {
+        return None;
+    }
+    let chroma_width = width.div_ceil(2);
+    out.clear();
+    out.resize(width * height * 2 + chroma_width * height * 4, 0);
+    let (luma, chroma) = out.split_at_mut(width * height * 2);
+    // A ten-bit sample at the top of its sixteen.
+    let put = |into: &mut [u8], at: usize, sample: u32| {
+        if let Some(two) = into.get_mut(at * 2..at * 2 + 2) {
+            #[allow(clippy::cast_possible_truncation)]
+            two.copy_from_slice(&(((sample & 0x3ff) << 6) as u16).to_le_bytes());
+        }
+    };
+    for row in 0..height {
+        let line = &picture.data[row * picture.row_bytes..][..groups * 16];
+        let luma = &mut luma[row * width * 2..(row + 1) * width * 2];
+        let chroma = &mut chroma[row * chroma_width * 4..(row + 1) * chroma_width * 4];
+        for (group, words) in line.as_chunks::<16>().0.iter().enumerate() {
+            let word = |i: usize| {
+                u32::from_le_bytes([words[i * 4], words[i * 4 + 1], words[i * 4 + 2], words[i * 4 + 3]])
+            };
+            let (first, second, third, fourth) = (word(0), word(1), word(2), word(3));
+            // Cb0 Y0 Cr0 | Y1 Cb1 Y2 | Cr1 Y3 Cb2 | Y4 Cr2 Y5
+            let ys = [
+                first >> 10,
+                second,
+                second >> 20,
+                third >> 10,
+                fourth,
+                fourth >> 20,
+            ];
+            let cbs = [first, second >> 10, third >> 20];
+            let crs = [first >> 20, third, fourth >> 10];
+            for (i, y) in ys.into_iter().enumerate() {
+                put(luma, group * 6 + i, y);
+            }
+            for i in 0..3 {
+                put(chroma, (group * 3 + i) * 2, cbs[i]);
+                put(chroma, (group * 3 + i) * 2 + 1, crs[i]);
+            }
+        }
+    }
+    if !picture.progressive {
+        blend_fields_16(luma, width * 2);
+        blend_fields_16(chroma, chroma_width * 4);
+    }
+    let (kr, kb) = match matrix_of(picture, colour) {
+        YuvStandardMatrix::Bt601 => (0.299, 0.114),
+        YuvStandardMatrix::Bt2020 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let chroma = (u32::try_from(chroma_width).ok()?, h);
+    Some((
+        (w, h),
+        FramePlanes {
+            chroma,
+            encoding: crate::renderer::yuv_planes::PlanesEncoding {
+                kr,
+                kb,
+                full_range: super::picture_range(colour, YuvRange::Limited) == YuvRange::Full,
+                depth: 10,
+            },
+        },
+    ))
+}
+
+/// A black picture as a ten-bit one's planes (see [`read_planes`]), of the
+/// size and coding `picture` would have.
+fn black_planes(
+    picture: &Picture<'_>,
+    out: &mut Vec<u8>,
+    colour: CameraColour,
+) -> Option<((u32, u32), FramePlanes)> {
+    let (width, height) = (
+        usize::try_from(picture.width).ok()?,
+        usize::try_from(picture.height).ok()?,
+    );
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let chroma_width = width.div_ceil(2);
+    let full_range = super::picture_range(colour, YuvRange::Limited) == YuvRange::Full;
+    let (kr, kb) = match matrix_of(picture, colour) {
+        YuvStandardMatrix::Bt601 => (0.299, 0.114),
+        YuvStandardMatrix::Bt2020 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let word = |code: u16| (code << 6).to_le_bytes();
+    out.clear();
+    out.extend(std::iter::repeat_n(word(if full_range { 0 } else { 64 }), width * height).flatten());
+    out.extend(std::iter::repeat_n(word(512), chroma_width * height * 2).flatten());
+    Some((
+        (picture.width, picture.height),
+        FramePlanes {
+            chroma: (u32::try_from(chroma_width).ok()?, picture.height),
+            encoding: crate::renderer::yuv_planes::PlanesEncoding {
+                kr,
+                kb,
+                full_range,
+                depth: 10,
+            },
+        },
+    ))
+}
+
+/// [`blend_fields`] for rows of 16-bit samples.
+fn blend_fields_16(samples: &mut [u8], row: usize) {
+    for pair in samples.chunks_exact_mut(row * 2) {
+        let (top, bottom) = pair.split_at_mut(row);
+        for (t, b) in top.as_chunks_mut::<2>().0.iter_mut().zip(bottom.as_chunks_mut::<2>().0) {
+            let mean = (u32::from(u16::from_le_bytes(*t)) + u32::from(u16::from_le_bytes(*b))).div_ceil(2);
+            let mean = u16::try_from(mean).unwrap_or(u16::MAX).to_le_bytes();
+            *t = mean;
+            *b = mean;
+        }
+    }
 }
 
 /// Two fields woven line by line into one picture, each line pair blended:
@@ -361,8 +521,10 @@ fn seen_signal(picture: &Picture<'_>, colour: CameraColour) -> Option<(SignalSee
         usize::try_from(picture.width).ok()?,
         usize::try_from(picture.height).ok()?,
     );
-    let yuv = picture.pixels? == Pixels::Uyvy;
-    let sampled = if yuv && picture.data.len() >= picture.row_bytes * height {
+    let pixels = picture.pixels?;
+    let yuv = pixels != Pixels::Bgra;
+    // (Its darks are looked at in eight-bit pictures only.)
+    let sampled = if pixels == Pixels::Uyvy && picture.data.len() >= picture.row_bytes * height {
         super::below_black(picture.data, picture.row_bytes, (width, height), (1, 2))
     } else {
         (0, 0)
@@ -370,7 +532,12 @@ fn seen_signal(picture: &Picture<'_>, colour: CameraColour) -> Option<(SignalSee
     let seen = SignalSeen {
         width: picture.width,
         height: picture.height,
-        format: if yuv { "2vuy" } else { "BGRA" }.into(),
+        format: match pixels {
+            Pixels::Uyvy => "2vuy",
+            Pixels::V210 => "v210, ten bits",
+            Pixels::Bgra => "BGRA",
+        }
+        .into(),
         matrix: super::avf::matrix_label(matrix_of(picture, colour)),
         full_range: yuv.then(|| super::picture_range(colour, YuvRange::Limited) == YuvRange::Full),
         ..SignalSeen::default()
@@ -405,6 +572,7 @@ fn open(
     prefer: Option<u32>,
     sink: &Arc<Sink>,
     signal: &Arc<Signal>,
+    ten_bit: bool,
 ) -> Result<Opened> {
     let name = &device.name;
     let found =
@@ -424,7 +592,8 @@ fn open(
         seen: None,
         signal: Arc::clone(signal),
     };
-    let capture = Capture::open(found.arrival, rate.code, Box::new(taker))
+    // (Ten bits, where its settings ask for them: see `CameraColour`.)
+    let capture = Capture::open(found.arrival, rate.code, ten_bit, Box::new(taker))
         .map_err(|e| anyhow!("'{name}' did not open: {e}"))?;
     Ok((capture, rate, found.connections, rates))
 }
@@ -442,8 +611,11 @@ pub(super) fn run(
     let name = &device.name;
     let mut mode = mode;
     let signal = Arc::new(Signal::default());
+    // Whether it is opened for ten bits — read once for each opening, and
+    // opened again when the setting is another.
+    let mut opened_ten_bit = sink.colour().ten_bit;
     let (mut capture, mut connections, mut rates, mut opened_code) =
-        match open(device, mode, None, sink, &signal) {
+        match open(device, mode, None, sink, &signal, opened_ten_bit) {
             Ok((capture, rate, connections, rates)) => {
                 log::info!(
                     "Camera '{name}' opened through Blackmagic's API at {}, on {}",
@@ -534,6 +706,14 @@ pub(super) fn run(
             capture = None;
             retry_at = now;
         }
+        if capture.is_some() && sink.colour().ten_bit != opened_ten_bit {
+            log::info!(
+                "Camera '{name}': opening it again for {} bits",
+                if opened_ten_bit { "eight" } else { "ten" }
+            );
+            capture = None;
+            retry_at = now;
+        }
         if sink.take_restart() {
             retry_at = now;
             if let Some(asked) = sink.take_mode() {
@@ -567,7 +747,8 @@ pub(super) fn run(
             sink.note_stop();
         }
         retry_at = now + RETRY_EVERY;
-        match open(device, mode, prefer, sink, &signal) {
+        opened_ten_bit = sink.colour().ten_bit;
+        match open(device, mode, prefer, sink, &signal, opened_ten_bit) {
             Ok((c, rate, offered, on_offer)) => {
                 opened_code = rate.code;
                 rates = on_offer;
@@ -646,6 +827,211 @@ mod tests {
             progressive: true,
             fps: Some(50.0),
         }
+    }
+
+    /// Six pixels of 'v210' — sixteen bytes — as their ten-bit samples.
+    fn v210(ys: [u32; 6], cbs: [u32; 3], crs: [u32; 3]) -> [u8; 16] {
+        let words = [
+            cbs[0] | ys[0] << 10 | crs[0] << 20,
+            ys[1] | cbs[1] << 10 | ys[2] << 20,
+            crs[1] | ys[3] << 10 | cbs[2] << 20,
+            ys[4] | crs[2] << 10 | ys[5] << 20,
+        ];
+        let mut bytes = [0; 16];
+        for (i, word) in words.into_iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The samples of a plane: 16 bits each, the ten at the top.
+    fn tens(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|two| {
+                let sample = u16::from_le_bytes(*two);
+                assert_eq!(sample & 0x3f, 0, "the ten bits at the top");
+                u32::from(sample >> 6)
+            })
+            .collect()
+    }
+
+    /// KJ, 8 Dec 2026: "will i have 10bit 422 capture via bm ultrastudio
+    /// mini?" A ten-bit picture ('v210') comes out as its planes with every
+    /// sample its own ten bits — luma for each pixel, colour for each pair
+    /// — whatever the row's padding, and a width that is no whole group of
+    /// six.
+    #[test]
+    fn a_ten_bit_picture_is_kept_as_its_planes() {
+        // Eight pixels a row (two groups, the second of two pixels), rows
+        // padded to 48 bytes; two rows.
+        let row = |base: u32| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&v210(
+                [base, base + 1, base + 2, base + 3, base + 4, base + 5],
+                [600, 601, 602],
+                [400, 401, 402],
+            ));
+            bytes.extend_from_slice(&v210(
+                [base + 6, base + 7, 0, 0, 0, 0],
+                [603, 0, 0],
+                [403, 0, 0],
+            ));
+            bytes.resize(48, 0xAA);
+            bytes
+        };
+        let data: Vec<u8> = [row(100), row(900)].concat();
+        let p = Picture {
+            width: 8,
+            height: 2,
+            ..picture(&data, 48, Pixels::V210, Colorspace::Rec709)
+        };
+        let mut out = Vec::new();
+        let (size, planes) = read_planes(&p, &mut out, CameraColour::default()).expect("read");
+        assert_eq!(size, (8, 2));
+        assert_eq!(planes.chroma, (4, 2), "colour for each pair of pixels, every row");
+        assert_eq!(planes.encoding.depth, 10);
+        assert!(!planes.encoding.full_range, "video levels unless set by hand");
+        assert!((planes.encoding.kr - 0.2126).abs() < 1e-9, "BT.709 as the device says");
+        assert_eq!(out.len(), 8 * 2 * 2 + 4 * 2 * 4);
+        let luma = tens(&out[..32]);
+        assert_eq!(luma[..8], [100, 101, 102, 103, 104, 105, 106, 107]);
+        assert_eq!(luma[8..], [900, 901, 902, 903, 904, 905, 906, 907]);
+        let colour = tens(&out[32..]);
+        // Cb then Cr, pair by pair; the same in both rows.
+        assert_eq!(colour[..8], [600, 400, 601, 401, 602, 402, 603, 403]);
+        assert_eq!(colour[8..], colour[..8]);
+        // Set by hand, its range and matrix are the ones read with.
+        let by_hand = CameraColour {
+            range: crate::engine::value::camera::CameraRange::Full,
+            matrix: crate::engine::value::camera::CameraMatrix::Bt601,
+            ten_bit: true,
+        };
+        let (_, planes) = read_planes(&p, &mut out, by_hand).expect("read");
+        assert!(planes.encoding.full_range);
+        assert!((planes.encoding.kr - 0.299).abs() < 1e-9);
+        // Bytes that are no such picture are not read.
+        let short = Picture {
+            width: 8,
+            height: 2,
+            ..picture(&data[..60], 48, Pixels::V210, Colorspace::Rec709)
+        };
+        assert!(read_planes(&short, &mut out, CameraColour::default()).is_none());
+        assert!(read(&p, &mut out, CameraColour::default()).is_none(), "not as RGBA");
+    }
+
+    /// A measurement (`-- --ignored eight_against_ten --nocapture`): the
+    /// same greys and colours read the eight-bit way (yuvutils, RGBA bytes)
+    /// and the ten-bit way (planes, the GPU), side by side as eight-bit
+    /// code values. Max5, 9 Dec 2026: the ten-bit picture of one scene
+    /// came 0.7–1.6 levels darker than the eight-bit one.
+    ///
+    /// What it showed (the mini, 9 Dec 2026): the ten-bit way is the
+    /// formula's own value to 0.02 of a level — grey Y 180 → 190.92 for
+    /// 190.96; the EIGHT-bit way reads bright: 192 there, 239 for 237.53
+    /// at Y 220, 131 for 130.41 at Y 128, 215 / 146 / 98 for a colour that
+    /// is 213.37 / 144.90 / 96.87. Up to a level and a half, growing with
+    /// the level: the difference Max5 saw is the eight-bit conversion's
+    /// (yuvutils' `uyvy422_to_rgba`), older than ten bits, and left as it
+    /// is — it is the look of every show so far.
+    #[test]
+    #[ignore = "a measurement"]
+    fn eight_against_ten_bits_of_the_same_colours() {
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            return;
+        };
+        // (Y, Cb, Cr) as eight-bit codes; the ten-bit ones are four times.
+        let colours: [(u32, u32, u32); 12] = [
+            (16, 128, 128),
+            (20, 128, 128),
+            (32, 128, 128),
+            (48, 128, 128),
+            (64, 128, 128),
+            (100, 128, 128),
+            (128, 128, 128),
+            (180, 128, 128),
+            (220, 128, 128),
+            (235, 128, 128),
+            (100, 150, 110),
+            (150, 100, 160),
+        ];
+        // Eight bits: six pixels of each colour, UYVY.
+        let mut eight = Vec::new();
+        let mut ten = Vec::new();
+        for (y, cb, cr) in colours {
+            #[allow(clippy::cast_possible_truncation)]
+            let (y8, cb8, cr8) = (y as u8, cb as u8, cr as u8);
+            eight.extend_from_slice(&[cb8, y8, cr8, y8, cb8, y8, cr8, y8, cb8, y8, cr8, y8]);
+            ten.extend_from_slice(&v210([y * 4; 6], [cb * 4; 3], [cr * 4; 3]));
+        }
+        let width = 6 * 12;
+        let p8 = Picture {
+            width,
+            height: 1,
+            ..picture(&eight, eight.len(), Pixels::Uyvy, Colorspace::Rec709)
+        };
+        let mut rgba = Vec::new();
+        read(&p8, &mut rgba, CameraColour::default()).expect("eight bits read");
+        let p10 = Picture {
+            width,
+            height: 1,
+            ..picture(&ten, ten.len(), Pixels::V210, Colorspace::Rec709)
+        };
+        let mut planes_bytes = Vec::new();
+        let (_, planes) = read_planes(&p10, &mut planes_bytes, CameraColour::default()).expect("ten");
+        let maker = crate::renderer::yuv_planes::YuvPlanes::new(&gpu.device);
+        let mut picture = maker.picture(&gpu.device, "m", (width, 1), planes.chroma);
+        let (luma, colour) = planes_bytes.split_at(width as usize * 2);
+        let made = maker
+            .convert(&gpu.device, &gpu.queue, &mut picture, luma, colour, planes.encoding)
+            .expect("fits");
+        gpu.submit([made]);
+        let light = crate::renderer::yuv_planes::tests::read(&gpu, &picture);
+        let coded = |l: f32| {
+            let l = f64::from(l);
+            let c = if l <= 0.003_130_8 {
+                l * 12.92
+            } else {
+                1.055 * l.powf(1.0 / 2.4) - 0.055
+            };
+            c * 255.0
+        };
+        for (i, (y, cb, cr)) in colours.into_iter().enumerate() {
+            let at = i * 6 + 2;
+            let e = &rgba[at * 4..at * 4 + 3];
+            let t = light[at];
+            let exact = (f64::from(y) - 16.0) / 219.0 * 255.0;
+            eprintln!(
+                "Y {y:3} Cb {cb:3} Cr {cr:3}: eight bits {:3} {:3} {:3}   ten bits {:6.2} {:6.2} {:6.2}   (grey exact {exact:6.2})",
+                e[0], e[1], e[2], coded(t[0]), coded(t[1]), coded(t[2])
+            );
+        }
+    }
+
+    /// Woven fields of a ten-bit picture are blended line pair by line
+    /// pair, as an eight-bit one's are.
+    #[test]
+    fn a_ten_bit_pictures_woven_fields_are_blended() {
+        let row = |y: u32| v210([y; 6], [512; 3], [512; 3]).to_vec();
+        let data: Vec<u8> = [row(100), row(301)].concat();
+        let p = Picture {
+            width: 6,
+            height: 2,
+            progressive: false,
+            ..picture(&data, 16, Pixels::V210, Colorspace::Rec709)
+        };
+        let mut out = Vec::new();
+        read_planes(&p, &mut out, CameraColour::default()).expect("read");
+        // (Blended at sixteen bits: the half a ten-bit step is kept.)
+        let luma: Vec<u16> = out[..24]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|two| u16::from_le_bytes(*two))
+            .collect();
+        assert!(luma.iter().all(|y| *y == u16::midpoint(100 * 64, 301 * 64)), "{luma:?}");
     }
 
     /// A device's YUV is read at video range: its black (16) is black, its

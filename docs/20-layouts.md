@@ -167,7 +167,7 @@ channel in Preview, its camera is off; in a panel so narrow that a clip's
 buttons and time left would run under it, the camera is left out. Over the
 API: `{"SaveStill": {}}` to `POST /api/command` saves Main,
 `{"SaveStill": {"channel_uuid": "…"}}` a channel's picture as it was last
-drawn (a channel nothing shows is not drawn for it).
+drawn (a channel nothing shows is not drawn for it). With `"quiet": true` no notice is shown in the control window when it is saved (the log still names the file; one that is not saved is still said): for a program taking stills of a show someone is running.
 
 Along the foot of each tile are the decks layered in the channel: click one
 for its settings, double-click to adjust it, right-click to take it to Main on

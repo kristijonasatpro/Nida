@@ -886,7 +886,7 @@ impl EngineLoop {
         // the next (see `wait_for_gpu`).
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&done);
-        varda.gpu_context().queue.on_submitted_work_done(move || {
+        varda.gpu_context().when_work_done(move || {
             flag.store(true, std::sync::atomic::Ordering::Release);
         });
         self.gpu_done.push_back(done);
@@ -1284,8 +1284,7 @@ mod tests {
             gpu.submit(std::iter::empty());
             let done = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&done);
-            gpu.queue
-                .on_submitted_work_done(move || flag.store(true, Ordering::Release));
+            gpu.when_work_done(move || flag.store(true, Ordering::Release));
             engine.gpu_done.push_back(Arc::clone(&done));
             let waited = engine.wait_for_gpu();
             assert!(done.load(Ordering::Acquire), "told the GPU finished");

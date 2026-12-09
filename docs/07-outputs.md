@@ -82,6 +82,28 @@ every app switch with Stage Manager on — costs that output those frames and
 nothing else: the other outputs, the control window, the recording and the
 stream keep going.
 
+### When a screen does not show every frame
+
+The frame rate in the top bar is the show's own: how many frames Nida drew.
+A screen can still show fewer — the GPU full, so that macOS gives the screen
+its frame a refresh late; a screen behind a dock that is drawn by software; a
+screen at a rate the show's frames do not fit. The show then reads 60/60 with
+no late frame while the picture on that screen stutters.
+
+Nida reads from macOS when each frame of each output window reached its
+screen, and counts those of the last five seconds that came up later than
+the show's rate and the screen's own explain, the frame before each held
+meanwhile. (A show at 50 on a 60 Hz screen has every sixth frame up two
+refreshes by the rates alone: that is not counted. One up three is.) From
+three in five seconds the output says so on its row in the Outputs panel —
+**⚠ 9 frames late on its screen in the last 5 s**, yellow, or red above
+fifteen (three a second); the top bar's FPS figure takes that colour, its
+hover text names the output, and its popover lists such outputs. In the API
+it is `pacing.outputs[].on_screen.held_frames`, any number of them, and
+`pacing.held_frames` for the output with the most. A frame never shown at
+all is `on_screen.dropped`, and is not in the figure: a window behind another
+shows none.
+
 ## SDR Precision
 
 Every output has an **SDR precision** choice:

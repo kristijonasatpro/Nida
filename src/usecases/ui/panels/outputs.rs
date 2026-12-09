@@ -112,6 +112,21 @@ pub(super) fn render_output_section(ui: &mut egui::Ui, data: &UIData, actions: &
                     // Target label
                     ui.label(egui::RichText::new(&output.target_label).small().weak());
 
+                    // Its screen not showing every frame: said here, by the
+                    // output it is true of (the show's own frame rate, in
+                    // the top bar, stays at its target meanwhile).
+                    if super::monitoring::held_said(output.held_frames) {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "⚠ {}",
+                                super::monitoring::held_text(output.held_frames)
+                            ))
+                            .small()
+                            .color(super::monitoring::late_color(output.held_frames)),
+                        )
+                        .on_hover_text(super::monitoring::HELD_FRAMES);
+                    }
+
                     // Audio passthrough health (active outputs with audio only)
                     if let Some(audio) = &output.audio_passthrough {
                         let color = if audio.frames_dropped > 0 {
@@ -1642,12 +1657,40 @@ mod tests {
             resolved_presentation: resolved,
             audio_passthrough: None,
             delivery: None,
+            held_frames: 0,
             preview_width: 1920,
             preview_height: 1080,
             source: None,
             audio_bus: None,
             led: None,
         }
+    }
+
+    /// An output whose screen is not showing every frame says so on its own
+    /// row — and one that is, nothing.
+    #[test]
+    fn an_output_whose_screen_holds_frames_says_so_on_its_row() {
+        let mut data = UIData::test_fixture();
+        let mut led = sample_output(crate::engine::value::render::ResolvedPresentation::default());
+        led.name = "LED".into();
+        led.held_frames = 9;
+        let mut tribuna = led.clone();
+        tribuna.uuid = "out00002".into();
+        tribuna.name = "tribuna".into();
+        // One or two in five seconds are not said.
+        tribuna.held_frames = 2;
+        data.outputs = vec![led, tribuna];
+        let mut actions = UIActions::new();
+        let harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(420.0, 900.0))
+            .build_ui(|ui| {
+                render_output_section(ui, &data, &mut actions);
+            });
+        let said: Vec<_> = harness
+            .query_all_by_label_contains("late on its screen")
+            .collect();
+        assert_eq!(said.len(), 1, "the one output's");
+        harness.get_by_label("⚠ 9 frames late on its screen in the last 5 s");
     }
 
     #[test]

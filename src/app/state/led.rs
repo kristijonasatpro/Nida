@@ -77,6 +77,9 @@ impl super::super::VardaApp {
         config.led = Some(layout);
         let uuid = config.uuid.clone();
         self.output.pending_output_creates.push(config);
+        if let Some(monitor) = monitor {
+            self.screen_chosen_for(&uuid, monitor);
+        }
         CommandResult::OkWithId { uuid }
     }
 

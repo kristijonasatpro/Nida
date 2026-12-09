@@ -303,6 +303,26 @@ pub(crate) fn forget_panels() {
     *PANELS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+/// The display a monitor is (a `CGDirectDisplayID`); none but on a Mac.
+pub(crate) fn display_of(handle: &MonitorHandle) -> Option<u32> {
+    display_id(handle)
+}
+
+/// Write `lines` — two, the first the bolder — in a band on screen `display`
+/// for some seconds, over whatever covers it: what an output lying over the
+/// control window is, and the way out (see `app::over_controls_hint`). A
+/// window of macOS's over the picture, not in it: no stream, recording or
+/// other screen shows it. Asked again while one is up, it stays up as long
+/// from then. A Mac's screens only.
+pub fn hint(display: u32, lines: (String, String)) {
+    platform::hint(display, lines);
+}
+
+/// Take the hint down, if one is up.
+pub fn clear_hint() {
+    platform::clear_hint();
+}
+
 /// Put each screen's label big on it for a couple of seconds — `screens`,
 /// (display, text) — so two alike can be told apart. A Mac's screens only.
 pub fn identify(screens: Vec<(u32, String)>) {
@@ -452,6 +472,133 @@ mod platform {
         });
     }
 
+    /// How long a hint stays up.
+    const HINT_FOR: std::time::Duration = std::time::Duration::from_secs(8);
+
+    thread_local! {
+        /// The hint that is up, and how many have been asked for: one taken
+        /// down by its own timer only if none was asked for since. Main
+        /// thread only, like the window itself.
+        static HINT: std::cell::RefCell<(u64, Option<Retained<NSWindow>>)> =
+            const { std::cell::RefCell::new((0, None)) };
+    }
+
+    pub(super) fn hint(display: u32, lines: (String, String)) {
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let Some((_, screen)) = screens(mtm).into_iter().find(|(number, _)| *number == display)
+            else {
+                return;
+            };
+            let window = band(mtm, &screen, &lines.0, &lines.1);
+            // (Closed outside the borrow: whatever closing a window sets
+            // off finds `HINT` free.)
+            let (asked, old) = HINT.with_borrow_mut(|(asked, up)| {
+                *asked += 1;
+                (*asked, up.replace(window))
+            });
+            if let Some(old) = old {
+                old.close();
+            }
+            let _ = dispatch2::DispatchQueue::main().after(
+                dispatch2::DispatchTime::try_from(HINT_FOR).unwrap_or(dispatch2::DispatchTime::NOW),
+                move || {
+                    let old = HINT.with_borrow_mut(|(latest, up)| {
+                        if *latest == asked {
+                            up.take()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(old) = old {
+                        old.close();
+                    }
+                },
+            );
+        });
+    }
+
+    pub(super) fn clear_hint() {
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            let old = HINT.with_borrow_mut(|(asked, up)| {
+                *asked += 1;
+                up.take()
+            });
+            if let Some(old) = old {
+                old.close();
+            }
+        });
+    }
+
+    /// Where a hint's band lies on a screen of `frame` (left, bottom, width,
+    /// height, in points): four fifths of its width, in its upper third,
+    /// four times its text's size high — and that size.
+    pub(super) fn band_on(frame: [f64; 4]) -> ([f64; 4], f64) {
+        let [left, bottom, width, height] = frame;
+        // (A thirty-second of the screen's height — less on a narrow or an
+        // upright screen, where the longer line would not fit at that.)
+        let text = (height / 32.0).min(width * 0.8 / 40.0);
+        let band = [
+            left + width * 0.1,
+            bottom + height * 0.7 - text * 2.0,
+            width * 0.8,
+            text * 4.0,
+        ];
+        (band, text)
+    }
+
+    /// A dark band on `screen` with two lines in it, above full-screen
+    /// output windows; it lets clicks through and never takes the keyboard.
+    fn band(mtm: MainThreadMarker, screen: &NSScreen, first: &str, second: &str) -> Retained<NSWindow> {
+        let of_screen = screen.frame();
+        let ([left, bottom, width, height], text) = band_on([
+            of_screen.origin.x,
+            of_screen.origin.y,
+            of_screen.size.width,
+            of_screen.size.height,
+        ]);
+        let frame = NSRect::new(NSPoint::new(left, bottom), NSSize::new(width, height));
+        // SAFETY: a borderless window, on the main thread; kept in `HINT`
+        // until it is closed.
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer_screen(
+                NSWindow::alloc(mtm),
+                NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+                Some(screen),
+            )
+        };
+        // SAFETY: closed by `HINT`'s keepers, which hold it until then.
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.8)));
+        window.setIgnoresMouseEvents(true);
+        // Above full-screen output windows.
+        window.setLevel(1001);
+        let line = |words: &str, font: &NSFont, from_bottom: f64| {
+            let label = NSTextField::labelWithString(&NSString::from_str(words), mtm);
+            label.setFont(Some(font));
+            label.setTextColor(Some(&NSColor::whiteColor()));
+            label.setAlignment(NSTextAlignment::Center);
+            label.setFrame(NSRect::new(
+                NSPoint::new(0.0, from_bottom),
+                NSSize::new(width, text * 1.4),
+            ));
+            if let Some(content) = window.contentView() {
+                content.addSubview(&label);
+            }
+        };
+        line(first, &NSFont::boldSystemFontOfSize(text), text * 2.0);
+        line(second, &NSFont::systemFontOfSize(text * 0.85), text * 0.6);
+        window.setFrame_display(frame, true);
+        window.orderFrontRegardless();
+        window
+    }
+
     /// A see-through window over all of `screen` with `text` big in its
     /// middle; it lets clicks through.
     fn overlay(mtm: MainThreadMarker, screen: &NSScreen, text: &str) -> Retained<NSWindow> {
@@ -510,11 +657,40 @@ mod platform {
     }
 
     pub(super) fn identify(_labels: Vec<(u32, String)>) {}
+
+    pub(super) fn hint(_display: u32, _lines: (String, String)) {}
+
+    pub(super) fn clear_hint() {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hint's band lies within its screen wherever the screen lies on
+    /// the desktop, and its two lines fit in it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_hints_band_lies_within_its_screen() {
+        for screen in [
+            [0.0, 0.0, 1920.0, 1080.0],
+            [-3840.0, 0.0, 3840.0, 2160.0],
+            [1512.0, -200.0, 1512.0, 982.0],
+            [0.0, 1080.0, 3840.0, 1824.0],
+            [0.0, 0.0, 1024.0, 768.0],
+            [1920.0, -420.0, 1080.0, 1920.0],
+        ] {
+            let ([left, bottom, width, height], text) = super::platform::band_on(screen);
+            assert!(left >= screen[0] && left + width <= screen[0] + screen[2], "{screen:?}");
+            assert!(bottom >= screen[1] && bottom + height <= screen[1] + screen[3], "{screen:?}");
+            assert!(bottom > screen[1] + screen[3] / 2.0, "in the upper half: {screen:?}");
+            // Two lines of 1.4 of the text's size, and room under and over.
+            assert!(height >= text * (0.6 + 1.4 + 1.4), "{screen:?}");
+            // The first line, 41 letters and a name of 24, at some 0.6 of
+            // its size a letter, bold.
+            assert!(width >= 65.0 * 0.6 * text, "the longest line fits: {screen:?}");
+        }
+    }
 
     /// A screen's panel is asked of macOS once, not every second (listing
     /// its modes held the show while the Studio switched apps); asked again

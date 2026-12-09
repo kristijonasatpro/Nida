@@ -166,6 +166,11 @@ impl LedDraw<'_> {
 }
 
 impl VardaApp {
+    /// Tell every stream input to stop (a quit: see `stream::ended_within`).
+    pub fn stop_stream_inputs(&mut self) {
+        self.external_io.stream_manager.stop_all();
+    }
+
     /// Spawn background threads to create decks from file paths and shaders.
     /// Each thread creates a full Deck (CPU decode + GPU upload) and sends
     /// the result via the channel. The render loop polls for completed decks.
@@ -695,9 +700,28 @@ impl VardaApp {
             .update(&self.context.device, &self.context.queue);
 
         // Update stream receiver frames
-        self.external_io
+        let made = self
+            .external_io
             .stream_manager
             .update(&self.context.device, &self.context.queue);
+        // (A picture of more than eight bits, made from its planes.)
+        if !made.is_empty() {
+            self.context.submit(made);
+        }
+        // …and say what turned: a stream that stopped looks live for as
+        // long as its last picture stays up.
+        for news in self.external_io.stream_manager.take_news() {
+            use crate::stream::StreamNews;
+            match news {
+                StreamNews::Stopped { url } => self.notify_error(format!(
+                    "Stream '{url}' stopped sending: its last picture stays up till it is back"
+                )),
+                StreamNews::Back { url } => self.notify_info(format!("Stream '{url}' is back")),
+                StreamNews::CannotConnect { url, why } => {
+                    self.notify_error(format!("Stream '{url}' cannot connect: {why}"));
+                }
+            }
+        }
 
         // Pump HTML (Servo) instances and upload their frames
         self.external_io
@@ -2184,6 +2208,7 @@ impl VardaApp {
         }
         self.release_lost_displays();
         self.adopt_awaited_displays();
+        self.put_back_strayed_outputs();
         self.follow_output_screens();
         self.warn_on_uneven_rates();
         // Only a running app with an event loop gets here — never the test
@@ -2957,6 +2982,128 @@ fn lut_in_full(
 mod tests {
     use super::*;
     use crate::surface::{BoundingBox, ContentMapping};
+
+    /// A ten-bit stream as an input, on Main: its picture is made from its
+    /// planes at its bits (see `stream::Deep`) and drawn through the show
+    /// like any other input's — the bars' colours on Main, no GPU error,
+    /// the input not taken out of the show (its texture is of another kind
+    /// than an eight-bit stream's: whatever draws it must take both).
+    #[test]
+    fn a_ten_bit_stream_input_is_drawn_on_main_from_its_planes() {
+        use crate::engine::{CommandResult, EngineCommand, InputSource};
+        use crate::mixer::{MainSource, MixMode};
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            return;
+        };
+        if !crate::renderer::yuv_planes::YuvPlanes::supported(&gpu.device) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let playlist = dir.path().join("ten.m3u8");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "smptebars=size=640x360:rate=25", "-t", "6"])
+            .args(["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-crf", "10", "-tag:v", "hvc1"])
+            .args(["-g", "25", "-colorspace", "bt709", "-color_range", "tv"])
+            .args(["-f", "hls", "-hls_time", "1", "-hls_list_size", "0"])
+            .arg(&playlist)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        let Ok(mut app) = VardaApp::new(gpu, &crate::testing::headless_config()) else {
+            return;
+        };
+        let CommandResult::OkWithId { uuid: input } = app.execute_command(EngineCommand::AddInput {
+            source: InputSource::Hls {
+                url: playlist.to_string_lossy().into_owned(),
+            },
+            name: None,
+            audio: None,
+        }) else {
+            panic!("a stream input");
+        };
+        for cmd in [
+            EngineCommand::SetMixMode {
+                mode: MixMode::Program,
+            },
+            EngineCommand::TakeToMain {
+                source: MainSource::Channel(input),
+                fade: false,
+            },
+        ] {
+            assert!(matches!(app.execute_command(cmd), CommandResult::Ok));
+        }
+        let frame = |app: &mut VardaApp| {
+            app.advance_frame_state();
+            app.render_mixer_frame();
+            app.update_notifications();
+        };
+        let began = std::time::Instant::now();
+        let mut shown = 0;
+        while shown < 10 && began.elapsed() < std::time::Duration::from_secs(12) {
+            frame(&mut app);
+            if app.external_io.stream_manager.bits(0).is_some() {
+                shown += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(app.external_io.stream_manager.bits(0), Some(10), "ten bits kept");
+        assert_eq!(app.context.errors.fault_count(), 0, "no GPU error");
+
+        // Main, in the middle of the bars' yellow (the second of seven).
+        let main = app.mixer.composite_texture();
+        assert_eq!(main.format(), wgpu::TextureFormat::Rgba16Float);
+        let at = wgpu::Origin3d {
+            x: main.width() * 3 / 14,
+            y: main.height() * 3 / 10,
+            z: 0,
+        };
+        let buffer = app.context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("a pixel of Main"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = app
+            .context
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: main,
+                mip_level: 0,
+                origin: at,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        app.context.submit([encoder.finish()]);
+        let slice = buffer.slice(..8);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = app.context.device.poll(wgpu::PollType::wait_indefinitely());
+        let bytes = slice.get_mapped_range().expect("mapped");
+        let half = |i: usize| half::f16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]).to_f32();
+        let yellow = [half(0), half(1), half(2)];
+        // 75 % bars: yellow is 0.75, 0.75, 0 as coded — 0.52 in light.
+        assert!(
+            (yellow[0] - 0.52).abs() < 0.05 && (yellow[1] - 0.52).abs() < 0.05 && yellow[2] < 0.03,
+            "the bars' yellow on Main: {yellow:?}"
+        );
+    }
 
     /// An LED screen's draw says whether its picture is code values in both
     /// its forms: a window's, and an output's without one.

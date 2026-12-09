@@ -100,6 +100,15 @@ fn capture_target_row(
     }
 }
 
+/// A library row's id: by what the row is of (an address, a source's
+/// name — one row each), not by its place in the list. By its place, a row
+/// held in a drag became ANOTHER source as the list changed under it — an
+/// input deleted, a source gone from the network — and the drop put that
+/// one in the show (Codex 68, 9 Dec 2026).
+fn row_id(list: &str, of: &str) -> egui::Id {
+    egui::Id::new((list, of))
+}
+
 /// Render a stream/URL library entry as a single row.
 ///
 /// The remove button is reserved on the right (via a right-to-left layout) and
@@ -507,8 +516,8 @@ pub(super) fn render_library_panel(ui: &mut egui::Ui, data: &UIData, actions: &m
                                         egui::RichText::new("No NDI sources found").small().weak(),
                                     );
                                 }
-                                for (i, name) in data.ndi_sources.iter().enumerate() {
-                                    let item_id = egui::Id::new(("lib_ndi", i));
+                                for name in &data.ndi_sources {
+                                    let item_id = row_id("lib_ndi", name);
                                     ui.dnd_drag_source(
                                         item_id,
                                         LibraryDrag::Ndi(name.clone()),
@@ -603,8 +612,8 @@ pub(super) fn render_library_panel(ui: &mut egui::Ui, data: &UIData, actions: &m
                                 }
 
                                 // Existing SRT configs as draggable cards
-                                for (i, entry) in data.srt_library_configs.iter().enumerate() {
-                                    let item_id = egui::Id::new(("lib_srt", i));
+                                for entry in &data.srt_library_configs {
+                                    let item_id = row_id("lib_srt", &entry.url);
                                     let status_color = if entry.connected {
                                         egui::Color32::from_rgb(100, 220, 100)
                                     } else {
@@ -687,8 +696,8 @@ pub(super) fn render_library_panel(ui: &mut egui::Ui, data: &UIData, actions: &m
                                     ui.data_mut(|d| d.insert_temp(adding_id, true));
                                 }
 
-                                for (i, entry) in data.hls_library_configs.iter().enumerate() {
-                                    let item_id = egui::Id::new(("lib_hls", i));
+                                for entry in &data.hls_library_configs {
+                                    let item_id = row_id("lib_hls", &entry.url);
                                     let status_color = if entry.connected {
                                         egui::Color32::from_rgb(100, 220, 100)
                                     } else {
@@ -765,8 +774,8 @@ pub(super) fn render_library_panel(ui: &mut egui::Ui, data: &UIData, actions: &m
                                     ui.data_mut(|d| d.insert_temp(adding_id, true));
                                 }
 
-                                for (i, entry) in data.dash_library_configs.iter().enumerate() {
-                                    let item_id = egui::Id::new(("lib_dash", i));
+                                for entry in &data.dash_library_configs {
+                                    let item_id = row_id("lib_dash", &entry.url);
                                     let status_color = if entry.connected {
                                         egui::Color32::from_rgb(100, 220, 100)
                                     } else {
@@ -906,8 +915,8 @@ pub(super) fn render_library_panel(ui: &mut egui::Ui, data: &UIData, actions: &m
                                     ui.data_mut(|d| d.insert_temp(adding_id, true));
                                 }
 
-                                for (i, entry) in data.rtmp_library_configs.iter().enumerate() {
-                                    let item_id = egui::Id::new(("lib_rtmp", i));
+                                for entry in &data.rtmp_library_configs {
+                                    let item_id = row_id("lib_rtmp", &entry.url);
                                     let status_color = if entry.connected {
                                         egui::Color32::from_rgb(100, 220, 100)
                                     } else {
@@ -984,8 +993,8 @@ pub(super) fn render_library_panel(ui: &mut egui::Ui, data: &UIData, actions: &m
                             ui.data_mut(|d| d.insert_temp(adding_id, true));
                         }
 
-                        for (i, entry) in data.html_library_configs.iter().enumerate() {
-                            let item_id = egui::Id::new(("lib_html", i));
+                        for entry in &data.html_library_configs {
+                            let item_id = row_id("lib_html", &entry.url);
                             let status_color = if entry.active {
                                 egui::Color32::from_rgb(100, 220, 100)
                             } else {

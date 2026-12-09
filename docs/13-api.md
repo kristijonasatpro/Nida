@@ -113,12 +113,20 @@ watch the GPU — next to the operator. What keeps that safe:
   `pacing.late_frames`: of the last five seconds, the refreshes that showed
   no new frame — missed by frames started more than half a frame late, or
   the frames the show fell short of its rate by (a figure for those five seconds, not a
-  count that only rises: read it a few times). `pacing.tiles_resting` lists the inputs,
+  count that only rises: read it a few times). Both are the show's own: a screen can
+  still show fewer frames than Nida drew. `pacing.held_frames` says so — of the last
+  five seconds' frames, those that came up on an output's screen later than the two
+  rates explain, on the output with the most (`pacing.outputs[].on_screen.held_frames` for each). `pacing.tiles_resting` lists the inputs,
   off air and heavy to draw, whose tiles are left undrawn for a while because
   drawing them made frames start late. Where the Mac tells, `pacing.gpu_busy_pct` is the
   whole GPU's use and `pacing.gpu_time` Nida's over the last second, by
   part of the app and command buffer, in milliseconds a second. Sampling
   them changes nothing.
+- **Colours are code values.** A shader's colour setting (`screen_color`,
+  `target_color`, a border's) is red, green and blue as sRGB code values,
+  0–1 — what a screen's colour picker reads — and its fourth number how
+  solid, as it is. Nida makes them light for the shader. A colour layer's
+  own colour (`SetDeckColor`) is light already.
 - **Undo is shared.** Edits sent over the API that can be undone go into
   the same history as the operator's: his Undo can take back the agent's
   change, and the agent's edit can push his last step further back. Live

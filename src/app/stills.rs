@@ -21,7 +21,7 @@ impl VardaApp {
     /// same breath has left undrawn. Nothing is drawn for it that the show
     /// would not draw: a channel's picture is the one it was last drawn
     /// with — this frame's, for the channel in Preview.
-    pub(super) fn cmd_save_still(&mut self, channel_uuid: Option<&str>) -> CommandResult {
+    pub(super) fn cmd_save_still(&mut self, channel_uuid: Option<&str>, quiet: bool) -> CommandResult {
         let what = match channel_uuid {
             None => "Main",
             Some(uuid) => {
@@ -44,7 +44,7 @@ impl VardaApp {
         match self.stills.ask(what, folder) {
             Ok(asked) => {
                 self.stills_asked
-                    .push((channel_uuid.map(str::to_string), asked));
+                    .push((channel_uuid.map(str::to_string), asked.quietly(quiet)));
                 CommandResult::Ok
             }
             Err(why) => refused(&why),
@@ -86,6 +86,8 @@ impl VardaApp {
     pub(super) fn report_stills(&mut self) {
         for landed in self.stills.landed() {
             match landed.saved {
+                // (Asked for quietly: in the log, not in the window.)
+                Ok(_) if landed.quiet => {}
                 Ok(path) => self.session.notifications.info(format!(
                     "📷 {}'s picture saved: {}",
                     landed.what,
@@ -144,6 +146,7 @@ mod tests {
     fn still(channel_uuid: Option<&str>) -> EngineCommand {
         EngineCommand::SaveStill {
             channel_uuid: channel_uuid.map(str::to_string),
+            quiet: false,
         }
     }
 
@@ -299,6 +302,45 @@ mod tests {
         );
     }
 
+    /// A program taking stills of a show someone is running (Max5's
+    /// measurements on KJ's show, Dec 2026) asks quietly: the file is
+    /// saved, and the control window is not told of it — where a still the
+    /// operator asked for is.
+    #[test]
+    fn a_still_asked_for_quietly_is_saved_with_no_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = headless_app(dir.path());
+        frame(&mut app);
+        ok(
+            &mut app,
+            EngineCommand::SaveStill {
+                channel_uuid: None,
+                quiet: true,
+            },
+        );
+        let files = |dir: &Path| std::fs::read_dir(dir).map_or(0, Iterator::count);
+        let asked = Instant::now();
+        while files(dir.path()) == 0 && asked.elapsed() < Duration::from_secs(30) {
+            frame(&mut app);
+            app.update_notifications();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(files(dir.path()), 1, "saved");
+        // Its outcome has landed (its file is there) and been heard of:
+        // nothing said of it.
+        let waited = Instant::now();
+        while waited.elapsed() < Duration::from_millis(400) {
+            frame(&mut app);
+            app.update_notifications();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(of_stills(&app).is_empty(), "{:?}", of_stills(&app));
+        ok(&mut app, still(None));
+        let said = said_of_stills(&mut app, 1);
+        assert_eq!(said.len(), 1, "only the one asked for aloud: {said:?}");
+        assert!(said[0].contains("saved"), "{said:?}");
+    }
+
     /// Only a whole path stands in for Downloads: one that hangs on where
     /// Nida was started from is not gone by.
     #[test]
@@ -318,11 +360,14 @@ mod tests {
         let read = |json: &str| serde_json::from_str::<EngineCommand>(json).expect(json);
         assert!(matches!(
             read(r#"{"SaveStill": {}}"#),
-            EngineCommand::SaveStill { channel_uuid: None }
+            EngineCommand::SaveStill {
+                channel_uuid: None,
+                quiet: false
+            }
         ));
         assert!(matches!(
             read(r#"{"SaveStill": {"channel_uuid": "abc"}}"#),
-            EngineCommand::SaveStill { channel_uuid: Some(uuid) } if uuid == "abc"
+            EngineCommand::SaveStill { channel_uuid: Some(uuid), quiet: false } if uuid == "abc"
         ));
     }
 

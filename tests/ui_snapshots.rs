@@ -855,6 +855,7 @@ fn led_output(layout: varda::engine::value::led::LedLayout) -> varda::usecases::
         source: None,
         audio_bus: None,
         led: Some(layout),
+        held_frames: 0,
     }
 }
 

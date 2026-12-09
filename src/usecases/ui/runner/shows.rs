@@ -176,16 +176,20 @@ impl super::UIRunner {
             window.set_title(&format!("Nida — {}", varda.show_name()));
         }
         self.named_after = folder;
+        self.shows_named = varda.shows_named();
     }
 
     /// The show has moved without the Show menu knowing — a Save As whose
-    /// copy has landed, a show the API opened: as for any other.
+    /// copy has landed, a show the API opened: as for any other. So has a
+    /// show opened by name over itself: Nida was started with it on the
+    /// command line, which keeps it out of the Recent list, and opening it
+    /// by name says it is the one to come back to. Left out, the show
+    /// worked in and quit was not the one Nida opened next: the list
+    /// still began with the show of the day before.
     pub(super) fn show_moved(&mut self) {
-        if self
-            .varda
-            .as_ref()
-            .is_some_and(|varda| varda.show_folder() != self.named_after)
-        {
+        if self.varda.as_ref().is_some_and(|varda| {
+            varda.show_folder() != self.named_after || varda.shows_named() != self.shows_named
+        }) {
             self.show_changed();
         }
     }

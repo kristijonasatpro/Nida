@@ -144,6 +144,15 @@ impl VardaApp {
         name_of(self.show_folder())
     }
 
+    /// How many times a show has been opened by name since Nida started —
+    /// the Show menu's Open and New, the API's. Each is the operator's word
+    /// that this is the show to come back to, and the folder alone does not
+    /// tell it: the show named may be the one open already, started with on
+    /// the command line and so far for that run alone.
+    pub fn shows_named(&self) -> u64 {
+        self.shows_named
+    }
+
     /// Why the open show cannot be left now, if it cannot: leaving it would
     /// stop what is going out.
     pub fn show_switch_refused(&self) -> Option<&'static str> {
@@ -347,6 +356,7 @@ impl VardaApp {
             log::warn!("New show opened in part: {why}");
         }
         self.session.history.clear();
+        self.shows_named += 1;
         self.save_workspace(layout)?;
         log::info!("New show in {}", folder.display());
         Ok(())
@@ -415,6 +425,7 @@ impl VardaApp {
         }
         self.another_show(workspace);
         let loaded = self.load_workspace();
+        self.shows_named += 1;
         log::info!("Opened show {}", folder.display());
         Ok(loaded)
     }

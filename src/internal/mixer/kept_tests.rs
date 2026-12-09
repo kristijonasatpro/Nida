@@ -1523,19 +1523,21 @@ fn a_live_source_kept_counts_its_frames_shown() {
 }
 
 /// A camera's picture drawn by its layer from the code values the camera
-/// sent (see `CameraManager::coded_view`): where it is drawn at twice its
-/// size, thin dark lines on white keep their weight — filtered as code
-/// values, as every other video tool resizes; filtered as light (the
-/// layer given no such view, as before) they come out pale. And it is the
-/// picture it always was: read as coded, made light once — a mid grey the
-/// same grey.
+/// sent (see `CameraManager::coded_view`): where it is drawn a quarter
+/// bigger than it is, thin dark lines on white keep their weight —
+/// filtered as code values, as every other video tool resizes; filtered as
+/// light (the layer given no such view, as before) they come out pale. And
+/// it is the picture it always was: read as coded, made light once — a mid
+/// grey the same grey. (Not at twice its size: there each texel's pixels
+/// are the texel's own, and a hard line is as dark either way — see
+/// `sample_twice`.)
 #[test]
 fn a_cameras_picture_is_drawn_bigger_from_its_code_values() {
     use crate::camera::{CameraDeviceInfo, CameraManager, CameraMode, Frame, Sink};
-    // Half the show's size. Its left half: a black column in every four,
-    // on white. Its right half: mid grey.
-    const CW: u32 = W / 2;
-    const CH: u32 = H / 2;
+    // Four fifths of the show's size. Its left half: a black column in
+    // every four, on white. Its right half: mid grey.
+    const CW: u32 = W * 4 / 5;
+    const CH: u32 = H * 4 / 5;
     fn lines_and_grey(
         _: &CameraDeviceInfo,
         _: Option<CameraMode>,
@@ -1567,6 +1569,7 @@ fn a_cameras_picture_is_drawn_bigger_from_its_code_values() {
                     data: picture.clone(),
                     width: CW,
                     height: CH,
+                    planes: None,
                 },
                 crate::host_clock::host_seconds(),
             );
@@ -1610,15 +1613,15 @@ fn a_cameras_picture_is_drawn_bigger_from_its_code_values() {
     for (channel, value) in grey.iter().take(3).enumerate() {
         assert!((value - 0.2158).abs() < 0.01, "channel {channel} of {grey:?}");
     }
-    // From its code values a line's darkest is 0.02 of light; as light, 0.13.
+    // From its code values a line's darkest is 0.06 of light; as light, 0.26.
     let as_coded = darkest(&picture);
-    assert!(as_coded < 0.05, "as coded, the lines' darkest is {as_coded}");
+    assert!(as_coded < 0.08, "as coded, the lines' darkest is {as_coded}");
 
     over_mut(&mut mixer).decks[0].deck.external_source_coded_view = None;
     render(&gpu, &mut mixer);
     let as_light = darkest(&main_picture(&gpu, &mixer));
     cameras.release_camera(id);
-    assert!(as_light > 0.09, "as light, the lines' darkest is {as_light}");
+    assert!(as_light > 0.18, "as light, the lines' darkest is {as_light}");
 }
 
 /// What `fine_lines_through_a_tap` finds.

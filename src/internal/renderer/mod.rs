@@ -30,6 +30,7 @@ pub mod subprocess;
 pub mod tonemap;
 pub mod transition;
 pub mod warp;
+pub mod yuv_planes;
 
 pub use blit::*;
 pub use compute_pipeline::*;

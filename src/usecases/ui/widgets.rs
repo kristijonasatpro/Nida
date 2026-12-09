@@ -461,7 +461,7 @@ pub fn render_params<S: std::hash::BuildHasher>(
                 let mut color = [c[0], c[1], c[2], c[3]];
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(label).small());
-                    if colour_edit(ui, &param.name, &mut color) {
+                    if param_colour_edit(ui, &param.name, &mut color) {
                         commands.push(make_update(&param.name, ParamValue::Color(color)));
                     }
                 });
@@ -585,6 +585,71 @@ pub fn colour_edit(
         }
     }
     changed
+}
+
+/// A shader's colour setting as light: what its shader is given
+/// (`ParamValue::write_bytes`), and what the colour button and **Pick**
+/// work in. A colour setting holds code values (sRGB), as a show file and
+/// the API give them.
+pub fn param_colour_as_light(coded: [f32; 4]) -> [f32; 4] {
+    let light = crate::params::srgb_to_linear;
+    [light(coded[0]), light(coded[1]), light(coded[2]), coded[3]]
+}
+
+/// The colour setting that gives its shader `light` (see
+/// [`param_colour_as_light`]).
+pub fn param_colour_of_light(light: [f32; 4]) -> [f32; 4] {
+    // (On past white and below black: a setting holding more than white —
+    // the API's — is shown and kept as it is, not cut to white.)
+    let code = crate::params::linear_to_srgb;
+    [code(light[0]), code(light[1]), code(light[2]), light[3]]
+}
+
+/// [`colour_edit`] for a shader's colour setting. The button and **Pick**
+/// work in light, a setting holds code values, and the shader is given the
+/// setting made light: edited as it was held, a colour picked off the
+/// screen reached its shader made light a second time — darker and purer
+/// than the one picked, a green screen's key set to a green that was not
+/// the screen's — and the button showed a colour the shader did not use.
+pub fn param_colour_edit(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    colour: &mut [f32; 4],
+) -> bool {
+    let shown = param_colour_as_light(*colour);
+    let mut light = shown;
+    // Changed only when the colour is another: the picker says "changed"
+    // of a colour it merely rounded on its way through (one past white, as
+    // it opens), and the setting would be written over with the rounding.
+    let changed = colour_edit(ui, salt, &mut light)
+        && light
+            .iter()
+            .zip(shown)
+            .any(|(now, was)| (now - was).abs() > 1e-5 * was.abs().max(1.0));
+    if changed {
+        *colour = param_colour_of_light(light);
+    }
+    changed
+}
+
+/// Where the colour field of an effect's setting is noted, each frame it
+/// is drawn (`prefix`: the effect's, "fx_<uuid>").
+fn colour_field_key(prefix: &str, name: &str) -> egui::Id {
+    egui::Id::new(("colour field of", prefix, name))
+}
+
+/// Whether the colour sampler is open (Pick) for the colour setting `name`
+/// of the effect whose settings are drawn with `prefix` ("fx_<uuid>").
+pub fn pick_is_of(ctx: &egui::Context, prefix: &str, name: &str) -> bool {
+    ctx.data(|d| d.get_temp::<egui::Id>(colour_field_key(prefix, name)))
+        .is_some_and(super::colour_sampler::picking)
+}
+
+/// The colour field of that setting, once drawn.
+#[cfg(test)]
+pub(crate) fn picked_field_for_test(ctx: &egui::Context, prefix: &str, name: &str) -> egui::Id {
+    ctx.data(|d| d.get_temp::<egui::Id>(colour_field_key(prefix, name)))
+        .expect("the colour setting was drawn")
 }
 
 /// Render effect parameter controls with optional modulation assignment
@@ -754,7 +819,16 @@ pub fn render_effect_params<S: std::hash::BuildHasher>(
                 let mut color = [c[0], c[1], c[2], c[3]];
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(label).small().weak());
-                    if colour_edit(ui, &param.name, &mut color) {
+                    // Its field is this effect's own (another effect put in
+                    // its place while the sampler is open is not given the
+                    // colour picked for this one), and noted: see
+                    // `pick_is_of`.
+                    let salt = (mod_param_prefix, &param.name);
+                    let field = ui.make_persistent_id(("colour_edit", salt));
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(colour_field_key(mod_param_prefix, &param.name), field);
+                    });
+                    if param_colour_edit(ui, salt, &mut color) {
                         commands.push(make_update(&param.name, ParamValue::Color(color)));
                     }
                 });
@@ -955,6 +1029,84 @@ pub fn render_knob(
 
 #[cfg(test)]
 mod tests {
+    /// Pick, for a shader's colour setting, leaves the setting holding the
+    /// colour clicked as code values — what its shader makes light, once —
+    /// where a plain colour field (a colour layer's) holds it as light.
+    #[test]
+    fn pick_leaves_a_shaders_setting_holding_the_colour_clicked() {
+        use crate::usecases::ui::colour_sampler;
+        let _alone = colour_sampler::TEST_PICK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // KJ's screen, as the Mac's screen shows it.
+        let clicked = [38.0 / 255.0, 141.0 / 255.0, 90.0 / 255.0];
+        let picked = |for_a_shader: bool| {
+            let mut harness = egui_kittest::Harness::new_ui_state(
+                move |ui, (colour, done): &mut ([f32; 4], bool)| {
+                    if !*done {
+                        let field = ui.make_persistent_id(("colour_edit", "screen"));
+                        colour_sampler::picked_for_test(field, clicked);
+                    }
+                    *done |= if for_a_shader {
+                        param_colour_edit(ui, "screen", colour)
+                    } else {
+                        colour_edit(ui, "screen", colour)
+                    };
+                },
+                ([0.0, 1.0, 0.0, 1.0], false),
+            );
+            harness.run();
+            assert!(harness.state().1, "the colour taken");
+            harness.state().0
+        };
+        let setting = picked(true);
+        for c in 0..3 {
+            assert!((setting[c] - clicked[c]).abs() < 0.003, "as code values: {setting:?}");
+        }
+        let field = picked(false);
+        assert!((field[1] - 0.2664).abs() < 0.002, "a plain field, as light: {field:?}");
+    }
+
+    /// A colour picked off the screen for a shader's setting is the colour
+    /// its shader is given: the screen's green as light, not that made
+    /// light again (0.266 of green came to the shader as 0.057 — a key set
+    /// to another, purer green than the screen's).
+    #[test]
+    fn a_colour_picked_for_a_shader_is_the_one_the_shader_is_given() {
+        // KJ's screen, 8 Dec 2026: 38/141/90 as the screen shows it.
+        let picked_light = [0.0194_f32, 0.2664, 0.1022, 1.0];
+        let held = super::param_colour_of_light(picked_light);
+        for (c, coded) in [38.0_f32, 141.0, 90.0].iter().enumerate() {
+            assert!((held[c] * 255.0 - coded).abs() < 0.6, "held as code values: {held:?}");
+        }
+        // What the shader is given of what is held.
+        let mut bytes = Vec::new();
+        crate::params::ParamValue::Color(held).write_bytes(&mut bytes);
+        let given: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        for c in 0..3 {
+            assert!((given[c] - picked_light[c]).abs() < 1e-4, "{given:?}");
+        }
+        // And the button shows what is held as the light the shader gets.
+        let shown = super::param_colour_as_light(held);
+        for c in 0..3 {
+            assert!((shown[c] - picked_light[c]).abs() < 1e-4, "{shown:?}");
+        }
+        assert_eq!(shown[3], 1.0);
+        // Black and white stay put to the last place, and what is past
+        // white comes back as it was held (the API can hold it).
+        assert_eq!(super::param_colour_of_light([0.0, 1.0, 0.0, 0.5]), [0.0, 1.0, 0.0, 0.5]);
+        let bright = super::param_colour_as_light([1.2, -0.01, 0.5, 1.0]);
+        let back = super::param_colour_of_light(bright);
+        for (c, held) in [1.2_f32, -0.01, 0.5].iter().enumerate() {
+            assert!((back[c] - held).abs() < 1e-4, "{back:?}");
+        }
+    }
+
     use super::*;
     use crate::usecases::ui::ModSourceUI;
     use egui_kittest::kittest::Queryable;

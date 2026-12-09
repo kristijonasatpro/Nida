@@ -760,6 +760,59 @@ impl VardaApp {
         }
     }
 
+    /// An output set to cover a screen and found not to be covering it — on
+    /// another screen, or not its size and place — is put back on it (main
+    /// thread; each looked at once a second, see
+    /// [`crate::renderer::context::Strayed`]) — every second for as long as
+    /// it is off: an output set to a connected screen is never left lying
+    /// elsewhere. Its screen is connected: one whose screen has gone waits
+    /// as a window, by `release_lost_displays`.
+    pub(crate) fn put_back_strayed_outputs(&mut self) {
+        use crate::renderer::context::PutBack;
+        let now = std::time::Instant::now();
+        for output in &mut self.output.outputs {
+            let UnifiedOutput::Window(w) = output else {
+                continue;
+            };
+            if !w.strayed.due(now) {
+                continue;
+            }
+            let listed = w
+                .covered_monitor
+                .as_ref()
+                .is_some_and(|covered| self.output.cached_monitors.iter().any(|(_, h)| h == covered));
+            let off = if listed { w.off_its_screen() } else { None };
+            let put_back = w.strayed.found(off, now);
+            if put_back == PutBack::No {
+                continue;
+            }
+            log::warn!(
+                "Output '{}' was not on its screen ('{}'): put back on it",
+                w.name,
+                w.target
+            );
+            // (Its frame and level alone: what the surface presents, and
+            // how, is as it was — asking the surface anything here would
+            // wait for a present held up by the very screens coming back.)
+            w.cover_its_screen_again();
+            if put_back == PutBack::YesAndSay {
+                self.session.notifications.warn(format!(
+                    "Output '{}' does not stay on its screen ({}): put back {} times, and still \
+                     being put back. Pick its screen again in the Switcher.",
+                    w.name,
+                    w.target,
+                    crate::renderer::context::Strayed::TRIES
+                ));
+            } else {
+                self.session.notifications.notify_once(
+                    format!("output_put_back:{}", w.uuid),
+                    crate::notifications::NotificationLevel::Info,
+                    format!("Output '{}' was not on its screen — Nida put it back", w.name),
+                );
+            }
+        }
+    }
+
     pub(crate) fn adopt_awaited_displays(&mut self) {
         for output in &mut self.output.outputs {
             let UnifiedOutput::Window(w) = output else {

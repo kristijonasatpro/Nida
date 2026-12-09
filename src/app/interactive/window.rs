@@ -195,7 +195,7 @@ impl InteractiveWindow {
             self.blit_pipeline.render(&mut pass, &bind_group);
         }
         context.submit(std::iter::once(encoder.finish()));
-        context.queue.present(frame);
+        context.present(frame);
         self.window.request_redraw();
     }
 

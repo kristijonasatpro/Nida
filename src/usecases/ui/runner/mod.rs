@@ -132,6 +132,9 @@ pub struct UIRunner {
     /// windows' screens, the show's rate, and whether it is wanted (see
     /// `keep_screen_rate`).
     screen_rate_asked: Option<(Option<Vec<u32>>, u32, bool)>,
+    /// The output whose window covers the control window's screen, as the
+    /// show last said (see `note_over_controls`).
+    over_controls: Option<crate::app::OverControls>,
     /// What was done to it, to tell the show.
     screen_rate_kept: Option<crate::screen_rate::Kept>,
     night_shift: crate::night_shift::NightShift,
@@ -144,6 +147,9 @@ pub struct UIRunner {
     recent_shows: std::sync::Arc<Vec<std::path::PathBuf>>,
     /// The show folder the window is named after (see `show_changed`).
     named_after: std::path::PathBuf,
+    /// How many shows had been opened by name when the Recent list was
+    /// last kept (see `VardaApp::shows_named`).
+    shows_named: u64,
     /// Where the Recent list is kept (see `shows::recent_file`).
     recent_file: Option<std::path::PathBuf>,
     /// The saved layouts' writes on their way.
@@ -162,6 +168,9 @@ pub struct UIRunner {
     dome_preview_texture: Option<egui::TextureId>,
     // Camera detection mode state
     camera_detect_texture: Option<egui::TextureId>,
+    /// The camera's view it shows: another when the camera's picture is
+    /// (another size, ten bits turned on or off), and it is pointed there.
+    camera_detect_view: Option<wgpu::TextureView>,
     camera_detect_camera_id: Option<crate::camera::CameraId>,
     camera_detect_contours: Vec<crate::surface::detect::DetectedContour>,
     // Background detection thread channels
@@ -337,12 +346,14 @@ impl UIRunner {
             ui_waiting_most: 0,
             screen_rate: crate::screen_rate::ScreenRate::default(),
             screen_rate_asked: None,
+            over_controls: None,
             screen_rate_kept: None,
             night_shift: crate::night_shift::NightShift::default(),
             night_shift_asked: None,
             night_shift_kept: None,
             recent_shows: std::sync::Arc::default(),
             named_after: std::path::PathBuf::new(),
+            shows_named: 0,
             // A test's runner never reads or writes this computer's Recent
             // list, saved layouts or window choices: a first frame names the
             // window after its scratch show, which put that show at the head
@@ -362,6 +373,7 @@ impl UIRunner {
             dome_preview_renderer: None,
             dome_preview_texture: None,
             camera_detect_texture: None,
+            camera_detect_view: None,
             camera_detect_camera_id: None,
             camera_detect_contours: Vec::new(),
             detect_req_tx,
@@ -1089,13 +1101,15 @@ impl UIRunner {
         self.apply_ui_render_scale();
         // The show it starts in moves nothing (see `show_moved`).
         self.named_after = varda.show_folder().to_path_buf();
+        self.shows_named = varda.shows_named();
         self.varda = Some(varda);
 
         // Register GPU textures with egui for previews (windowed only)
         if !self.config.headless {
             self.register_preview_textures();
             // A show named on the command line (a test, a one-off) is not
-            // one to come back to next time.
+            // one to come back to next time — until it is opened by name
+            // (see `show_moved`).
             if !workspace_on_command_line() {
                 self.show_changed();
             }
@@ -1417,6 +1431,34 @@ impl UIRunner {
     /// thread then goes back to macOS's event loop rather than wait on — the
     /// engine thread may be waiting for it (a call only the main thread can
     /// answer, which the engine should never make), and would never finish.
+    /// An output has come to cover the control window's screen, or the one
+    /// that did has gone from it: what it is and the way out written over
+    /// it for some seconds, or taken down (see `crate::app::screens::hint`).
+    fn note_over_controls(&mut self, now: Option<crate::app::OverControls>) {
+        if self.over_controls == now {
+            return;
+        }
+        match &now {
+            Some(over) => {
+                log::info!(
+                    "Output '{}' covers the control window's screen: Esc in any of Nida's windows takes it off",
+                    over.name
+                );
+                Self::hint_over_controls(over);
+            }
+            None => crate::app::screens::clear_hint(),
+        }
+        self.over_controls = now;
+    }
+
+    /// The hint over an output that covers the control window's screen, put
+    /// up (again).
+    pub(super) fn hint_over_controls(over: &crate::app::OverControls) {
+        if let Some(display) = over.display {
+            crate::app::screens::hint(display, crate::app::over_controls_hint(&over.name));
+        }
+    }
+
     fn with_engine<R>(&mut self, what: &'static str, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
         let borrowed = match (&self.engine, &self.varda) {
             (Some(engine), None) => {
@@ -1614,12 +1656,14 @@ impl UIRunner {
 
         // 3. Create pending output windows + refresh monitors
         let t_part = std::time::Instant::now();
+        let over_controls;
         {
             let varda = self.varda.as_mut()?;
             varda.create_pending_outputs(event_loop);
             varda.reopen_unshown_outputs(event_loop);
             varda.refresh_monitors(event_loop);
             varda.note_control_window(window.current_monitor());
+            over_controls = varda.mind_outputs_over_controls();
             // What the control window's screen at the show's rate needs (see
             // `keep_screen_rate`): every output window's screen asked now,
             // with those just made — and what was done last time told.
@@ -1643,6 +1687,7 @@ impl UIRunner {
             #[cfg(feature = "html")]
             varda.create_pending_interactive(event_loop);
         }
+        self.note_over_controls(over_controls);
 
         // 3b. Render dome preview if open (either dome_preview_open or dome_mode_active)
         if self.layout.dome_preview_open || self.layout.dome_mode_active {
@@ -2529,7 +2574,7 @@ impl UIRunner {
         TRACE.note(CONTROL, u64::from(self.ui_frames), Step::Submitted);
         parts.push(("ui draw", t_draw.elapsed()));
         let t_part = std::time::Instant::now();
-        context.queue.present(output);
+        context.present(output);
         // The wait this frame was drawn for, for when macOS reports it shown.
         if self.ui_presented_allowances.len() >= PRESENTED_KEPT {
             self.ui_presented_allowances.pop_front();
@@ -3716,6 +3761,86 @@ mod tests {
         assert_eq!(runner.named_after, target);
         runner.varda.as_mut().unwrap().flush_saves();
         assert_eq!(recent_in(&recent).first(), Some(&target));
+    }
+
+    /// A show Nida was started with by name on the command line is for that
+    /// run alone — until it is opened by name: the API's Open of the show
+    /// already open is the operator's word that it is the show to come back
+    /// to. Left unsaid, a show opened so, worked in and quit was not the one
+    /// Nida opened next morning: the Recent list still began with the show
+    /// of the day before.
+    #[test]
+    fn a_show_opened_by_name_over_itself_heads_the_recent_list() {
+        let Some(mut runner) = headless_runner() else {
+            return;
+        };
+        let host = FakeHost::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let recent = tmp.path().join("recent-shows.json");
+        let before = tmp.path().join("Day 1");
+        let layout = crate::usecases::ui::UILayoutState::default();
+        let varda = runner.varda.as_mut().unwrap();
+        varda.save_workspace(&layout).unwrap();
+        varda.flush_saves();
+        let open = varda.show_folder().to_path_buf();
+        // The list as the day before left it, and Nida started with the
+        // show named on the command line: nothing written of it.
+        std::fs::create_dir_all(before.join(".varda")).unwrap();
+        std::fs::copy(open.join(".varda/scene.json"), before.join(".varda/scene.json")).unwrap();
+        std::fs::write(&recent, serde_json::to_string(&[&before]).unwrap()).unwrap();
+        runner.recent_file = Some(recent.clone());
+        runner.recent_shows = std::sync::Arc::new(crate::app::shows::recent_shows_in(&recent));
+        assert_eq!(
+            *runner.recent_shows,
+            *std::slice::from_ref(&before),
+            "the day before's is a show"
+        );
+        runner.named_after.clone_from(&open);
+        runner.show_moved();
+        runner.varda.as_mut().unwrap().flush_saves();
+        assert_eq!(
+            recent_in(&recent),
+            *std::slice::from_ref(&before),
+            "named on the command line alone"
+        );
+
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        runner
+            .varda
+            .as_ref()
+            .unwrap()
+            .command_sender()
+            .send((
+                crate::engine::EngineCommand::OpenShow {
+                    folder: open.clone(),
+                },
+                Some(reply),
+            ))
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let result = loop {
+            runner.render_headless(&host);
+            if let Ok(result) = answer.try_recv() {
+                break result;
+            }
+            assert!(std::time::Instant::now() < until, "never answered");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            matches!(result, crate::engine::CommandResult::Ok),
+            "{result:?}"
+        );
+        // As the window's frame does after the commands (see `ui_after`).
+        runner.show_moved();
+        runner.varda.as_mut().unwrap().flush_saves();
+        assert_eq!(recent_in(&recent), [open.clone(), before.clone()]);
+        assert_eq!(*runner.recent_shows, [open.clone(), before]);
+
+        // Once: a frame after it writes nothing more.
+        std::fs::remove_file(&recent).unwrap();
+        runner.show_moved();
+        runner.varda.as_mut().unwrap().flush_saves();
+        assert!(!recent.exists(), "written once for the one opening");
     }
 
     /// Quitting while a Save As copies the show: the show it moves to is

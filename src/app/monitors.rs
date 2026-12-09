@@ -6,6 +6,14 @@
 //! gets its desktop position appended (`Monitor #0 @ 1920,0`). Unique names are
 //! left alone, so Linux connector names (`HDMI-A-1`) and saved stages keep
 //! working unchanged.
+//!
+//! That position is in the screen's own pixels — its place in points times
+//! its scale — and two twins of different scales can stand at the same one: a
+//! plain 1080p screen at -3840 points and a 4K panel shown as 1920×1080 at
+//! -1920 points are both at -3840 pixels (a show's two outputs, one for each,
+//! both went to the first; 2026-12-01). Twins whose positions collide too are
+//! named by their place in points (`Monitor #0 @ -1920,0 pt`), where no two
+//! screens stand at one. No two screens ever share a name.
 
 use winit::monitor::MonitorHandle;
 
@@ -59,9 +67,16 @@ fn base_name(monitor: &MonitorHandle) -> String {
     monitor.name().unwrap_or_else(|| "Unknown".to_string())
 }
 
-/// The position-qualified form of a name.
+/// The position-qualified form of a name: the screen's place in its own
+/// pixels.
 fn placed_name(base: &str, (x, y): (i32, i32)) -> String {
     format!("{base} @ {x},{y}")
+}
+
+/// The form of a name for twins that stand at the same place in pixels: the
+/// screen's place in points.
+fn placed_name_in_points(base: &str, (x, y): (i32, i32)) -> String {
+    format!("{base} @ {x},{y} pt")
 }
 
 fn position(monitor: &MonitorHandle) -> (i32, i32) {
@@ -69,36 +84,82 @@ fn position(monitor: &MonitorHandle) -> (i32, i32) {
     (p.x, p.y)
 }
 
-/// Names for `monitors`, in order: the platform's name, or the
-/// position-qualified form where two or more share it.
+/// Where a monitor stands on the desktop in points: its place in pixels by
+/// its scale (winit makes the one of the other).
+fn position_in_points(monitor: &MonitorHandle) -> (i32, i32) {
+    in_points(position(monitor), monitor.scale_factor())
+}
+
+fn in_points((x, y): (i32, i32), scale: f64) -> (i32, i32) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    #[allow(clippy::cast_possible_truncation)]
+    let points = |pixels: i32| (f64::from(pixels) / scale).round() as i32;
+    (points(x), points(y))
+}
+
+/// A monitor as its names are made of it: the platform's name, and where it
+/// stands in its own pixels and in points.
+#[derive(Debug, Clone, PartialEq)]
+struct Described {
+    base: String,
+    pixels: (i32, i32),
+    points: (i32, i32),
+}
+
+impl Described {
+    fn of(monitor: &MonitorHandle) -> Self {
+        Self {
+            base: base_name(monitor),
+            pixels: position(monitor),
+            points: position_in_points(monitor),
+        }
+    }
+}
+
+/// Names for `monitors`, in order: the platform's name; the
+/// position-qualified form where two or more share it; the form in points
+/// where they share that too. No two are the same.
 pub(crate) fn names(monitors: &[MonitorHandle]) -> Vec<String> {
-    let described: Vec<(String, (i32, i32))> = monitors
-        .iter()
-        .map(|m| (base_name(m), position(m)))
-        .collect();
+    let described: Vec<Described> = monitors.iter().map(Described::of).collect();
     disambiguate(&described)
 }
 
-fn disambiguate(monitors: &[(String, (i32, i32))]) -> Vec<String> {
-    monitors
+fn disambiguate(monitors: &[Described]) -> Vec<String> {
+    let mut names: Vec<String> = monitors
         .iter()
-        .map(|(base, pos)| {
-            let shared = monitors.iter().filter(|(other, _)| other == base).count() > 1;
-            if shared {
-                placed_name(base, *pos)
+        .map(|monitor| {
+            let twins = monitors.iter().filter(|other| other.base == monitor.base);
+            let at_its_place = twins.clone().filter(|twin| twin.pixels == monitor.pixels);
+            if twins.count() == 1 {
+                monitor.base.clone()
+            } else if at_its_place.count() == 1 {
+                placed_name(&monitor.base, monitor.pixels)
             } else {
-                base.clone()
+                placed_name_in_points(&monitor.base, monitor.points)
             }
         })
-        .collect()
+        .collect();
+    // (Should two stand at one place in points as well — nothing known does
+    // — the later ones are counted: no two screens share a name.)
+    let made = names.clone();
+    for (i, name) in names.iter_mut().enumerate() {
+        let before = made[..i].iter().filter(|other| *other == name).count();
+        if before > 0 {
+            *name = format!("{name} ({})", before + 1);
+        }
+    }
+    names
 }
 
 /// The monitor an output configured for `wanted` should go to.
 ///
-/// An exact name wins. Failing that, a position-qualified name still finds its
-/// monitor when the twin that forced the qualification is unplugged. A bare
-/// name that has since become ambiguous matches nothing — waiting is better
-/// than guessing which of two identical screens was meant.
+/// An exact name wins. Failing that, a position-qualified name — in pixels or
+/// in points — still finds its monitor when the twin that forced the
+/// qualification is unplugged. A name that has become ambiguous matches
+/// nothing — a bare one with a twin plugged in, or a position in pixels that
+/// two twins of different scales share (as a show saved before twins at one
+/// such place were told apart has it): waiting is better than guessing which
+/// of two identical screens was meant.
 /// Whether the screen `monitor` is still connected: among the active screens
 /// listed, or — a hardware mirror, which macOS lists only by its primary —
 /// still online.
@@ -142,19 +203,34 @@ pub(crate) fn find<'a>(
         .iter()
         .map(|(_, m)| placed_name(&base_name(m), position(m)))
         .collect();
-    find_index(&names, &placed, wanted).map(|i| (i, &monitors[i].1))
+    let placed_in_points: Vec<String> = monitors
+        .iter()
+        .map(|(_, m)| placed_name_in_points(&base_name(m), position_in_points(m)))
+        .collect();
+    find_index(&names, &[&placed, &placed_in_points], wanted).map(|i| (i, &monitors[i].1))
 }
 
-fn find_index(names: &[&str], placed: &[String], wanted: &str) -> Option<usize> {
-    names
-        .iter()
-        .position(|n| *n == wanted)
-        .or_else(|| placed.iter().position(|p| p == wanted))
+/// The one of `names` that is `wanted`; failing that, the one monitor whose
+/// position-qualified name — of each kind in `placed`, in turn — it is. A
+/// qualified name two monitors answer to finds neither.
+fn find_index(names: &[&str], placed: &[&[String]], wanted: &str) -> Option<usize> {
+    if let Some(exact) = names.iter().position(|n| *n == wanted) {
+        return Some(exact);
+    }
+    for kind in placed {
+        let mut answering = kind.iter().enumerate().filter(|(_, p)| *p == wanted);
+        if let Some((first, _)) = answering.next() {
+            return answering.next().is_none().then_some(first);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{disambiguate, find_index, refreshes_per_frame, uneven_rate_warning};
+    use super::{
+        disambiguate, find_index, in_points, refreshes_per_frame, uneven_rate_warning, Described,
+    };
 
     #[test]
     fn a_frame_every_refresh_or_every_other_as_the_rates_fit() {
@@ -190,8 +266,16 @@ mod tests {
         assert_eq!(uneven_rate_warning("TV", 0.0, 60), None, "rate unknown");
     }
 
-    fn described(list: &[(&str, (i32, i32))]) -> Vec<(String, (i32, i32))> {
-        list.iter().map(|(n, p)| ((*n).to_string(), *p)).collect()
+    /// Monitors by name and place in pixels, each of scale 1: its place in
+    /// points the same.
+    fn described(list: &[(&str, (i32, i32))]) -> Vec<Described> {
+        list.iter()
+            .map(|(name, at)| Described {
+                base: (*name).to_string(),
+                pixels: *at,
+                points: *at,
+            })
+            .collect()
     }
 
     #[test]
@@ -214,6 +298,59 @@ mod tests {
         );
     }
 
+    /// Twins of different scales that stand at one place in pixels — a
+    /// plain 1080p converter at -3840 points and a 4K panel shown as
+    /// 1920×1080 at -1920 points, both `Monitor #0` at -3840 pixels (a show
+    /// the night before it went on, 2026-12-01: an output sent to the
+    /// second went to the first) — are named by their places in points. A
+    /// third twin somewhere else keeps its place in pixels, and no two
+    /// names are the same.
+    #[test]
+    fn twins_at_one_place_in_pixels_get_their_place_in_points() {
+        let converter = Described {
+            base: "Monitor #0".into(),
+            pixels: (-3840, 0),
+            points: in_points((-3840, 0), 1.0),
+        };
+        let panel = Described {
+            base: "Monitor #0".into(),
+            pixels: (-3840, 0),
+            points: in_points((-3840, 0), 2.0),
+        };
+        let third = Described {
+            base: "Monitor #0".into(),
+            pixels: (2560, 0),
+            points: (2560, 0),
+        };
+        let main = Described {
+            base: "Monitor #17719".into(),
+            pixels: (0, 0),
+            points: (0, 0),
+        };
+        let names = disambiguate(&[main, converter.clone(), panel.clone(), third]);
+        assert_eq!(
+            names,
+            [
+                "Monitor #17719",
+                "Monitor #0 @ -3840,0 pt",
+                "Monitor #0 @ -1920,0 pt",
+                "Monitor #0 @ 2560,0"
+            ]
+        );
+        // Whatever the platform says of them, no two screens share a name.
+        let same = disambiguate(&[converter.clone(), converter.clone(), converter]);
+        assert_eq!(
+            same,
+            [
+                "Monitor #0 @ -3840,0 pt",
+                "Monitor #0 @ -3840,0 pt (2)",
+                "Monitor #0 @ -3840,0 pt (3)"
+            ]
+        );
+        assert_eq!(in_points((-3840, 720), 2.0), (-1920, 360));
+        assert_eq!(in_points((100, 100), 0.0), (100, 100), "a scale that is none");
+    }
+
     #[test]
     fn an_exact_name_is_found() {
         let placed = [
@@ -221,7 +358,7 @@ mod tests {
             "Monitor #0 @ 1920,0".to_string(),
         ];
         let names = ["Monitor #0 @ 0,0", "Monitor #0 @ 1920,0"];
-        assert_eq!(find_index(&names, &placed, "Monitor #0 @ 1920,0"), Some(1));
+        assert_eq!(find_index(&names, &[&placed], "Monitor #0 @ 1920,0"), Some(1));
     }
 
     #[test]
@@ -229,7 +366,11 @@ mod tests {
         // Only the right-hand display is left, so it is plain `Monitor #0` again.
         let names = ["Monitor #0"];
         let placed = ["Monitor #0 @ 1920,0".to_string()];
-        assert_eq!(find_index(&names, &placed, "Monitor #0 @ 1920,0"), Some(0));
+        let in_points = ["Monitor #0 @ 960,0 pt".to_string()];
+        assert_eq!(find_index(&names, &[&placed, &in_points], "Monitor #0 @ 1920,0"), Some(0));
+        // So does one in points.
+        assert_eq!(find_index(&names, &[&placed, &in_points], "Monitor #0 @ 960,0 pt"), Some(0));
+        assert_eq!(find_index(&names, &[&placed, &in_points], "Monitor #0 @ 0,0"), None);
     }
 
     #[test]
@@ -239,6 +380,29 @@ mod tests {
             "Monitor #0 @ 0,0".to_string(),
             "Monitor #0 @ 1920,0".to_string(),
         ];
-        assert_eq!(find_index(&names, &placed, "Monitor #0"), None);
+        assert_eq!(find_index(&names, &[&placed], "Monitor #0"), None);
+    }
+
+    /// A show saved while two twins at one place in pixels had the one name
+    /// has that name for both its outputs: it is neither's now — each
+    /// waits to be given its screen, rather than both going to the first.
+    /// The new names find theirs.
+    #[test]
+    fn a_place_in_pixels_two_twins_share_matches_nothing() {
+        let names = ["Monitor #17719", "Monitor #0 @ -3840,0 pt", "Monitor #0 @ -1920,0 pt"];
+        let placed = [
+            "Monitor #17719 @ 0,0".to_string(),
+            "Monitor #0 @ -3840,0".to_string(),
+            "Monitor #0 @ -3840,0".to_string(),
+        ];
+        let in_points = [
+            "Monitor #17719 @ 0,0 pt".to_string(),
+            "Monitor #0 @ -3840,0 pt".to_string(),
+            "Monitor #0 @ -1920,0 pt".to_string(),
+        ];
+        let find = |wanted: &str| find_index(&names, &[&placed, &in_points], wanted);
+        assert_eq!(find("Monitor #0 @ -3840,0"), None, "the name both had");
+        assert_eq!(find("Monitor #0 @ -3840,0 pt"), Some(1));
+        assert_eq!(find("Monitor #0 @ -1920,0 pt"), Some(2));
     }
 }

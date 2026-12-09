@@ -46,6 +46,68 @@ fn fps_text(fps: f32, target: u32) -> String {
     }
 }
 
+/// The worse of two of the health colours.
+pub(super) fn worse(a: egui::Color32, b: egui::Color32) -> egui::Color32 {
+    let rank = |c: egui::Color32| match c {
+        BAD => 2,
+        WARN => 1,
+        _ => 0,
+    };
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Held frames in five seconds from which an output is said to stutter:
+/// more than one every two seconds. Fewer are not said — two screens a
+/// hair apart in rate hold one every quarter of a minute, for good.
+pub(super) const HELD_SAID: u32 = 3;
+
+/// Whether `held` frames in the last five seconds are said of an output.
+pub(super) fn held_said(held: u32) -> bool {
+    held >= HELD_SAID
+}
+
+/// The frames the screen of some output held in the last five seconds
+/// (`UIData::held_output`) — the output's name with them — when they are
+/// enough to say ([`HELD_SAID`]).
+pub(super) fn held_output(data: &UIData) -> Option<(&str, u32)> {
+    data.held_output
+        .as_ref()
+        .filter(|(_, held)| held_said(*held))
+        .map(|(name, held)| (name.as_str(), *held))
+}
+
+/// What the top bar's figures are coloured by beside the frame rate: the
+/// show's late frames, or the frames an output's screen held, whichever
+/// are more.
+pub(super) fn late_or_held(data: &UIData) -> u32 {
+    data.late_frames
+        .max(held_output(data).map_or(0, |(_, held)| held))
+}
+
+/// "9 frames late on its screen in the last 5 s" — an output that stutters.
+pub(super) fn held_text(held: u32) -> String {
+    format!("{held} frames late on its screen in the last 5 s")
+}
+
+/// What an output's held frames are, for hover texts.
+pub(super) const HELD_FRAMES: &str = "Frames this screen showed later than the show's rate \
+     and its own refresh explain, the frame before each staying up meanwhile — the stutter an \
+     eye sees there. The frame rate in the top bar is what Nida drew, not what a screen showed";
+
+/// The frame rate's colour in the top bar: its own against the target, or
+/// an output's held frames' when that is worse — a show at 60/60 whose LED
+/// wall showed 52 of them read green (KJ's wall, 1 Dec 2026).
+pub(super) fn show_color(data: &UIData) -> egui::Color32 {
+    worse(
+        fps_color(data.fps, data.target_fps),
+        late_color(held_output(data).map_or(0, |(_, held)| held)),
+    )
+}
+
 /// Shared by GPU, CPU, and RAM, which are all "percent of a budget consumed".
 fn load_color(percent: f32) -> egui::Color32 {
     if percent < 50.0 {
@@ -65,7 +127,10 @@ fn load_color(percent: f32) -> egui::Color32 {
 /// busy enough that it may be what holds them — the worse of the frame
 /// rate's own colour ([`fps_color`]: a show running slow) and the late
 /// frames' ([`late_color`]: one that hitches now and then, which the frame
-/// rate, a mean, hides). Uncapped, the GPU is meant to be flat out: green.
+/// rate, a mean, hides) — `late` being the show's late frames or the frames
+/// an output's screen held, whichever are more: a full GPU shows first as a
+/// screen not given its frames in time, the show's own still started on
+/// time. Uncapped, the GPU is meant to be flat out: green.
 /// Not `measured` — no figure from the OS, the load estimated as a share of
 /// the frame's time — it is a share of a budget, coloured as one
 /// ([`load_color`]).
@@ -94,8 +159,9 @@ pub(super) fn gpu_color(
 
 /// The colour of `late` frames among the last five seconds' (the refreshes
 /// that showed no new frame: `UIData::late_frames`): none green, some
-/// yellow, more than fifteen — three a second — red.
-fn late_color(late: u32) -> egui::Color32 {
+/// yellow, more than fifteen — three a second — red. The same for the
+/// frames an output's screen held (`OutputUI::held_frames`).
+pub(super) fn late_color(late: u32) -> egui::Color32 {
     match late {
         0 => GOOD,
         1..=15 => WARN,
@@ -106,8 +172,9 @@ fn late_color(late: u32) -> egui::Color32 {
 /// What the GPU figure does not say, for its hover text and its popover.
 pub(super) const GPU_NOT_A_LIMIT: &str = "Not how close the Mac is to its limit: macOS runs the \
      GPU slower while there is time to spare, so a busy GPU can still have plenty left. Green \
-     while the frames come on time; yellow or red when the frame rate is under its target or \
-     frames start late while the GPU is 80% busy or more — it may then be what holds them";
+     while the frames come on time; yellow or red when the frame rate is under its target, \
+     frames start late or an output's screen holds frames while the GPU is 80% busy or more — \
+     it may then be what holds them";
 
 /// The same for a load that is estimated (no figure from the OS).
 pub(super) const GPU_ESTIMATED: &str = "The layers' costs as a share of a frame's time, \
@@ -166,13 +233,19 @@ pub(super) fn render_monitoring_section(
             .add(
                 egui::Label::new(
                     egui::RichText::new(fps_text(data.fps, data.target_fps))
-                        .color(fps_color(data.fps, data.target_fps))
+                        .color(show_color(data))
                         .monospace()
                         .small(),
                 )
                 .sense(egui::Sense::click()),
             )
-            .on_hover_text("Click for render timing details");
+            .on_hover_text(match held_output(data) {
+                Some((name, held)) => format!(
+                    "'{name}': {}. {HELD_FRAMES}. Click for details",
+                    held_text(held)
+                ),
+                None => "Click for render timing details".into(),
+            });
         status_popover(&fps_response, |ui| {
             render_fps_popover(ui, data);
         });
@@ -188,7 +261,7 @@ pub(super) fn render_monitoring_section(
                             gpu,
                             data.gpu_utilization_measured,
                             data.fps,
-                            data.late_frames,
+                            late_or_held(data),
                             data.target_fps,
                         ))
                         .monospace()
@@ -285,6 +358,37 @@ mod tests {
 
     /// Against its target, the frame rate reads "50/50 FPS" and green: a
     /// fixed 55 called a perfect 50 a warning and a perfect 30 bad.
+    /// The frame rate in the top bar is the show's own: at 60 of 60 it read
+    /// green while the LED wall showed 52 of them (KJ's wall, 1 Dec 2026 —
+    /// the GPU full, no frame of the show's late). An output's screen
+    /// holding frames colours it, as late frames colour the GPU figure —
+    /// and the GPU figure with it, when the GPU is busy enough to be why.
+    #[test]
+    fn the_frame_rate_is_coloured_by_an_output_holding_frames_too() {
+        let mut data = UIData::test_fixture();
+        (data.fps, data.target_fps, data.late_frames) = (60.0, 60, 0);
+        assert_eq!(show_color(&data), GOOD);
+        data.held_output = Some(("LED".into(), 9));
+        assert_eq!(show_color(&data), WARN, "two a second");
+        data.held_output = Some(("LED".into(), 40));
+        assert_eq!(show_color(&data), BAD, "eight a second");
+        assert_eq!(late_or_held(&data), 40, "what the GPU figure is coloured by");
+        data.late_frames = 55;
+        assert_eq!(late_or_held(&data), 55, "the more of the two");
+        // One or two in five seconds are not said: two screens a hair apart
+        // in rate hold one now and then, for good.
+        data.late_frames = 0;
+        data.held_output = Some(("LED".into(), 2));
+        assert_eq!((show_color(&data), late_or_held(&data)), (GOOD, 0));
+        assert_eq!(held_output(&data), None);
+        // Never better than the show's own rate says.
+        data.fps = 41.0;
+        assert_eq!(show_color(&data), BAD);
+        assert_eq!((worse(GOOD, WARN), worse(BAD, WARN), worse(WARN, WARN)), (WARN, BAD, WARN));
+        // No run of spaces in what is said (a line of the text broken wrong).
+        assert!(!HELD_FRAMES.contains("  "), "{HELD_FRAMES}");
+    }
+
     /// A busy GPU is not a Mac at its limit: the GPU figure is green while
     /// the frames come on time, however busy; behind, it takes the frame
     /// rate's colour — but only with the GPU busy enough to be the cause.

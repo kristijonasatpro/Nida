@@ -126,6 +126,7 @@ pub(super) fn capture<'a>(
                 PreviewEncoder::preview_size(w, h),
                 want.drawn,
                 current,
+                false,
             );
             if current != Some([tw, th]) {
                 shared.generations += 1;

@@ -194,6 +194,7 @@ fn measure(wanted: &str) -> Result<String, String> {
     let capture = Capture::open(
         device.arrival,
         mode.code,
+        false,
         Box::new(Keep {
             started,
             heard: Arc::clone(&sdk),

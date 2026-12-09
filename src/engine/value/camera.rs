@@ -62,6 +62,11 @@ pub struct CameraColour {
     pub range: CameraRange,
     #[serde(default)]
     pub matrix: CameraMatrix,
+    /// Taken in at ten bits a channel, where its device gives them (a
+    /// Blackmagic input: 'v210', 4:2:2) — and kept so into the show, its
+    /// picture made on the GPU. Off, and for every other camera: eight.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ten_bit: bool,
 }
 
 /// What a camera sends, as its frames say: their size, the rate they come
@@ -153,20 +158,22 @@ impl CameraColour {
     /// Packed into a byte, for a capture thread to read every frame without
     /// a lock (see [`Self::from_bits`]).
     pub fn to_bits(self) -> u8 {
-        (self.range as u8) | ((self.matrix as u8) << 4)
+        (self.range as u8) | (u8::from(self.ten_bit) << 3) | ((self.matrix as u8) << 4)
     }
 
     /// Unpacked from [`Self::to_bits`]; anything else reads as `Auto`.
     pub fn from_bits(bits: u8) -> Self {
+        // (A byte that is no packing of one reads as `Auto`, whole.)
+        let (Some(range), Some(matrix)) = (
+            CameraRange::ALL.get(usize::from(bits & 0x07)).copied(),
+            CameraMatrix::ALL.get(usize::from(bits >> 4)).copied(),
+        ) else {
+            return Self::default();
+        };
         Self {
-            range: CameraRange::ALL
-                .get(usize::from(bits & 0x0f))
-                .copied()
-                .unwrap_or_default(),
-            matrix: CameraMatrix::ALL
-                .get(usize::from(bits >> 4))
-                .copied()
-                .unwrap_or_default(),
+            range,
+            matrix,
+            ten_bit: bits & 0x08 != 0,
         }
     }
 }
@@ -482,6 +489,7 @@ mod tests {
         let colour = CameraColour {
             range: CameraRange::Full,
             matrix: CameraMatrix::Bt709,
+            ten_bit: false,
         };
         let json = serde_json::to_string(&colour).unwrap();
         assert_eq!(json, r#"{"range":"full","matrix":"bt709"}"#);
@@ -497,8 +505,14 @@ mod tests {
     fn every_colour_survives_packing_into_a_byte() {
         for range in CameraRange::ALL {
             for matrix in CameraMatrix::ALL {
-                let colour = CameraColour { range, matrix };
-                assert_eq!(CameraColour::from_bits(colour.to_bits()), colour);
+                for ten_bit in [false, true] {
+                    let colour = CameraColour {
+                        range,
+                        matrix,
+                        ten_bit,
+                    };
+                    assert_eq!(CameraColour::from_bits(colour.to_bits()), colour);
+                }
             }
         }
         assert!(CameraColour::from_bits(0xff).is_auto());

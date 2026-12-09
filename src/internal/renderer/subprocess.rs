@@ -2481,7 +2481,7 @@ impl FfmpegSubprocess {
         let audio = finalize_audio(prepared, url.to_string())?;
 
         Ok(Self {
-            child: Some(child),
+            child: Some(outgoing(child)),
             stderr_tail,
             fanout: None,
             rate_plan: None,
@@ -2600,7 +2600,7 @@ impl FfmpegSubprocess {
         let audio = finalize_audio(prepared, name.to_string())?;
 
         Ok(Self {
-            child: Some(child),
+            child: Some(outgoing(child)),
             stderr_tail,
             fanout: None,
             rate_plan: None,
@@ -2710,7 +2710,7 @@ impl FfmpegSubprocess {
         let audio = finalize_audio(prepared, label.clone())?;
 
         Ok(Self {
-            child: Some(child),
+            child: Some(outgoing(child)),
             stderr_tail,
             fanout: None,
             rate_plan: None,
@@ -2948,7 +2948,7 @@ impl FfmpegSubprocess {
         let audio = finalize_audio(prepared, label.clone())?;
 
         Ok(Self {
-            child: Some(child),
+            child: Some(outgoing(child)),
             stderr_tail,
             fanout: Some(fanout),
             native,
@@ -3315,7 +3315,7 @@ impl FfmpegSubprocess {
         let audio = finalize_audio(prepared, name.to_string())?;
 
         Ok(Self {
-            child: Some(child),
+            child: Some(outgoing(child)),
             stderr_tail,
             fanout: None,
             rate_plan: None,
@@ -3619,6 +3619,7 @@ impl FfmpegSubprocess {
             //    which unblocks the write and lets the thread exit.
             let mut child = self.child.take();
             if let Some(process) = child.as_mut() {
+                outgoing_ended(process);
                 let _ = process.kill();
                 // Gone at once, as a killed process is: reaped here, so a
                 // stream started right after it finds its port free.
@@ -3794,6 +3795,59 @@ impl FfmpegSubprocess {
     }
 }
 
+/// The encoders of outgoing streams now running, by process: ended when
+/// Nida quits (see [`end_outgoing_streams`]). Not recordings', which finish
+/// their files by themselves once their input ends.
+static OUTGOING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// `child` noted as an outgoing stream's encoder.
+fn outgoing(child: Child) -> Child {
+    if let Ok(mut running) = OUTGOING.lock() {
+        running.push(child.id());
+    }
+    child
+}
+
+/// `child` is being ended by its own stop: no longer one to end at a quit.
+fn outgoing_ended(child: &Child) {
+    if let Ok(mut running) = OUTGOING.lock() {
+        running.retain(|pid| *pid != child.id());
+    }
+}
+
+/// End every outgoing stream's encoder still running — at a quit.
+///
+/// A quit from macOS (⌘Q, the Dock) ends the process as its event loop
+/// does: no output is let go of, and no encoder told to stop. One that
+/// still waits for its viewer — an SRT output listening, nobody connected —
+/// is not reading its input and never learns that Nida has gone: it stayed,
+/// holding its port, and the next Nida's SRT output could not listen on it
+/// (checked 9 Dec 2026: such an ffmpeg, its input ended, was still there).
+/// How many were ended.
+pub fn end_outgoing_streams() -> usize {
+    let running = OUTGOING
+        .lock()
+        .map(|mut running| std::mem::take(&mut *running))
+        .unwrap_or_default();
+    end_processes(&running);
+    running.len()
+}
+
+/// End the processes `pids` — children of ours, not yet waited for.
+fn end_processes(pids: &[u32]) {
+    for pid in pids {
+        #[cfg(unix)]
+        if let Ok(pid) = libc::pid_t::try_from(*pid) {
+            // Safety: a signal to a child of ours, not yet waited for (it is
+            // taken off the list as its own stop ends it): its number is
+            // not another process's.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 impl Drop for FfmpegSubprocess {
     fn drop(&mut self) {
         self.stop();
@@ -3806,6 +3860,36 @@ mod tests {
     const LIVE_FILL: u64 = super::LIVE_BACKLOG as u64;
 
     use super::*;
+
+    /// An outgoing stream's encoder that Nida's quit would leave behind —
+    /// waiting for a viewer, not reading its input — is ended at the quit;
+    /// one its own stop has ended already is no longer on the list.
+    #[test]
+    fn a_quit_ends_the_encoders_of_outgoing_streams() {
+        let waiting = || {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("a process to stand for an encoder")
+        };
+        let mut left = outgoing(waiting());
+        let mut stopped = outgoing(waiting());
+        // Its own stop: taken off the list, ended there.
+        outgoing_ended(&stopped);
+        stopped.kill().expect("ended by its stop");
+        stopped.wait().expect("waited for");
+        let listed = |child: &Child| OUTGOING.lock().unwrap().contains(&child.id());
+        assert!(listed(&left) && !listed(&stopped));
+        // (Ended as the quit ends those on the list — this one alone: other
+        // tests' encoders are on that list too, and are theirs to end.)
+        outgoing_ended(&left);
+        end_processes(&[left.id()]);
+        let began = std::time::Instant::now();
+        let status = left.wait().expect("waited for");
+        assert!(!status.success(), "ended, not run out");
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!listed(&left));
+    }
 
     /// Threads that end in time are joined; one that never does is left,
     /// and the wait for it ends at the bound.

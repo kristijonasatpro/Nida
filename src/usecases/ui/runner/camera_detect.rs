@@ -28,6 +28,7 @@ impl UIRunner {
                         self.egui_renderer.as_mut(),
                     ) {
                         egui_renderer.free_texture(&tex_id);
+                        self.camera_detect_view = None;
                     }
                 }
                 // Open new camera (uses convenience method to avoid split-borrow)
@@ -42,6 +43,7 @@ impl UIRunner {
                                     wgpu::FilterMode::Linear,
                                 );
                                 self.camera_detect_texture = Some(tid);
+                                self.camera_detect_view = Some(tex_view.clone());
                             }
                         }
                         self.camera_detect_camera_id = Some(cam_id);
@@ -51,6 +53,25 @@ impl UIRunner {
                         log::error!("Camera detection: failed to open camera {cam_id}: {e}");
                         self.layout.camera_detect_mode = ui::CameraDetectMode::Off;
                     }
+                }
+            }
+            // Its picture is another texture than the one shown (another
+            // size, ten bits turned): the same egui picture, pointed there
+            // — left, it showed the old one, which gets no more frames.
+            if let (Some(tid), Some(view)) = (
+                self.camera_detect_texture,
+                varda.camera_manager().texture_view(cam_id),
+            ) {
+                if self.camera_detect_view.as_ref() != Some(view) {
+                    if let Some(egui_renderer) = self.egui_renderer.as_mut() {
+                        egui_renderer.update_egui_texture_from_wgpu_texture(
+                            &varda.gpu_context().device,
+                            view,
+                            wgpu::FilterMode::Linear,
+                            tid,
+                        );
+                    }
+                    self.camera_detect_view = Some(view.clone());
                 }
             }
         } else if detect_camera_id.is_none() && self.camera_detect_camera_id.is_some() {
@@ -64,6 +85,7 @@ impl UIRunner {
                     self.egui_renderer.as_mut(),
                 ) {
                     egui_renderer.free_texture(&tex_id);
+                    self.camera_detect_view = None;
                 }
             }
             self.camera_detect_contours.clear();

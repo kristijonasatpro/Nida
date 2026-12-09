@@ -213,6 +213,7 @@ pub(crate) mod tests {
                         camera_colour: None,
                         camera_lowest_latency: None,
                         camera_signal: None,
+                        stream: None,
                         camera_id: None,
                         camera_mode: None,
                         camera_profile: None,

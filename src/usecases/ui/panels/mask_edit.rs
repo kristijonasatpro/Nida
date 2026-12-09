@@ -3,8 +3,18 @@
 //! the same for a layer's own mask, which cuts a hole in it (Input Settings
 //! → **Mask**). While a mask is being drawn, the Input Settings picture
 //! takes the drag to draw it instead of moving the layer.
+//!
+//! A drag on that picture draws a mask only while (see [`handle_preview`])
+//! the mask is of what the picture is of, the picture is of what it was of
+//! when the drawing began and has been there every frame since, a mask that
+//! was there still is, and the show is the one it began in. The drawing is
+//! over at Done, Esc or None;
+//! with another layer, another input or a screen on the picture; with the
+//! window closed; with the mask undone; with another show opened. And a
+//! press on the picture begun as a mask's never moves the layer, whatever
+//! ended the drawing under it.
 
-use super::super::{UIActions, UIData};
+use super::super::{DeckUIInfo, EffectInfo, UIActions, UIData};
 use crate::engine::value::mask::{EffectMask, MaskShape, LAYER_MASK_EFFECT};
 use crate::engine::EngineCommand;
 
@@ -25,20 +35,22 @@ impl MaskOwner {
         }
     }
 
-    /// Whether it is still there to draw a mask for.
-    fn exists(&self, data: &UIData) -> bool {
+    /// Whether it is a mask of what the Input Settings picture is of — the
+    /// layer `deck` of the channel `ch_idx`, or that channel with no layer
+    /// picked: the layer's own mask or one of its effects', or an effect's
+    /// of the channel or of Main, which lie over every layer there. Not one
+    /// of another layer, nor of anything that has gone. (Whatever the
+    /// picture shows — the layer alone, its channel, Main: the mask drawn is
+    /// the picked layer's, as the layer a drag moves is.)
+    fn is_of(&self, ch_idx: usize, deck: Option<&DeckUIInfo>, data: &UIData) -> bool {
         match self {
-            Self::Effect(effect) => data
-                .channels
-                .iter()
-                .flat_map(|ch| ch.decks.iter().flat_map(|d| &d.effects).chain(&ch.effects))
-                .chain(&data.master_effect_info)
-                .any(|(uuid, ..)| uuid == effect),
-            Self::Layer(deck) => data
-                .channels
-                .iter()
-                .flat_map(|ch| &ch.decks)
-                .any(|d| d.uuid == *deck),
+            Self::Layer(owner) => deck.is_some_and(|d| d.uuid == *owner),
+            Self::Effect(effect) => {
+                let among = |effects: &[EffectInfo]| effects.iter().any(|(uuid, ..)| uuid == effect);
+                deck.is_some_and(|d| among(&d.effects))
+                    || data.channels.get(ch_idx).is_some_and(|ch| among(&ch.effects))
+                    || among(&data.master_effect_info)
+            }
         }
     }
 }
@@ -90,6 +102,33 @@ struct Editing {
     tool: Tool,
     /// Where the drag started, and the points it has passed (UV).
     drag: Vec<[f32; 2]>,
+    /// The frame of the control window its picture last took it in: one
+    /// missed — the window closed, a screen on the picture — and the
+    /// drawing is over.
+    seen: u64,
+    /// Its mask has been there: gone since (undone, cleared from elsewhere),
+    /// the drawing is over. Not at first: an outline drawn by hand has no
+    /// mask until its first stroke.
+    had: bool,
+    /// The show it began in: another opened — a copy, with the same layer —
+    /// and the drawing is over.
+    show: std::path::PathBuf,
+    /// What the picture was of when it first took the drawing — the
+    /// channel, and the layer picked in it if one was: another picked (a
+    /// layer, after a mask begun on its channel's effect or Main's), and
+    /// the drawing is over.
+    place: Option<(usize, Option<String>)>,
+}
+
+/// The control window's frame now, whichever window asks.
+fn frame(ctx: &egui::Context) -> u64 {
+    ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT)
+}
+
+/// A press on the picture is a mask's — the frame it was last seen held:
+/// not the layer's to its end, though the drawing ends under it.
+fn mask_press_id() -> egui::Id {
+    egui::Id::new("mask_press")
 }
 
 fn editing_id() -> egui::Id {
@@ -109,14 +148,21 @@ fn set_editing(ctx: &egui::Context, value: Option<Editing>) {
     });
 }
 
-/// Start drawing `owner`'s mask with `tool` on the picture.
-fn start(ctx: &egui::Context, owner: &MaskOwner, tool: Tool) {
+/// Start drawing `owner`'s mask with `tool` on the picture. A key's stroke
+/// asked for (`key_stroke`) is not drawn after all: one thing at a time
+/// takes the picture's drag.
+fn start(ctx: &egui::Context, owner: &MaskOwner, tool: Tool, data: &UIData) {
+    super::key_stroke::disarm(ctx);
     set_editing(
         ctx,
         Some(Editing {
             owner: owner.clone(),
             tool,
             drag: Vec::new(),
+            seen: frame(ctx),
+            had: false,
+            show: data.show_folder.clone(),
+            place: None,
         }),
     );
 }
@@ -255,7 +301,7 @@ fn render_row(
                         }),
                     );
                 }
-                start(ui.ctx(), owner, tool);
+                start(ui.ctx(), owner, tool, data);
             }
         }
     });
@@ -316,27 +362,87 @@ fn render_row(
             .on_hover_text("Draw it again on the picture")
             .clicked()
         {
-            start(ui.ctx(), owner, current.unwrap_or(Tool::Rectangle));
+            start(ui.ctx(), owner, current.unwrap_or(Tool::Rectangle), data);
         }
     });
 }
 
+/// The drawing is over: the picture moves its layer again.
+pub(super) fn done(ctx: &egui::Context) {
+    set_editing(ctx, None);
+}
+
+/// What a drag on the Input Settings picture is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Picture {
+    /// The layer's: it moves and resizes it.
+    Layer,
+    /// A mask's, being drawn: the hint and "Done drawing" go under it.
+    Mask,
+    /// A mask's whose drawing ended under it: nobody's, till it is let go.
+    Spent,
+}
+
 /// While a mask is being drawn: its outline on the picture `response`
-/// shows, and a drag there draws it. True while drawing, when the picture
-/// is not also to move the layer.
+/// shows, and a drag there draws it — the picture is then not also to move
+/// the layer. The picture is of the layer `deck` of the channel `ch_idx`
+/// (or of the channel) — or `a_screens`: a screen's own picture, not the
+/// frame a mask is in. The drawing is over, here, when its mask is not of
+/// that (KJ, 4 Dec 2026: a mask picked for one input was drawn on every
+/// other, and none could be moved), on a screen's picture, when the picture
+/// was not there the frame before, when a mask that was there has gone, in
+/// another show, and at Esc.
 pub(super) fn handle_preview(
     ui: &egui::Ui,
     response: &egui::Response,
+    (ch_idx, deck): (usize, Option<&DeckUIInfo>),
+    a_screens: bool,
     data: &UIData,
     actions: &mut UIActions,
-) -> bool {
-    let Some(mut edit) = editing(ui.ctx()) else {
-        return false;
+) -> Picture {
+    let ctx = ui.ctx();
+    let now = frame(ctx);
+    // Held on the picture from the press on: egui calls it a drag only once
+    // it has moved.
+    let held = response.is_pointer_button_down_on() || response.dragged();
+    // A press begun as a mask's: not the layer's while it lasts.
+    let not_drawing = |ctx: &egui::Context| {
+        let masks = ctx
+            .data(|d| d.get_temp::<u64>(mask_press_id()))
+            .is_some_and(|seen| now.saturating_sub(seen) <= 1);
+        if masks && (held || response.drag_stopped()) {
+            ctx.data_mut(|d| d.insert_temp(mask_press_id(), now));
+            return Picture::Spent;
+        }
+        ctx.data_mut(|d| d.remove::<u64>(mask_press_id()));
+        Picture::Layer
     };
-    if !edit.owner.exists(data) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        set_editing(ui.ctx(), None);
-        return false;
+    let Some(mut edit) = editing(ctx) else {
+        return not_drawing(ctx);
+    };
+    let mask = edit.owner.mask(data);
+    edit.had |= mask.is_some();
+    let place = (ch_idx, deck.map(|d| d.uuid.clone()));
+    if a_screens
+        || edit.place.as_ref().is_some_and(|began| *began != place)
+        || now.saturating_sub(edit.seen) > 1
+        || !edit.owner.is_of(ch_idx, deck, data)
+        || (edit.had && mask.is_none())
+        || edit.show != data.show_folder
+        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        set_editing(ctx, None);
+        return not_drawing(ctx);
     }
+    edit.seen = now;
+    edit.place = Some(place);
+    ctx.data_mut(|d| {
+        if held {
+            d.insert_temp(mask_press_id(), now);
+        } else if !response.drag_stopped() {
+            d.remove::<u64>(mask_press_id());
+        }
+    });
     let rect = response.rect;
     let to_uv = |pos: egui::Pos2| {
         [
@@ -344,7 +450,6 @@ pub(super) fn handle_preview(
             ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0),
         ]
     };
-    let mask = edit.owner.mask(data);
 
     if response.drag_started() {
         // From where the button went down, not where the drag was noticed.
@@ -396,7 +501,7 @@ pub(super) fn handle_preview(
         outline(ui, rect, shape);
     }
     set_editing(ui.ctx(), Some(edit));
-    true
+    Picture::Mask
 }
 
 /// The shape the drag so far draws: from where it started to where it is
@@ -491,7 +596,93 @@ mod tests {
             owner: MaskOwner::Effect("fx".into()),
             tool,
             drag,
+            seen: 0,
+            had: false,
+            show: std::path::PathBuf::new(),
+            place: None,
         }
+    }
+
+    /// A screen put on the picture with a mask's stroke under way (picked
+    /// by a key, the button held): the drawing is over, and the stroke is
+    /// nobody's — it does not go on as the layer's, which would jump by all
+    /// the stroke had gone.
+    #[test]
+    fn a_screen_on_the_picture_ends_the_drawing_and_its_stroke_is_nobodys() {
+        use egui_kittest::kittest::Queryable;
+        let data = std::rc::Rc::new(UIData::test_fixture());
+        let deck = data.channels[0].decks[0].clone();
+        let owner = MaskOwner::Effect(deck.effects[0].0.clone());
+        let a_screens = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(400.0, 300.0))
+            .build_ui_state(
+                {
+                    let (data, a_screens) = (data.clone(), a_screens.clone());
+                    move |ui, took: &mut Vec<(Picture, usize)>| {
+                        let (_, response) = ui.allocate_exact_size(
+                            egui::vec2(320.0, 180.0),
+                            egui::Sense::click_and_drag(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Picture")
+                        });
+                        let mut actions = UIActions::new();
+                        let picture = handle_preview(
+                            ui,
+                            &response,
+                            (0, Some(&deck)),
+                            a_screens.get(),
+                            &data,
+                            &mut actions,
+                        );
+                        took.push((picture, actions.commands.len()));
+                    }
+                },
+                Vec::new(),
+            );
+        harness.run();
+        start(&harness.ctx, &owner, Tool::Draw, &data);
+        harness.run();
+        assert_eq!(harness.state().last().map(|t| t.0), Some(Picture::Mask));
+        let picture = harness.get_by_label("Picture").rect();
+        let at = |x: f32| picture.left_top() + egui::vec2(x * picture.width(), 90.0);
+        harness.hover_at(at(0.2));
+        harness.run();
+        harness.drag_at(at(0.2));
+        harness.run();
+        harness.hover_at(at(0.4));
+        harness.run();
+        assert_eq!(harness.state().last().map(|t| t.0), Some(Picture::Mask));
+        // The screen, the button still down; the stroke goes on.
+        a_screens.set(true);
+        let from = harness.state().len();
+        for x in [0.5, 0.6, 0.7] {
+            harness.hover_at(at(x));
+            harness.run();
+        }
+        assert!(
+            harness.state()[from..].iter().all(|t| t.0 == Picture::Spent),
+            "held: nobody's, {:?}",
+            &harness.state()[from..]
+        );
+        harness.event(egui::Event::PointerButton {
+            pos: at(0.7),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        assert_eq!(
+            harness.state().last().map(|t| t.0),
+            Some(Picture::Layer),
+            "let go: the layer's again"
+        );
+        assert!(
+            harness.state().iter().all(|t| t.1 == 0),
+            "and no mask set by a stroke that was not finished"
+        );
+        assert!(editing(&harness.ctx).is_none(), "the drawing is over");
     }
 
     /// A layer's own mask is set on the layer; an effect's on the effect.

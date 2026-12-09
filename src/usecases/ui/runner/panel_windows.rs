@@ -294,10 +294,29 @@ impl PanelWindows {
         true
     }
 
+    /// Whether `id` is a panel's window on display `display` (a
+    /// `CGDirectDisplayID`), both known. Main thread.
+    pub fn is_on(&self, id: WindowId, display: Option<u32>) -> bool {
+        let s = self.shared.borrow();
+        s.windows.values().find(|w| w.window.id() == id).is_some_and(|window| {
+            let its = window
+                .window
+                .current_monitor()
+                .as_ref()
+                .and_then(crate::app::screens::display_of);
+            same_display(its, display)
+        })
+    }
+
     /// Whether a panel's window has the keyboard.
     pub fn any_focused(&self) -> bool {
         self.shared.borrow().windows.values().any(|w| w.focused)
     }
+}
+
+/// Whether two displays are one and the same, both known.
+pub(super) fn same_display(one: Option<u32>, other: Option<u32>) -> bool {
+    one.is_some() && one == other
 }
 
 /// egui's callback for a viewport shown: its pass run, on its window's
@@ -609,7 +628,7 @@ fn paint(
         renderer.render(&mut pass, jobs, &screen);
     }
     gpu.submit(std::iter::once(encoder.finish()));
-    gpu.queue.present(frame);
+    gpu.present(frame);
     waited
 }
 

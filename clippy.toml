@@ -22,4 +22,6 @@ doc-valid-idents = [
 disallowed-methods = [
     { path = "wgpu::Queue::submit", reason = "submit through GpuContext::submit, which a surface's configure waits out" },
     { path = "wgpu::Surface::configure", reason = "configure through GpuContext::configure_surface, so no thread submits meanwhile" },
+    { path = "wgpu::Queue::present", reason = "present through GpuContext::present: on Metal a present submits, and a surface's configure must not meet it" },
+    { path = "wgpu::Queue::on_submitted_work_done", reason = "ask through GpuContext::when_work_done: the ask submits what was written since the last submit, and a surface's configure must not meet it" },
 ]

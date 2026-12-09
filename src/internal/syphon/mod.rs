@@ -652,9 +652,7 @@ impl SyphonManager {
             let flag = handle.slots[w].write_done.clone();
             flag.store(false, Ordering::SeqCst);
             context.submit(std::iter::once(encoder.finish()));
-            context
-                .queue
-                .on_submitted_work_done(move || flag.store(true, Ordering::SeqCst));
+            context.when_work_done(move || flag.store(true, Ordering::SeqCst));
             handle.sched.mark_written(w);
         }
     }

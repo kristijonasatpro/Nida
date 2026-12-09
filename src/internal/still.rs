@@ -42,6 +42,8 @@ pub struct Outcome {
     pub what: String,
     /// The file it is in, or why there is none, in words.
     pub saved: Result<PathBuf, String>,
+    /// Asked for quietly (see [`Asked::quietly`]).
+    pub quiet: bool,
 }
 
 /// The stills on their way to their files, and what became of each.
@@ -90,6 +92,17 @@ pub struct Asked {
     folder: PathBuf,
     at: SystemTime,
     place: Place,
+    quiet: bool,
+}
+
+impl Asked {
+    /// Asked for by a program, not the operator: saved, no notice of it
+    /// wanted (one that is not saved is still said).
+    #[must_use]
+    pub fn quietly(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
 }
 
 /// A picture copied off the GPU: its size, and how long a row is in the
@@ -146,6 +159,7 @@ impl Stills {
             folder,
             at: SystemTime::now(),
             place,
+            quiet: false,
         })
     }
 
@@ -157,6 +171,7 @@ impl Stills {
         let _ = self.done.send(Outcome {
             what: asked.what,
             saved: Err(why),
+            quiet: asked.quiet,
         });
     }
 
@@ -246,7 +261,7 @@ impl Stills {
             });
         let device = gpu.device.clone();
         let done = self.done.clone();
-        let what = asked.what.clone();
+        let (what, quiet) = (asked.what.clone(), asked.quiet);
         let spawned = std::thread::Builder::new()
             .name("still".into())
             .spawn(move || {
@@ -255,6 +270,7 @@ impl Stills {
                     folder,
                     at,
                     place,
+                    quiet,
                 } = asked;
                 // Should any of it fall over — wgpu's part, the JPEG's — that
                 // is this still's failure, said as any other: not a thread
@@ -283,7 +299,7 @@ impl Stills {
                 // Its place first, then the word: whoever hears of it can
                 // ask for the next at once.
                 drop(place);
-                let _ = done.send(Outcome { what, saved });
+                let _ = done.send(Outcome { what, saved, quiet });
             });
         if let Err(e) = spawned {
             // The asking went with the thread that was not made, its place
@@ -293,6 +309,7 @@ impl Stills {
             let _ = self.done.send(Outcome {
                 what,
                 saved: Err(why),
+                quiet,
             });
         }
     }

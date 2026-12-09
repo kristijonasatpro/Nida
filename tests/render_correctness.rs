@@ -1802,13 +1802,15 @@ fn a_picture_flipped_is_its_own_pixels_the_other_way_round() {
 
 /// A little smaller or bigger, a picture is drawn bicubic — the filter a
 /// layer's own picture is fitted with — not the one sample that left it
-/// sharp where pixels line up and soft half-way between, in bands.
+/// sharp where pixels line up and soft half-way between, in bands. (Not at
+/// twice its size exactly: there each of its pixels is shared among four —
+/// `sample_twice` in `scaled_sample.wgsl`.)
 #[test]
 fn a_picture_scaled_a_little_is_drawn_bicubic() {
     let Some(ctx) = headless_gpu() else {
         return;
     };
-    for scale in [0.875_f32, 0.92, 1.5, 2.0] {
+    for scale in [0.875_f32, 0.92, 1.5, 1.75] {
         let drawn = columns_transformed(&ctx, greys, |p| p.set_float("scale", scale));
         let one_sample = columns_through(&ctx, greys, &["transform"], false, |_, p| {
             p.set_float("scale", scale);

@@ -26,6 +26,7 @@ mod library;
 mod lower_third;
 mod macros;
 mod main_desk;
+mod key_stroke;
 mod mask_edit;
 mod midi;
 mod mixer;

@@ -47,6 +47,16 @@ impl VardaApp {
         // A Blackmagic output set to follow the show: in the format for its
         // rate from now, not the one it is given.
         follow_show_rate(&mut target, &self.decklink_devices_now(), self.target_fps);
+        // A screen chosen for a window: whether that puts it over the
+        // control window's is judged afresh (see `PutOverControls`).
+        if let (Some(UnifiedOutput::Window(w)), true) = (self.output.outputs.get(idx), target.is_windowed()) {
+            let uuid = w.uuid.clone();
+            if let OutputTarget::Display { name, .. } = &target {
+                self.screen_chosen_for(&uuid, name);
+            } else {
+                self.output.put_over_controls.forget(&uuid);
+            }
+        }
         let ndi_resolution = matches!(&target, OutputTarget::NdiSend { .. }).then(|| {
             let request = self
                 .output

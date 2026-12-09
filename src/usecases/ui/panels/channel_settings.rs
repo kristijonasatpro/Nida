@@ -355,6 +355,9 @@ pub(super) fn render_channel_settings(
             .is_some_and(|w| ctx.rect_contains_pointer(w.response.layer_id, w.response.rect));
     if !still_open || escaped {
         ctx.memory_mut(|m| m.data.remove::<Open>(open_id()));
+        // A stroke asked for is not drawn after all: opened again the next
+        // moment, the window is not waiting for one.
+        super::key_stroke::disarm(ctx);
     }
 }
 
@@ -959,9 +962,90 @@ fn render_tabs(
                 render_single_effect(
                     ui,
                     &chain(ch, layer),
+                    "green_screen",
+                    "Green screen",
+                    "A person in front of a green or blue screen: Pick the screen's colour; View \
+                     matte shows what is kept (white) and what goes (black)",
+                    data,
+                    actions,
+                );
+                if let Some(key) = chain(ch, layer)
+                    .effects
+                    .iter()
+                    .find(|(_, name, ..)| name == "green_screen")
+                {
+                    // (Off, the key is given no picture to read.)
+                    if ui
+                        .add_enabled(key.2, egui::Button::new("Take the screen from the picture"))
+                        .on_disabled_hover_text("The key is off: turn it on first")
+                        .on_hover_text(
+                            "Sets Screen colour and Dim or shaded screen from the screen itself \
+                             — its middle colour and its dimmest part, found in the picture the \
+                             key is given. A notice says if no screen is found",
+                        )
+                        .clicked()
+                    {
+                        actions.commands.push(EngineCommand::KeyScreenFromPicture {
+                            effect_uuid: key.0.clone(),
+                            points: Vec::new(),
+                        });
+                    }
+                    // Its Screen colour being picked (the sampler open):
+                    // the picture shows the layer unkeyed meanwhile, its
+                    // screen there to be clicked.
+                    // (A layer's key: a whole input's picture is shared
+                    // with the Preview window, and is left as it is.)
+                    let picked = key.2
+                        && layer.is_some()
+                        && crate::usecases::ui::widgets::pick_is_of(
+                            ui.ctx(),
+                            &format!("fx_{}", key.0),
+                            "screen_color",
+                        );
+                    if picked {
+                        super::deck_adjust::show_the_layer_alone(ui.ctx());
+                    }
+                    super::key_stroke::unkeyed_for_a_pick(ui.ctx(), &key.0, picked, actions);
+                    // A stroke drawn over the screen: on a layer's own
+                    // picture (a whole input's is not the picture its key
+                    // is given).
+                    if layer.is_some() {
+                        if super::key_stroke::armed_for(ui.ctx(), &key.0) {
+                            if ui
+                                .button("Cancel the stroke")
+                                .on_hover_text("No stroke: the key stays as it is")
+                                .clicked()
+                            {
+                                super::key_stroke::disarm(ui.ctx());
+                                // Keyed again at once (left alone, the
+                                // unkeyed view ends by itself a moment on).
+                                actions.commands.push(EngineCommand::ViewKeyAsGiven {
+                                    effect_uuid: key.0.clone(),
+                                    for_ms: 0,
+                                });
+                            }
+                        } else if ui
+                            .add_enabled(key.2, egui::Button::new("Draw over the screen"))
+                            .on_disabled_hover_text("The key is off: turn it on first")
+                            .on_hover_text(
+                                "Then drag over a part of the screen in the picture (Show: This \
+                                 layer): the key takes its colour, and how dim it gets, from what \
+                                 the stroke covers — over its darkest part where a veil of it is \
+                                 left. One stroke; Esc leaves it",
+                            )
+                            .clicked()
+                        {
+                            super::key_stroke::arm(ui.ctx(), &key.0, data);
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+                render_single_effect(
+                    ui,
+                    &chain(ch, layer),
                     "chroma_key",
                     "Chroma key",
-                    "Make one colour — a green or blue screen — transparent",
+                    "Make one flat colour transparent — a graphic's background",
                     data,
                     actions,
                 );
@@ -1025,12 +1109,13 @@ const COLOUR_EFFECTS: [(&str, &str, &str); 3] = [
 ];
 
 /// Effects with a tab of their own, left out of the Effects list.
-const OWN_TABS: [&str; 7] = [
+const OWN_TABS: [&str; 8] = [
     "crop",
     "transform",
     "color_correction",
     "color_balance",
     "levels",
+    "green_screen",
     "chroma_key",
     "luma_key",
 ];
@@ -1901,7 +1986,16 @@ mod tests {
         open: impl Fn(&egui::Context) + 'static,
         size: egui::Vec2,
     ) -> egui_kittest::Harness<'static, Seen> {
-        let data = std::rc::Rc::new(data);
+        harness_sharing(std::rc::Rc::new(std::cell::RefCell::new(data)), open, size)
+    }
+
+    /// As [`harness_of_size`], of data the test goes on changing — as the
+    /// show does under the window.
+    fn harness_sharing(
+        data: std::rc::Rc<std::cell::RefCell<UIData>>,
+        open: impl Fn(&egui::Context) + 'static,
+        size: egui::Vec2,
+    ) -> egui_kittest::Harness<'static, Seen> {
         let mut opened = false;
         let mut harness = egui_kittest::Harness::builder()
             .with_size(size)
@@ -1912,7 +2006,7 @@ mod tests {
                         opened = true;
                     }
                     let mut actions = UIActions::new();
-                    render_channel_settings(ui.ctx(), ui.max_rect(), &data, &mut actions);
+                    render_channel_settings(ui.ctx(), ui.max_rect(), &data.borrow(), &mut actions);
                     seen.commands.extend(actions.commands);
                     seen.select_deck = seen.select_deck.or(actions.session.select_deck);
                     seen.window_choices = actions.session.window_choices.or(seen.window_choices);
@@ -1930,6 +2024,424 @@ mod tests {
     fn on_channel_a(data: &UIData) -> impl Fn(&egui::Context) + 'static {
         let ch = data.channels[0].clone();
         move |ctx: &egui::Context| open_channel(ctx, &ch)
+    }
+
+    /// The Key tab offers Green screen, first: the key for a person in front
+    /// of a screen (KJ, 8 Dec 2026: sign-language interpreters in a corner).
+    /// Added, it is the `green_screen` effect, and it is not listed again
+    /// among the Effects.
+    #[test]
+    fn the_key_tab_offers_green_screen() {
+        let data = UIData::test_fixture();
+        let deck = data.channels[0].decks[0].clone();
+        let mut harness = {
+            let uuid = deck.uuid.clone();
+            harness(data, move |ctx: &egui::Context| open_layer(ctx, &uuid))
+        };
+        harness.get_by_label("Key").click();
+        harness.run();
+        harness.get_by_label("+ Green screen").click();
+        harness.run();
+        assert!(
+            harness.state().commands.iter().any(|c| matches!(
+                c,
+                EngineCommand::AddEffect { shader_name, target: EffectTarget::Deck(uuid) }
+                    if shader_name == "green_screen" && *uuid == deck.uuid
+            )),
+            "{:?}",
+            harness.state().commands
+        );
+        assert!(OWN_TABS.contains(&"green_screen"));
+    }
+
+    /// With a Green screen key on the layer, the Key tab's button asks for
+    /// its screen to be taken from the picture — the whole picture looked
+    /// at, no stroke.
+    #[test]
+    fn the_key_tab_takes_the_screen_from_the_picture() {
+        use crate::usecases::ui::ShaderParamsUI;
+        let mut data = UIData::test_fixture();
+        data.channels[0].decks[0].effects.push((
+            "fxkey".into(),
+            "green_screen".into(),
+            true,
+            ShaderParamsUI {
+                shader_name: "green_screen".into(),
+                params: vec![],
+            },
+        ));
+        let deck = data.channels[0].decks[0].clone();
+        let mut harness = {
+            let uuid = deck.uuid.clone();
+            harness(data, move |ctx: &egui::Context| open_layer(ctx, &uuid))
+        };
+        harness.get_by_label("Key").click();
+        harness.run();
+        harness.get_by_label("Take the screen from the picture").click();
+        harness.run();
+        assert!(
+            harness.state().commands.iter().any(|c| matches!(
+                c,
+                EngineCommand::KeyScreenFromPicture { effect_uuid, points }
+                    if effect_uuid == "fxkey" && points.is_empty()
+            )),
+            "{:?}",
+            harness.state().commands
+        );
+    }
+
+    /// KJ, 8 Dec 2026: "when i press on draw over the scr then there is no
+    /// green left to draw on it is already keyed out". While the stroke is
+    /// waited for the key is asked for the picture it is given — which the
+    /// window shows in the layer's place — and told to stop as the stroke
+    /// is cancelled. On air too: only the window's picture is another.
+    #[test]
+    fn a_stroke_waited_for_asks_for_the_picture_the_key_is_given() {
+        let asked_of = |harness: &egui_kittest::Harness<'static, Seen>| -> Vec<u32> {
+            harness
+                .state()
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    EngineCommand::ViewKeyAsGiven { effect_uuid, for_ms }
+                        if effect_uuid == "fxkey" =>
+                    {
+                        Some(*for_ms)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        for on_air in [false, true] {
+            let (mut harness, _) = drawing_over_the_screen_of(on_air);
+            harness.run();
+            let asked = asked_of(&harness);
+            assert!(
+                !asked.is_empty() && asked.iter().all(|ms| *ms > 0),
+                "on air {on_air}: {asked:?}"
+            );
+            harness.get_by_label("Cancel the stroke").click();
+            harness.run();
+            assert_eq!(asked_of(&harness).last(), Some(&0), "no longer");
+            super::super::key_stroke::disarm(&harness.ctx);
+        }
+    }
+
+    /// The same while the colour sampler is open for the key's Screen
+    /// colour (Pick): the screen is what is to be clicked. Not for a pick
+    /// of another colour — another effect's, or another of its own.
+    #[test]
+    fn a_pick_of_the_screen_colour_asks_for_the_picture_the_key_is_given() {
+        use crate::usecases::ui::colour_sampler;
+        use crate::usecases::ui::{ParamUIInfo, ShaderParamsUI};
+        let _alone = colour_sampler::TEST_PICK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let colour = |name: &str| ParamUIInfo {
+            name: name.into(),
+            label: None,
+            value: crate::params::ParamValue::Color([0.0, 0.69, 0.25, 1.0]),
+            min: None,
+            max: None,
+            choices: None,
+        };
+        let mut data = UIData::test_fixture();
+        data.channels[0].decks[0].effects.push((
+            "fxkey".into(),
+            "green_screen".into(),
+            true,
+            ShaderParamsUI {
+                shader_name: "green_screen".into(),
+                params: vec![colour("screen_color"), colour("another")],
+            },
+        ));
+        let uuid = data.channels[0].decks[0].uuid.clone();
+        let mut harness = harness(data, move |ctx: &egui::Context| open_layer(ctx, &uuid));
+        harness.get_by_label("Key").click();
+        harness.run();
+        let asked_of = |harness: &egui_kittest::Harness<'static, Seen>| -> Vec<u32> {
+            harness
+                .state()
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    EngineCommand::ViewKeyAsGiven { for_ms, .. } => Some(*for_ms),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(asked_of(&harness).is_empty(), "no pick: nothing asked");
+        // Another colour of the key picked: nothing asked.
+        let other = crate::usecases::ui::widgets::picked_field_for_test(&harness.ctx, "fx_fxkey", "another");
+        // (A pick under way keeps the window drawing: frames, not a rest.)
+        colour_sampler::picking_for_test(other);
+        harness.step();
+        harness.step();
+        assert!(asked_of(&harness).is_empty(), "another colour's pick");
+        colour_sampler::picked_for_test(other, [0.1, 0.6, 0.2]);
+        harness.run();
+        // Its Screen colour picked: asked, and no longer as the pick ends.
+        let field = crate::usecases::ui::widgets::picked_field_for_test(&harness.ctx, "fx_fxkey", "screen_color");
+        colour_sampler::picking_for_test(field);
+        harness.step();
+        harness.step();
+        let asked = asked_of(&harness);
+        assert!(!asked.is_empty() && asked.iter().all(|ms| *ms > 0), "{asked:?}");
+        colour_sampler::picked_for_test(field, [0.1, 0.6, 0.2]);
+        harness.run();
+        harness.run();
+        assert_eq!(asked_of(&harness).last(), Some(&0), "no longer");
+    }
+
+    /// The window on the fixture's first layer with a Green screen key
+    /// (`fxkey`) and a Transform (`fxt0`) on it — `fxt1` the Transform of
+    /// the channel's other layer — the Key tab open and "Draw over the
+    /// screen" pressed. With that other layer.
+    fn drawing_over_the_screen() -> (egui_kittest::Harness<'static, Seen>, DeckUIInfo) {
+        drawing_over_the_screen_of(false)
+    }
+
+    /// (`on_air`: of an input that is on air.)
+    fn drawing_over_the_screen_of(
+        on_air: bool,
+    ) -> (egui_kittest::Harness<'static, Seen>, DeckUIInfo) {
+        use crate::usecases::ui::ShaderParamsUI;
+        let mut data = UIData::test_fixture();
+        data.channels[0].on_air = on_air.then(|| "PGM".to_string());
+        data.channels[0].decks[0].effects.push(transform("fxt0"));
+        data.channels[0].decks[0].effects.push((
+            "fxkey".into(),
+            "green_screen".into(),
+            true,
+            ShaderParamsUI {
+                shader_name: "green_screen".into(),
+                params: vec![],
+            },
+        ));
+        data.channels[0].decks[1].effects.push(transform("fxt1"));
+        let (first, other) = (
+            data.channels[0].decks[0].uuid.clone(),
+            data.channels[0].decks[1].clone(),
+        );
+        let mut harness = harness_of_size(
+            data,
+            move |ctx: &egui::Context| open_layer(ctx, &first),
+            egui::vec2(1400.0, 900.0),
+        );
+        harness.get_by_label("Key").click();
+        harness.run();
+        harness.get_by_label("Draw over the screen").click();
+        harness.run();
+        harness.get_by_label("Drag over the screen in the picture ·");
+        (harness, other)
+    }
+
+    /// The strokes sent for the key, each its points.
+    fn strokes(harness: &egui_kittest::Harness<'static, Seen>) -> Vec<Vec<[f32; 2]>> {
+        harness
+            .state()
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                EngineCommand::KeyScreenFromPicture { effect_uuid, points }
+                    if effect_uuid == "fxkey" =>
+                {
+                    Some(points.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// KJ, 8 Dec 2026: "in davinci resolve u can draw on portion of green to
+    /// make selection … Yes, add drawing". "Draw over the screen", then one
+    /// drag on the layer's picture: the key is sent the stroke — where the
+    /// drag went, across and down the picture — and the layer is not moved
+    /// by it. The next drag moves the layer again: one stroke.
+    #[test]
+    fn a_stroke_over_the_screen_is_one_drag_on_the_layers_picture() {
+        let (mut harness, _) = drawing_over_the_screen();
+        drag_on_the_picture(&mut harness);
+        let sent = strokes(&harness);
+        assert_eq!(sent.len(), 1, "one stroke sent");
+        let (first, last) = (sent[0][0], sent[0][sent[0].len() - 1]);
+        assert!(sent[0].len() >= 3, "the drag's points: {:?}", sent[0]);
+        assert!((first[0] - 0.25).abs() < 0.02 && (first[1] - 0.25).abs() < 0.02, "{first:?}");
+        assert!((last[0] - 0.75).abs() < 0.02 && (last[1] - 0.5).abs() < 0.02, "{last:?}");
+        assert!(!moved(&harness, "fxt0"), "the layer not moved by its stroke");
+        assert!(
+            harness.query_by_label("Drag over the screen in the picture ·").is_none(),
+            "over with the drag"
+        );
+        drag_on_the_picture(&mut harness);
+        assert_eq!(strokes(&harness).len(), 1, "one stroke, no more");
+        assert!(moved(&harness, "fxt0"), "the picture moves its layer again");
+    }
+
+    /// A stroke asked for and not drawn is let go as a mask's drawing is:
+    /// with another layer on the picture, with another view of it, at Esc
+    /// and at Cancel — the drag after moves the layer, and no key is sent
+    /// anything.
+    #[test]
+    fn a_stroke_asked_for_is_let_go_with_its_layer() {
+        // Another layer picked in the window's list.
+        let (mut harness, other) = drawing_over_the_screen();
+        harness
+            .get_by_label(&format!("{} layer", other.name))
+            .click();
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert!(strokes(&harness).is_empty(), "no stroke on another layer's picture");
+        assert!(moved(&harness, "fxt1"), "the drag moved the layer picked");
+
+        // The picture showing Main: not the picture the key is given.
+        let (mut harness, _) = drawing_over_the_screen();
+        harness.get_by_label("Main output").click();
+        harness.run();
+        harness.get_by_label("This layer").click();
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert!(strokes(&harness).is_empty(), "over with another view");
+
+        // Esc: the stroke is not asked for any more (and, the pointer over
+        // the window, the window closes, as at any Esc there).
+        let (mut harness, _) = drawing_over_the_screen();
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        harness.run();
+        assert!(
+            harness.query_by_label("Drag over the screen in the picture ·").is_none(),
+            "Esc leaves it"
+        );
+        if harness.query_by_label("Adjust preview").is_some() {
+            drag_on_the_picture(&mut harness);
+            assert!(moved(&harness, "fxt0"));
+        }
+        assert!(strokes(&harness).is_empty());
+
+        // Cancel, by the picture.
+        let (mut harness, _) = drawing_over_the_screen();
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert!(strokes(&harness).is_empty() && moved(&harness, "fxt0"), "Cancel leaves it");
+
+        // A click on the picture with no drag asks nothing, and is the
+        // stroke's all the same.
+        let (mut harness, _) = drawing_over_the_screen();
+        let at = on_the_picture(&harness, 0.5, 0.5);
+        harness.hover_at(at);
+        harness.run();
+        harness.drag_at(at);
+        harness.run();
+        harness.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        assert!(strokes(&harness).is_empty() && !moved(&harness, "fxt0"));
+    }
+
+    /// Asked for while the picture shows Main, the stroke is drawn on the
+    /// layer's own picture all the same: the picture goes back to the layer
+    /// alone. (It was over at once there, and the drag moved the layer.)
+    #[test]
+    fn a_stroke_asked_for_shows_the_layer_alone() {
+        let (mut harness, _) = drawing_over_the_screen();
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        harness.get_by_label("Main output").click();
+        harness.run();
+        harness.get_by_label("Draw over the screen").click();
+        harness.run();
+        harness.run();
+        harness.get_by_label("Drag over the screen in the picture ·");
+        drag_on_the_picture(&mut harness);
+        assert_eq!(strokes(&harness).len(), 1, "the drag is the stroke");
+        assert!(!moved(&harness, "fxt0"), "and not the layer's");
+    }
+
+    /// A press belongs to what it began as. Begun as a stroke's, it never
+    /// moves the layer though the stroke is cancelled under it (a key, with
+    /// the button held); begun as the layer's, it is never the stroke though
+    /// one is asked for under it — the next press is.
+    #[test]
+    fn a_press_belongs_to_what_it_began_as() {
+        let press = |harness: &mut egui_kittest::Harness<'static, Seen>| {
+            let at = on_the_picture(harness, 0.25, 0.25);
+            harness.hover_at(at);
+            harness.run();
+            harness.drag_at(at);
+            harness.run();
+            harness.hover_at(on_the_picture(harness, 0.35, 0.3));
+            harness.run();
+        };
+        let go_on_and_let_go = |harness: &mut egui_kittest::Harness<'static, Seen>| {
+            for x in [0.45, 0.55, 0.65] {
+                harness.hover_at(on_the_picture(harness, x, 0.4));
+                harness.run();
+            }
+            harness.event(egui::Event::PointerButton {
+                pos: on_the_picture(harness, 0.65, 0.4),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run();
+            harness.run();
+        };
+
+        // Begun as a stroke's, the stroke cancelled under it.
+        let (mut harness, _) = drawing_over_the_screen();
+        press(&mut harness);
+        super::super::key_stroke::disarm(&harness.ctx);
+        go_on_and_let_go(&mut harness);
+        assert!(strokes(&harness).is_empty(), "no stroke: it was cancelled");
+        assert!(!moved(&harness, "fxt0"), "and the press never the layer's");
+        drag_on_the_picture(&mut harness);
+        assert!(moved(&harness, "fxt0"), "the next one is");
+
+        // Begun as the layer's, a stroke asked for under it.
+        let (mut harness, _) = drawing_over_the_screen();
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        press(&mut harness);
+        let data = UIData::test_fixture();
+        super::super::key_stroke::arm(&harness.ctx, "fxkey", &data);
+        go_on_and_let_go(&mut harness);
+        assert!(strokes(&harness).is_empty(), "the layer's press is no stroke");
+        assert!(moved(&harness, "fxt0"), "it moved the layer");
+        drag_on_the_picture(&mut harness);
+        assert_eq!(strokes(&harness).len(), 1, "the next press is the stroke");
+    }
+
+    /// One thing at a time takes the picture's drag: a stroke asked for
+    /// while a mask is being drawn ends the mask's drawing, and the drag is
+    /// the stroke's.
+    #[test]
+    fn a_stroke_asked_for_ends_a_masks_drawing() {
+        use crate::usecases::ui::ShaderParamsUI;
+        let (mut harness, _, data) = drawing_a_mask_on_the_first_layer();
+        data.borrow_mut().channels[0].decks[0].effects.push((
+            "fxkey".into(),
+            "green_screen".into(),
+            true,
+            ShaderParamsUI {
+                shader_name: "green_screen".into(),
+                params: vec![],
+            },
+        ));
+        harness.run();
+        harness.get_by_label("Key").click();
+        harness.run();
+        harness.get_by_label("Draw over the screen").click();
+        harness.run();
+        assert!(harness.query_by_label("Done drawing").is_none(), "the mask's drawing over");
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 1, "no mask drawn by the stroke");
+        assert_eq!(strokes(&harness).len(), 1);
     }
 
     /// A mask on an effect: picked under the effect, then drawn by dragging
@@ -2013,6 +2525,273 @@ mod tests {
                 .any(|c| matches!(c, EngineCommand::SetEffectParam { name, .. } if name.starts_with("pos_"))),
             "the drag drew the mask, and did not move the layer"
         );
+    }
+
+    /// A drag across the settings picture, a quarter of the way in to three
+    /// quarters across and half way down.
+    fn drag_on_the_picture(harness: &mut egui_kittest::Harness<'static, Seen>) {
+        let picture = harness.get_by_label("Adjust preview").rect();
+        let at = |x: f32, y: f32| {
+            picture.left_top() + egui::vec2(x * picture.width(), y * picture.height())
+        };
+        harness.hover_at(at(0.25, 0.25));
+        harness.run();
+        harness.drag_at(at(0.25, 0.25));
+        harness.run();
+        for step in 1..=5 {
+            let t = step as f32 / 5.0;
+            harness.hover_at(at(0.25 + 0.5 * t, 0.25 + 0.25 * t));
+            harness.run();
+        }
+        harness.event(egui::Event::PointerButton {
+            pos: at(0.75, 0.5),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+    }
+
+    fn masks_set(harness: &egui_kittest::Harness<'static, Seen>) -> usize {
+        harness
+            .state()
+            .commands
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    EngineCommand::SetEffectMask { .. } | EngineCommand::SetLayerMask { .. }
+                )
+            })
+            .count()
+    }
+
+    fn moved(harness: &egui_kittest::Harness<'static, Seen>, transform: &str) -> bool {
+        harness.state().commands.iter().any(|c| {
+            matches!(c, EngineCommand::SetEffectParam { effect_uuid, name, .. }
+                if effect_uuid == transform && name.starts_with("pos_"))
+        })
+    }
+
+    type Shared = std::rc::Rc<std::cell::RefCell<UIData>>;
+
+    /// The window on the fixture's first layer, a rectangle picked for the
+    /// mask of its effect and never "Done"; `fxt0` is that layer's
+    /// Transform, `fxt1` that of the channel's other layer, `fxtb` of a
+    /// layer of the other channel. With the three layers, and the data the
+    /// window is drawn from.
+    fn drawing_a_mask_on_the_first_layer(
+    ) -> (egui_kittest::Harness<'static, Seen>, [DeckUIInfo; 3], Shared) {
+        let mut data = UIData::test_fixture();
+        data.channels[0].decks[0].effects.push(transform("fxt0"));
+        data.channels[0].decks[1].effects.push(transform("fxt1"));
+        data.channels[1].decks[0].effects.push(transform("fxtb"));
+        let kept = [
+            data.channels[0].decks[0].clone(),
+            data.channels[0].decks[1].clone(),
+            data.channels[1].decks[0].clone(),
+        ];
+        let data = std::rc::Rc::new(std::cell::RefCell::new(data));
+        let mut harness = {
+            let uuid = kept[0].uuid.clone();
+            harness_sharing(
+                data.clone(),
+                move |ctx: &egui::Context| open_layer(ctx, &uuid),
+                egui::vec2(1400.0, 900.0),
+            )
+        };
+        harness.get_by_label("Effects").click();
+        harness.run();
+        harness.get_by_label("Rectangle").click();
+        harness.run();
+        assert_eq!(masks_set(&harness), 1, "a rectangle in the middle to start with");
+        (harness, kept, data)
+    }
+
+    /// The picture's place on the screen, a part of the way across and down.
+    fn on_the_picture(harness: &egui_kittest::Harness<'static, Seen>, x: f32, y: f32) -> egui::Pos2 {
+        let picture = harness.get_by_label("Adjust preview").rect();
+        picture.left_top() + egui::vec2(x * picture.width(), y * picture.height())
+    }
+
+    /// KJ, 4 Dec: a mask picked under an effect of one input and — "Done"
+    /// not pressed — another layer picked: its picture showed the first
+    /// one's mask and every drag drew that mask again, so no layer could be
+    /// moved. A mask is drawn on the picture of what it is a mask of; with
+    /// another layer there, the drawing is over.
+    #[test]
+    fn a_mask_being_drawn_is_let_go_with_its_layer() {
+        // The channel's other layer, picked in the window's list.
+        let (mut harness, [_, other, _], _) = drawing_a_mask_on_the_first_layer();
+        harness
+            .get_by_label(&format!("{} layer", other.name))
+            .click();
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 1, "no mask drawn on another layer");
+        assert!(moved(&harness, "fxt1"), "the drag moved the layer picked");
+        assert!(
+            harness.query_by_label("Done drawing").is_none(),
+            "the drawing is over"
+        );
+
+        // A layer of another channel, the window opened on it.
+        let (mut harness, [first, _, elsewhere], _) = drawing_a_mask_on_the_first_layer();
+        open_layer(&harness.ctx, &elsewhere.uuid);
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 1, "no mask drawn on another channel's layer");
+        assert!(moved(&harness, "fxtb"), "the drag moved that layer");
+
+        // And back on the first layer the drawing has not come back.
+        open_layer(&harness.ctx, &first.uuid);
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 1, "over is over");
+    }
+
+    /// The same of a mask on an effect of the whole channel: a layer of it
+    /// picked, the drawing is over — the drag moves that layer, and does
+    /// not draw the channel's mask again.
+    #[test]
+    fn a_channels_mask_being_drawn_is_let_go_when_a_layer_is_picked() {
+        let mut data = UIData::test_fixture();
+        data.channels[0].decks[1].effects.push(transform("fxt1"));
+        let layer = data.channels[0].decks[1].clone();
+        let mut harness = {
+            let open = on_channel_a(&data);
+            harness(data, open)
+        };
+        harness.get_by_label("Effects").click();
+        harness.run();
+        harness.get_by_label("Rectangle").click();
+        harness.run();
+        assert_eq!(masks_set(&harness), 1, "a rectangle on the channel's effect");
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 2, "the channel picked: the drag draws it");
+        harness
+            .get_by_label(&format!("{} layer", layer.name))
+            .click();
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 2, "a layer picked: no mask drawn");
+        assert!(moved(&harness, "fxt1"), "the drag moved that layer");
+    }
+
+    /// The way out of drawing is by the picture, where the drag is — not
+    /// only in the mask's own row, on a tab that may not be the one open.
+    #[test]
+    fn drawing_a_mask_is_done_by_the_picture_too() {
+        let (mut harness, ..) = drawing_a_mask_on_the_first_layer();
+        // On another tab of the same layer the mask is still being drawn,
+        // and said so by the picture.
+        harness.get_by_label("Position").click();
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 2, "still its layer: the drag drew the mask");
+        harness.get_by_label("Done drawing").click();
+        harness.run();
+        assert!(harness.query_by_label("Done drawing").is_none());
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 2, "done: no mask drawn by the drag after");
+    }
+
+    /// The drawing is over, too, when its picture has not been there — the
+    /// window closed and opened again — when another show is opened under
+    /// it (a copy, with the same layer), and when a mask that was there has
+    /// gone, undone: the next drag moves the layer, and does not cut the
+    /// mask again.
+    #[test]
+    fn a_mask_being_drawn_is_over_when_its_picture_or_its_mask_has_gone() {
+        use crate::engine::value::mask::{EffectMask, MaskShape};
+        // The window closed, and opened again on the same layer.
+        let (mut harness, [first, ..], _) = drawing_a_mask_on_the_first_layer();
+        harness.ctx.memory_mut(|m| m.data.remove::<Open>(open_id()));
+        harness.run();
+        open_layer(&harness.ctx, &first.uuid);
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 1, "closed: no mask drawn after");
+        assert!(moved(&harness, "fxt0"), "the drag moved the layer");
+
+        // Another show opened, the same layer in it.
+        let (mut harness, _, data) = drawing_a_mask_on_the_first_layer();
+        data.borrow_mut().show_folder = std::path::PathBuf::from("/shows/a copy");
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 1, "another show: no mask drawn in it");
+        assert!(moved(&harness, "fxt0"));
+
+        // The mask there, as the show has it once set — then undone.
+        let (mut harness, [first, ..], data) = drawing_a_mask_on_the_first_layer();
+        let effect = first.effects[0].0.clone();
+        data.borrow_mut().effect_masks.insert(
+            effect.clone(),
+            EffectMask {
+                shape: MaskShape::Rectangle {
+                    x: 0.3,
+                    y: 0.3,
+                    width: 0.4,
+                    height: 0.4,
+                },
+                feather: 0.0,
+                invert: false,
+            },
+        );
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 2, "its mask there: the drag draws it");
+        data.borrow_mut().effect_masks.remove(&effect);
+        harness.run();
+        drag_on_the_picture(&mut harness);
+        assert_eq!(masks_set(&harness), 2, "undone: not cut again by the next drag");
+        assert!(moved(&harness, "fxt0"), "which moved the layer");
+    }
+
+    /// A press begun as a mask's does not turn into the layer's when the
+    /// drawing ends under it (the effect undone with the button held): the
+    /// layer would jump by all the drag had gone. From the press on —
+    /// moved yet or not: egui calls it a drag only once it has moved.
+    #[test]
+    fn a_drag_begun_for_a_mask_never_moves_the_layer() {
+        for moved_first in [true, false] {
+            a_press_for_a_mask_whose_effect_goes(moved_first);
+        }
+    }
+
+    fn a_press_for_a_mask_whose_effect_goes(moved_first: bool) {
+        let (mut harness, [first, ..], data) = drawing_a_mask_on_the_first_layer();
+        let effect = first.effects[0].0.clone();
+        let from = on_the_picture(&harness, 0.25, 0.25);
+        harness.hover_at(from);
+        harness.run();
+        harness.drag_at(from);
+        harness.run();
+        if moved_first {
+            harness.hover_at(on_the_picture(&harness, 0.4, 0.3));
+            harness.run();
+        }
+        // The effect goes, the button still down.
+        data.borrow_mut().channels[0].decks[0]
+            .effects
+            .retain(|(uuid, ..)| *uuid != effect);
+        harness.run();
+        for x in [0.5, 0.6, 0.75] {
+            harness.hover_at(on_the_picture(&harness, x, 0.5));
+            harness.run();
+        }
+        harness.event(egui::Event::PointerButton {
+            pos: on_the_picture(&harness, 0.75, 0.5),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        assert_eq!(masks_set(&harness), 1, "no mask of an effect that has gone");
+        assert!(!moved(&harness, "fxt0"), "and the layer not moved by that drag");
+        // The next drag is the layer's.
+        drag_on_the_picture(&mut harness);
+        assert!(moved(&harness, "fxt0"));
     }
 
     /// As in Premiere: the layer in front first, Layer 1 at the back last.

@@ -2174,13 +2174,26 @@ mod tests {
         to: u32,
         set: impl FnOnce(&BlitPipeline),
     ) -> Vec<[f32; 4]> {
+        blit_columns_onto(ctx, columns, (to, 4), set)
+    }
+
+    /// The picture of [`blit_columns`], four lines high, blitted onto a
+    /// target `to` wide and high — bigger or smaller down as well as across
+    /// — with the draw set up by `set`: each target column's colour.
+    fn blit_columns_onto(
+        ctx: &GpuContext,
+        columns: &[[f32; 4]],
+        to: (u32, u32),
+        set: impl FnOnce(&BlitPipeline),
+    ) -> Vec<[f32; 4]> {
         let from = columns.len() as u32;
-        let texture = |label, width, usage| {
+        let (to, lines) = to;
+        let texture = |label, width, height, usage| {
             ctx.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
                     width,
-                    height: 4,
+                    height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -2194,11 +2207,13 @@ mod tests {
         let source = texture(
             "Greys",
             from,
+            4,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         );
         let target = texture(
             "Greys Blitted",
             to,
+            lines,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
         let row: Vec<u16> = columns
@@ -2233,7 +2248,7 @@ mod tests {
         let row_bytes = (to * 8).div_ceil(256) * 256;
         let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Greys Readback"),
-            size: u64::from(row_bytes) * 4,
+            size: u64::from(row_bytes) * u64::from(lines),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -2271,12 +2286,12 @@ mod tests {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row_bytes),
-                    rows_per_image: Some(4),
+                    rows_per_image: Some(lines),
                 },
             },
             wgpu::Extent3d {
                 width: to,
-                height: 4,
+                height: lines,
                 depth_or_array_layers: 1,
             },
         );
@@ -2290,7 +2305,7 @@ mod tests {
         let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().unwrap().unwrap();
         let mapped = readback.slice(..).get_mapped_range().unwrap();
-        // The second line, clear of the edges above and below.
+        // The second line, clear of the edge above (and, of four, below).
         let line = &mapped[row_bytes as usize..row_bytes as usize + to as usize * 8];
         bytemuck::cast_slice::<u8, u16>(line)
             .chunks(4)
@@ -2303,26 +2318,192 @@ mod tests {
         (0..n).map(|x| if x % 2 == 0 { 1.0 } else { 0.0 }).collect()
     }
 
-    /// How far each column is from the next, on average, away from the
-    /// edges: 1 for stripes kept sharp, 0 for grey.
-    fn contrast(greys: &[f32]) -> f32 {
-        let inner = &greys[4..greys.len() - 4];
-        inner.windows(2).map(|w| (w[0] - w[1]).abs()).sum::<f32>() / (inner.len() - 1) as f32
+    /// Greys in no order, `n` of them, as eight bits hold them: fine detail,
+    /// steps and slopes of every size.
+    fn scattered(n: usize, seed: u32) -> Vec<f32> {
+        let mut seed = seed;
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as f32 / 255.0
+            })
+            .collect()
     }
 
-    /// An HD picture in a 4K show, back out on an HD screen, keeps its
-    /// finest detail better than two bilinear taps did: drawn twice its size
-    /// bicubic, not blurred, then each pixel the average of the two it
-    /// covers. One-pixel stripes came back half as strong.
+    /// `columns` (see [`blit_columns`]) drawn at twice their size, across
+    /// and down.
+    fn twice_as_big(ctx: &GpuContext, columns: &[[f32; 4]]) -> Vec<[f32; 4]> {
+        blit_columns_onto(ctx, columns, (columns.len() as u32 * 2, 8), |_| {})
+    }
+
+    /// `columns` drawn at half their size, across and down.
+    fn half_as_big(ctx: &GpuContext, columns: &[[f32; 4]]) -> Vec<[f32; 4]> {
+        blit_columns_onto(ctx, columns, (columns.len() as u32 / 2, 2), |_| {})
+    }
+
+    /// Greys as solid columns.
+    fn solid(greys: &[f32]) -> Vec<[f32; 4]> {
+        greys.iter().map(|&g| [g, g, g, 1.0]).collect()
+    }
+
+    /// An HD picture in a 4K show, back out on an HD screen, is the picture
+    /// that came, pixel for pixel: drawn at twice its size each texel's
+    /// pixels average to it (`sample_twice`), and the screen takes each
+    /// pixel as the average of the two it covers. The bicubic it was drawn
+    /// bigger with before gave one-pixel stripes back at 0.69 of their
+    /// strength, and a one-pixel black line on white as a grey of 53 in 255
+    /// between two of 228 (KJ's laptop on his 1080 screens, 3 Dec 2026).
     #[test]
-    fn an_hd_picture_in_a_4k_show_back_on_an_hd_screen_keeps_its_detail() {
+    fn an_hd_picture_in_a_4k_show_comes_back_on_an_hd_screen_as_it_was() {
         let Ok(ctx) = GpuContext::new_headless() else {
             return;
         };
-        let in_4k = blit_greys(&ctx, &stripes(64), 128);
-        let back = blit_greys(&ctx, &in_4k, 64);
-        let kept = contrast(&back);
-        assert!(kept > 0.62, "stripes back at {kept:.3} of their strength");
+        let line: Vec<f32> = (0..64).map(|x| if x % 8 == 4 { 0.0 } else { 1.0 }).collect();
+        let slope: Vec<f32> = (0..64).map(|x| (x as f32 / 63.0).powi(2)).collect();
+        for (what, greys) in [
+            ("stripes", stripes(64)),
+            ("a line", line),
+            ("a slope", slope),
+            ("scattered", scattered(64, 7)),
+            ("scattered again", scattered(64, 0x9e37_79b9)),
+        ] {
+            let back = half_as_big(&ctx, &twice_as_big(&ctx, &solid(&greys)));
+            for (x, (got, want)) in back.iter().zip(&greys).enumerate() {
+                assert!(
+                    (got[0] - want).abs() < 2e-3,
+                    "{what}, column {x}: {:.4} back, {want:.4} sent",
+                    got[0]
+                );
+            }
+        }
+        // Half solid all over, its colour weighted by that: the same.
+        let half_solid: Vec<[f32; 4]> = scattered(64, 3)
+            .iter()
+            .map(|g| [g * 0.5, g * 0.25, 0.0, 0.5])
+            .collect();
+        let back = half_as_big(&ctx, &twice_as_big(&ctx, &half_solid));
+        for (x, (got, want)) in back.iter().zip(&half_solid).enumerate() {
+            for c in 0..4 {
+                assert!(
+                    (got[c] - want[c]).abs() < 2e-3,
+                    "half solid, column {x}, channel {c}: {} back, {} sent",
+                    got[c],
+                    want[c]
+                );
+            }
+        }
+    }
+
+    /// At twice its size, across and down: each texel's four pixels average
+    /// to the texel, and none is brighter or darker than the texels around
+    /// it — no halo, nothing for a screen to cut off at white or black.
+    #[test]
+    fn a_picture_drawn_at_twice_its_size_is_each_texel_shared_among_its_four_pixels() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let across = scattered(40, 11);
+        let down = scattered(24, 23);
+        let drawn = blit_grid(&ctx, &across, &down, (80, 48), ([1.0, 1.0], [0.0, 0.0]));
+        let texel = |x: usize, y: usize| across[x] * down[y];
+        for y in 1..23 {
+            for x in 1..39 {
+                let four = [
+                    drawn[2 * y][2 * x],
+                    drawn[2 * y][2 * x + 1],
+                    drawn[2 * y + 1][2 * x],
+                    drawn[2 * y + 1][2 * x + 1],
+                ];
+                let mean = four.iter().sum::<f32>() / 4.0;
+                assert!(
+                    (mean - texel(x, y)).abs() < 1.5e-3,
+                    "texel {x},{y}: its pixels {four:?} average {mean:.4}, it is {:.4}",
+                    texel(x, y)
+                );
+                let around = [
+                    texel(x, y),
+                    texel(x - 1, y),
+                    texel(x + 1, y),
+                    texel(x, y - 1),
+                    texel(x, y + 1),
+                ];
+                let low = around.iter().copied().fold(f32::MAX, f32::min) - 1.5e-3;
+                let high = around.iter().copied().fold(f32::MIN, f32::max) + 1.5e-3;
+                assert!(
+                    four.iter().all(|v| (low..=high).contains(v)),
+                    "texel {x},{y}: its pixels {four:?} leave {low:.4}..{high:.4}"
+                );
+            }
+        }
+    }
+
+    /// A soft slope drawn at twice its size keeps sloping — each texel's
+    /// pixels a quarter of the way to its neighbours — where a hard edge
+    /// comes out as the picture's own pixels, twice as big.
+    #[test]
+    fn at_twice_its_size_a_slope_still_slopes_and_an_edge_stays_hard() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let slope: Vec<f32> = (0..64).map(|x| x as f32 / 64.0).collect();
+        let bigger = twice_as_big(&ctx, &solid(&slope));
+        for (x, got) in bigger.iter().enumerate().take(124).skip(4) {
+            let want = (x as f32 + 0.5) / 128.0 - 0.5 / 64.0;
+            assert!(
+                (got[0] - want).abs() < 1.5e-3,
+                "the slope's column {x}: {:.4}, on the slope {want:.4}",
+                got[0]
+            );
+        }
+        let edge: Vec<f32> = (0..64).map(|x| if x < 32 { 0.0 } else { 1.0 }).collect();
+        let bigger = twice_as_big(&ctx, &solid(&edge));
+        for (x, got) in bigger.iter().enumerate() {
+            let want = if x < 64 { 0.0 } else { 1.0 };
+            assert!((got[0] - want).abs() < 1e-3, "the edge's column {x}: {}", got[0]);
+        }
+    }
+
+    /// Whether a hard edge — black, then white from the picture's middle —
+    /// drawn so shows a pixel that is neither: the mark of the bicubic,
+    /// which mixes the texels either side of where a pixel lies.
+    fn mixes_an_edge(drawn: &[f32]) -> bool {
+        drawn[4..drawn.len() - 4].iter().any(|g| (0.02..=0.98).contains(g))
+    }
+
+    /// Only at twice its size exactly, each texel's pixels its own: a hair
+    /// bigger or smaller, half a pixel aside, or twice across and not down,
+    /// a pixel lies somewhere else in its texel than a quarter from its
+    /// middle and the picture is drawn as it was, by the bicubic. Taken for
+    /// twice its size there, it would be drawn half a pixel from where it is.
+    #[test]
+    fn a_picture_not_at_twice_its_size_exactly_is_drawn_by_the_bicubic() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let edge: Vec<f32> = (0..64).map(|x| if x < 32 { 0.0 } else { 1.0 }).collect();
+        let columns = solid(&edge);
+        // Twice as high each time; across, as said.
+        let drawn = |wide: u32, aside: f32| -> Vec<f32> {
+            blit_columns_onto(&ctx, &columns, (wide, 8), |pipeline| {
+                let offset = [aside / 64.0, 0.0];
+                pipeline.set_uv_transform_of(&ctx.queue, 1.0, [1.0, 1.0], offset, false, false);
+            })
+            .iter()
+            .map(|c| c[0])
+            .collect()
+        };
+        assert!(!mixes_an_edge(&drawn(128, 0.0)), "at twice its size");
+        assert!(mixes_an_edge(&drawn(120, 0.0)), "a little under twice");
+        assert!(mixes_an_edge(&drawn(136, 0.0)), "a little over twice");
+        // The picture a quarter of a texel aside: half a pixel.
+        assert!(mixes_an_edge(&drawn(128, 0.25)), "half a pixel aside");
+        // Twice across, its own size down.
+        assert!(mixes_an_edge(&blit_greys(&ctx, &edge, 128)), "twice across only");
+        let flat = vec![1.0; 24];
+        // Twice down, its own size across: the edge lying down.
+        let drawn = blit_grid(&ctx, &flat, &edge, (24, 128), ([1.0, 1.0], [0.0, 0.0]));
+        let down: Vec<f32> = drawn.iter().map(|line| line[12]).collect();
+        assert!(mixes_an_edge(&down), "twice down only");
     }
 
     /// A picture drawn smaller by more than half — a 4K show on a screen
@@ -2985,6 +3166,131 @@ mod tests {
                     took[0], took[1]
                 );
             }
+        }
+    }
+
+    /// What drawing a picture at twice its size costs, a thousand draws of
+    /// each waited for: each texel's pixels its own (`sample_twice`) beside
+    /// the bicubic it was drawn with before — the same picture a quarter of
+    /// a texel aside, which the bicubic still draws. Into a show of 2160
+    /// lines and one of 1080; detail in every pixel. A measurement, run by
+    /// hand (`-- --ignored --nocapture`).
+    #[test]
+    #[ignore = "a measurement"]
+    fn cost_of_a_picture_drawn_at_twice_its_size() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            return;
+        };
+        let texture = |label, width, height, usage| {
+            ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let blit = BlitPipeline::new(&ctx.device, wgpu::TextureFormat::Rgba16Float).expect("blit");
+        let draw = |from: &wgpu::TextureView, to: &wgpu::TextureView, times: u32| {
+            let bind = blit.create_bind_group(&ctx.device, from);
+            let started = std::time::Instant::now();
+            for _ in 0..times {
+                let mut encoder = ctx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: to,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    blit.render(&mut pass, &bind);
+                }
+                ctx.submit(std::iter::once(encoder.finish()));
+            }
+            ctx.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .ok();
+            started.elapsed().as_secs_f64() * 1000.0 / f64::from(times)
+        };
+        for (wide, high) in [(1920_u32, 1080_u32), (960, 540)] {
+            let source = texture(
+                "A picture",
+                wide,
+                high,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            );
+            let mut seed = 0x9e37_79b9_u32;
+            let words: Vec<u16> = (0..wide * high)
+                .flat_map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let grey = half::f16::from_f32((seed >> 8) as f32 / 16_777_216.0).to_bits();
+                    [grey, grey, grey, half::f16::from_f32(1.0).to_bits()]
+                })
+                .collect();
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &source,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&words),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(wide * 8),
+                    rows_per_image: Some(high),
+                },
+                wgpu::Extent3d {
+                    width: wide,
+                    height: high,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+            let target = texture(
+                "The show",
+                wide * 2,
+                high * 2,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            );
+            let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut took = [0.0; 2];
+            for (round, took) in took.iter_mut().enumerate() {
+                let aside = [0.25 / wide as f32 * round as f32, 0.0];
+                for coded in [false, true] {
+                    blit.set_uv_transform_of(&ctx.queue, 1.0, [1.0; 2], aside, false, coded);
+                    draw(&source_view, &target_view, 50);
+                    *took += draw(&source_view, &target_view, 1000) / 2.0;
+                }
+            }
+            println!(
+                "into {} lines: each texel's pixels its own {:.3} ms a draw, the bicubic {:.3} ms",
+                high * 2,
+                took[0],
+                took[1]
+            );
         }
     }
 

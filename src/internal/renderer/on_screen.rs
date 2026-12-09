@@ -17,6 +17,24 @@ const KEPT: usize = 300;
 /// A gap this long is a pause — the window hidden, the screen asleep — not
 /// a hitch.
 const PAUSE: f64 = 1.0;
+/// How far back the frames counted as held now go: the five seconds the
+/// show's own late frames are counted over (`app::late_frames`).
+pub const RECENT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The longest a frame stays up with nothing wrong, in seconds: a show whose
+/// frames last `frame` on a screen that refreshes every `refresh` (0: not
+/// known) — the whole refreshes a frame takes, and half a refresh over.
+/// A show at 50 on a 60 Hz screen has every sixth frame up two refreshes,
+/// by the rates alone: that is its even pace, not a frame held. One up
+/// three is.
+pub fn longest_even(frame: f64, refresh: f64) -> f64 {
+    if refresh <= 0.0 {
+        return frame * 1.5;
+    }
+    // (A hair under: a show at 60 on a screen at 59.94 takes one refresh.)
+    let refreshes = (frame / refresh - 0.01).ceil().max(1.0);
+    (refreshes + 0.5) * refresh
+}
 
 /// One window's on-screen record since it opened.
 #[derive(Debug, Default)]
@@ -28,6 +46,9 @@ pub struct OnScreen {
     hitches: u64,
     early: u64,
     expected: f64,
+    /// When each frame held of the last [`RECENT`] was read, oldest first
+    /// (see [`Self::held_frames`]).
+    held: VecDeque<std::time::Instant>,
 }
 
 impl OnScreen {
@@ -35,7 +56,39 @@ impl OnScreen {
     /// for one never shown — for a window whose frames should each stay up
     /// `expected` seconds.
     pub fn record(&mut self, times: &[f64], expected: f64) {
+        self.record_at(times, expected, std::time::Instant::now());
+    }
+
+    /// [`Self::record`], the times read at `now`.
+    pub fn record_at(&mut self, times: &[f64], expected: f64, now: std::time::Instant) {
+        self.take(times, expected, expected * 1.5, now);
+    }
+
+    /// [`Self::record`] for an output's window: a show whose frames last
+    /// `frame` seconds, on a screen that refreshes every `refresh` (0: not
+    /// known). Each frame should stay up the longer of the two; one is held
+    /// that stays up longer than the two rates explain ([`longest_even`]).
+    pub fn record_on_screen(
+        &mut self,
+        times: &[f64],
+        frame: f64,
+        refresh: f64,
+        now: std::time::Instant,
+    ) {
+        self.take(times, frame.max(refresh), longest_even(frame, refresh), now);
+    }
+
+    /// The window is on another screen, or its screen at another rate: what
+    /// was held on the old one is not held now, and the gap across the move
+    /// is no frame's.
+    pub fn screen_changed(&mut self) {
+        self.held.clear();
+        self.last = None;
+    }
+
+    fn take(&mut self, times: &[f64], expected: f64, longest: f64, now: std::time::Instant) {
         self.expected = expected;
+        self.forget_before(now);
         for &shown in times {
             if shown <= 0.0 {
                 self.dropped += 1;
@@ -44,6 +97,9 @@ impl OnScreen {
             if let Some(last) = self.last {
                 let gap = shown - last;
                 if gap > 0.0 && gap < PAUSE {
+                    if gap > longest {
+                        self.held.push_back(now);
+                    }
                     if gap > expected * 1.5 {
                         self.hitches += 1;
                     } else if gap < expected * 0.5 {
@@ -62,7 +118,40 @@ impl OnScreen {
         }
     }
 
+    /// Let go of the held frames read more than [`RECENT`] before `now`.
+    fn forget_before(&mut self, now: std::time::Instant) {
+        while self
+            .held
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) > RECENT)
+        {
+            self.held.pop_front();
+        }
+    }
+
+    /// Of the frames of the last [`RECENT`] before `now`, those that came
+    /// up on the screen later than the show's rate and the screen's own
+    /// explain — the frame before each held. What the show's own figures
+    /// cannot say: its frames drawn, every one, and a screen still not
+    /// showing them evenly (KJ's LED wall, 1 Dec 2026: 60 fps, no late
+    /// frame, and 15 % of the wall's frames held, the GPU being full).
+    /// Not counted: a frame never shown at all (`dropped`) — a window behind
+    /// another shows none, and is not a screen that stutters.
+    pub fn held_frames(&self, now: std::time::Instant) -> u32 {
+        let recent = self
+            .held
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) <= RECENT)
+            .count();
+        u32::try_from(recent).unwrap_or(u32::MAX)
+    }
+
     pub fn stats(&self) -> OnScreenStats {
+        self.stats_at(std::time::Instant::now())
+    }
+
+    /// [`Self::stats`] as at `now`.
+    pub fn stats_at(&self, now: std::time::Instant) -> OnScreenStats {
         #[allow(clippy::cast_precision_loss)]
         let n = self.recent.len() as f64;
         let mean = if n > 0.0 {
@@ -80,6 +169,7 @@ impl OnScreen {
             shown: self.shown,
             dropped: self.dropped,
             hitches: self.hitches,
+            held_frames: self.held_frames(now),
             early: self.early,
             expected_ms: (self.expected * 1000.0) as f32,
             interval_mean_ms: (mean * 1000.0) as f32,
@@ -229,6 +319,90 @@ mod tests {
         on.record(&times, FRAME);
         let s = on.stats();
         assert_eq!((s.shown, s.hitches, s.early, s.dropped), (5, 1, 1, 1));
+    }
+
+    /// A frame is held when it stays up longer than the show's rate and the
+    /// screen's own explain: 50 on a 60 Hz screen has frames up two
+    /// refreshes by the rates alone, and none is held till one is up three;
+    /// 60 on a 120 Hz screen has each up two, and one up three is held —
+    /// before the hitch's half a frame over says so.
+    #[test]
+    fn a_frame_is_held_only_past_what_the_two_rates_explain() {
+        let now = std::time::Instant::now();
+        let held = |fps: f64, hz: f64, refreshes: &[f64]| {
+            let mut t = 100.0;
+            let mut times = vec![t];
+            for r in refreshes {
+                t += r / hz;
+                times.push(t);
+            }
+            let mut on = OnScreen::default();
+            on.record_on_screen(&times, 1.0 / fps, 1.0 / hz, now);
+            (on.held_frames(now), on.stats_at(now).hitches)
+        };
+        // 50 on 60: five frames in six refreshes, for ever.
+        assert_eq!(held(50.0, 60.0, &[1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 2.0]).0, 0);
+        assert_eq!(held(50.0, 60.0, &[1.0, 2.0, 1.0, 3.0, 1.0]).0, 1, "up three");
+        assert_eq!(held(60.0, 60.0, &[1.0, 1.0, 2.0, 1.0]), (1, 1));
+        assert_eq!(held(60.0, 59.94, &[1.0; 30]).0, 0, "a screen a hair slower than the show");
+        assert_eq!(held(60.0, 120.0, &[2.0, 2.0, 2.0, 2.0]).0, 0);
+        assert_eq!(held(60.0, 120.0, &[2.0, 3.0, 1.0, 2.0]).0, 1, "up three of 120");
+        assert_eq!(held(25.0, 60.0, &[2.0, 3.0, 2.0, 3.0, 2.0]).0, 0);
+        assert_eq!(held(25.0, 60.0, &[2.0, 4.0, 2.0]).0, 1);
+        assert_eq!(held(30.0, 60.0, &[2.0, 2.0, 3.0, 2.0]).0, 1);
+        assert_eq!(held(60.0, 50.0, &[1.0; 20]).0, 0, "a slower screen shows each of its own");
+        // Its refresh not known: half a frame over, as a hitch.
+        let mut on = OnScreen::default();
+        on.record_on_screen(&shown_at(&[1.0, 2.0, 1.0]), FRAME, 0.0, now);
+        assert_eq!(on.held_frames(now), 1);
+    }
+
+    /// Moved to another screen, or its screen set to another rate, a window
+    /// is held nothing of the old one — and the gap across is no frame's.
+    #[test]
+    fn a_window_moved_is_held_nothing_of_the_screen_it_left() {
+        let now = std::time::Instant::now();
+        let mut on = OnScreen::default();
+        let times = shown_at(&[1.0, 3.0, 1.0]);
+        on.record_on_screen(&times, FRAME, FRAME, now);
+        assert_eq!(on.held_frames(now), 1);
+        on.screen_changed();
+        assert_eq!(on.held_frames(now), 0);
+        let last = *times.last().unwrap();
+        on.record_on_screen(&[last + 0.4, last + 0.4 + FRAME], FRAME, FRAME, now);
+        assert_eq!(on.held_frames(now), 0, "the move's own gap");
+        assert_eq!(on.stats_at(now).hitches, 1, "the count since it opened keeps the first");
+    }
+
+    /// A frame never shown is counted dropped, not held: a window behind
+    /// another shows none of its frames, and its screen does not stutter.
+    #[test]
+    fn a_frame_never_shown_is_not_a_frame_held() {
+        let now = std::time::Instant::now();
+        let mut on = OnScreen::default();
+        on.record_on_screen(&[0.0; 40], FRAME, FRAME, now);
+        assert_eq!((on.held_frames(now), on.stats_at(now).dropped), (0, 40));
+    }
+
+    /// The frames counted as held now are the last five seconds': one read
+    /// longer ago is the past's — with no frame shown since, too (a screen
+    /// that left) — while the count since the window opened keeps it.
+    #[test]
+    fn hitches_held_as_now_are_the_last_five_seconds() {
+        let start = std::time::Instant::now();
+        let secs = std::time::Duration::from_secs;
+        let mut on = OnScreen::default();
+        let times = shown_at(&[1.0, 2.0, 1.0, 2.0, 1.0]);
+        on.record_at(&times[..3], FRAME, start);
+        on.record_at(&times[3..], FRAME, start + secs(3));
+        assert_eq!(on.held_frames(start + secs(3)), 2);
+        assert_eq!(on.held_frames(start + secs(6)), 1, "the first is over five seconds old");
+        assert_eq!(on.held_frames(start + secs(9)), 0, "none shown since: none held now");
+        let stats = on.stats_at(start + secs(9));
+        assert_eq!((stats.hitches, stats.held_frames), (2, 0));
+        // And they are let go of, not kept for ever.
+        on.record_at(&[times[5] + FRAME], FRAME, start + secs(9));
+        assert!(on.held.is_empty());
     }
 
     /// Reads come in batches: the gap across two reads counts too, and a

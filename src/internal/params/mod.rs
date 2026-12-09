@@ -87,6 +87,18 @@ pub(crate) fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
+/// Light as a single sRGB component: [`srgb_to_linear`] back, on past
+/// white and below black as that takes them; white to the last place.
+pub(crate) fn linear_to_srgb(l: f32) -> f32 {
+    if l <= 0.003_130_8 {
+        l * 12.92
+    } else if (l - 1.0).abs() < f32::EPSILON {
+        1.0
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 impl ParamValue {
     /// Size in bytes (aligned to 4 bytes for GPU)
     pub fn byte_size(&self) -> usize {

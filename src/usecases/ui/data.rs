@@ -305,6 +305,8 @@ pub struct DeckUIInfo {
     /// What a camera sends, as its pictures say (None = not a camera, or no
     /// picture read yet).
     pub camera_signal: Option<crate::engine::value::camera::CameraSignal>,
+    /// A stream layer's stream as it is now (None = not a stream input).
+    pub stream: Option<crate::engine::types::StreamReceiverSnapshot>,
     /// A camera layer's camera, by id.
     pub camera_id: Option<crate::camera::CameraId>,
     /// The format its camera is opened at; none, its best.
@@ -725,6 +727,10 @@ pub struct UIData {
     /// the show short of its rate by them (`app::late_frames`, the API's
     /// `pacing.late_frames`); none uncapped.
     pub late_frames: u32,
+    /// The output whose screen held the most frames too long in the last
+    /// five seconds, and how many (see [`OutputUI::held_frames`]); `None`
+    /// with none held.
+    pub held_output: Option<(String, u32)>,
     /// Nida's own share of the GPU (0–100), as Activity Monitor shows it.
     pub nida_gpu: Option<f32>,
     /// Nida's own memory in bytes (its footprint, as Activity Monitor).
@@ -952,6 +958,11 @@ pub struct OutputUI {
     pub audio_bus: Option<String>,
     /// The LED screens the output's feed carries, when it is an LED feed.
     pub led: Option<crate::engine::value::led::LedLayout>,
+    /// Of the last five seconds' frames, those its screen held too long —
+    /// the one before each repeated: the stutter an eye sees on that screen,
+    /// which the show's own frame rate does not say (a window's; none for a
+    /// recording or a stream, whose own figures say what they dropped).
+    pub held_frames: u32,
 }
 
 /// Live audio passthrough health for an active output.

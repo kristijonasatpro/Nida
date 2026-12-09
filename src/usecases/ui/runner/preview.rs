@@ -16,6 +16,13 @@ pub(super) enum PreviewSlot {
     Output(usize),
 }
 
+/// The copy of what one of `effects` is given, where one is asked to keep
+/// it (see `Effect::given_view`), and its texture.
+fn given_of(effects: &[crate::deck::Effect]) -> Option<(&wgpu::TextureView, &wgpu::Texture)> {
+    let view = effects.iter().find_map(crate::deck::Effect::given_view)?;
+    Some((view, view.texture()))
+}
+
 impl PreviewSlot {
     pub(super) fn key(&self) -> String {
         match self {
@@ -27,8 +34,8 @@ impl PreviewSlot {
     }
 }
 
-/// One preview, encoded: the source sampled at each target pixel's centre,
-/// linear light to sRGB — what the blit did for each, a fragment at a time.
+/// One preview, encoded: each target pixel the mean of the source's pixels
+/// it covers, linear light to sRGB.
 const ENCODE_SHADER: &str = r"
 @group(0) @binding(0) var texture_sampler: sampler;
 @group(0) @binding(1) var source_texture: texture_2d<f32>;
@@ -49,11 +56,37 @@ fn encode_preview(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / vec2<f32>(size);
-    // One tap: a thumbnail's fine detail may flicker, but averaging what
-    // each pixel covers (scaled_sample.wgsl) cost every preview eight times
-    // the GPU time — a quarter of a second each second on a 4K show of ten
-    // channels (M5 Max, 2026-10-29).
-    let color = textureSampleLevel(source_texture, texture_sampler, uv, 0.0);
+    // How many of the source's pixels this one covers, each way.
+    let covers = vec2<f32>(textureDimensions(source_texture)) / vec2<f32>(size);
+    let most = max(covers.x, covers.y);
+    var color: vec4<f32>;
+    if (most > 2.05 && most <= 4.5) {
+        // More than two each way, up to four (and a little, for a source
+        // of an odd size): four taps about its middle, each between two of
+        // the source's pixels each way, so placed that every pixel it
+        // covers counts the same — at three each way two ninths of a pixel
+        // off the middle (a third, a third, a third), at four a quarter
+        // (the sixteen, evenly). One tap saw the middle four alone, and
+        // fine detail came and went by where it fell (KJ, 4 Dec 2026: very
+        // low quality).
+        let q = (vec2<f32>(2.0 / 9.0) + (clamp(covers, vec2<f32>(2.0), vec2<f32>(4.0)) - vec2<f32>(3.0)) / 36.0)
+            / vec2<f32>(size);
+        color = 0.25 * (
+            textureSampleLevel(source_texture, texture_sampler, uv + vec2<f32>(-q.x, -q.y), 0.0)
+            + textureSampleLevel(source_texture, texture_sampler, uv + vec2<f32>(q.x, -q.y), 0.0)
+            + textureSampleLevel(source_texture, texture_sampler, uv + vec2<f32>(-q.x, q.y), 0.0)
+            + textureSampleLevel(source_texture, texture_sampler, uv + q, 0.0));
+    } else {
+        // Up to two each way: one tap between them is their mean (and at
+        // the source's own size, the pixel itself). Well past four — a
+        // tile, or a 4K show's picture drawn under 640 across: one tap too,
+        // and its fine detail may flicker. Four taps there cost ten tiles
+        // 1.8 ms a frame for 0.8 (Mac mini M4, 2026-12-04,
+        // `cost_of_the_previews_of_a_4k_show`), and averaging all a pixel
+        // covers (scaled_sample.wgsl) eight times the GPU time (M5 Max,
+        // 2026-10-29).
+        color = textureSampleLevel(source_texture, texture_sampler, uv, 0.0);
+    }
     textureStore(
         preview,
         vec2<i32>(id.xy),
@@ -80,9 +113,10 @@ fn encode_preview(@builtin(global_invocation_id) id: vec3<u32>) {
 /// are sampled as-is, and already-sRGB output previews are hardware-decoded to
 /// linear on sample. Either way the shader receives linear and emits gamma.
 ///
-/// Targets are cached per key and recreated only when the source size changes.
-/// They are capped to `MAX_DIM` on the long edge — previews are thumbnails, so
-/// this also makes egui sample far less than the full render resolution.
+/// Targets are cached per key and made the size the preview is drawn at
+/// (`target_size`): a tile small, the Input Settings picture as big as it
+/// is on the screen — never bigger than the source. One not drawn yet is
+/// capped to `MAX_DIM` on the long edge.
 ///
 /// All of a frame's previews are encoded in one compute pass, a dispatch
 /// each, not a render pass each: wgpu gives every pass a command buffer of
@@ -97,10 +131,13 @@ pub(super) struct PreviewEncoder {
     /// What each channel preview was last encoded from: the channel, and
     /// how many times it had been drawn (see `changed`).
     encoded: std::collections::HashMap<String, (String, u32)>,
+    /// How many times running each preview was looked at and found not
+    /// drawn (see `ensure_target`).
+    unseen: std::collections::HashMap<String, u32>,
 }
 
 impl PreviewEncoder {
-    /// Long-edge cap for preview targets.
+    /// Long-edge cap for a preview target not drawn yet.
     const MAX_DIM: u32 = 960;
 
     pub(super) fn new(device: &wgpu::Device) -> Self {
@@ -170,8 +207,15 @@ impl PreviewEncoder {
             sampler,
             targets: std::collections::HashMap::new(),
             encoded: std::collections::HashMap::new(),
+            unseen: std::collections::HashMap::new(),
         }
     }
+
+    /// How many times running a preview is found not drawn before a target
+    /// bigger than the 960-capped one is given up: a couple of seconds of
+    /// the control window's frames, so a picture hidden for a moment — or
+    /// drawn only every other frame — is not remade each time.
+    const UNSEEN_LONG: u32 = 120;
 
     /// Whether the preview `key`, now `stamp` — its source and how many
     /// times that has been drawn — needs encoding: not already encoded at
@@ -200,38 +244,65 @@ impl PreviewEncoder {
     }
 
     /// Widths a preview target is made at, for a picture drawn smaller than
-    /// the full preview: a tile is a fraction of the width of the Program
-    /// picture, and the encode samples every target pixel — so each target
-    /// is made the size it is drawn at, a step up.
-    const WIDTHS: [u32; 5] = [160, 240, 320, 480, 640];
+    /// its source: a tile is a fraction of the width of the Program picture,
+    /// the Input Settings picture on a Retina screen wider than Full HD —
+    /// and the encode samples every target pixel, so each target is made the
+    /// size it is drawn at, a step up. (To 960 at most until 4 Dec 2026: a
+    /// picture drawn 1800 pixels across was 960 stretched.)
+    const WIDTHS: [u32; 12] = [
+        160, 240, 320, 480, 640, 960, 1280, 1920, 2560, 3840, 5120, 7680,
+    ];
 
-    /// The size to make a preview target: `full` (the source capped at
-    /// `MAX_DIM`), or the smallest of `WIDTHS` (keeping `full`'s shape) that
-    /// covers `drawn` — the largest it was drawn at, in pixels, if it was.
-    /// Grown at once; shrunk only once drawn two-thirds of `current` or
-    /// less, so a window being resized does not remake it every frame. Not
-    /// drawn, it stays as it is.
+    /// The size to make a preview target, of a `source` this big: the
+    /// smallest of `WIDTHS` (keeping the source's shape) that covers `drawn`
+    /// — the largest it was drawn at, in pixels, if it was — or the source's
+    /// own size, which it is never made bigger than. Grown at once; shrunk
+    /// only once what it needs is two-thirds of `current` or less, and not
+    /// while it is drawn within a thirty-second of the smaller size — so a
+    /// window resized about a step does not remake it every frame. Not
+    /// drawn, it stays as it is — at first the source capped at `MAX_DIM`,
+    /// and, `long_unseen`, back to that from anything bigger: a picture
+    /// looked at big once does not keep a 4K target (32 MB) for good. A
+    /// `current` not of this source's shape — the source resized — is not
+    /// kept once it is drawn.
     pub(super) fn target_size(
-        full: (u32, u32),
+        source: (u32, u32),
         drawn: Option<[u32; 2]>,
         current: Option<[u32; 2]>,
+        long_unseen: bool,
     ) -> [u32; 2] {
-        let full = [full.0, full.1];
-        let Some([drawn_w, drawn_h]) = drawn else {
-            return current.unwrap_or(full);
-        };
+        let full = [source.0.max(1), source.1.max(1)];
         let shaped = |width: u32| {
             let height =
                 (u64::from(width) * u64::from(full[1])).div_ceil(u64::from(full[0].max(1)));
             [width, u32::try_from(height).unwrap_or(u32::MAX).max(1)]
         };
+        let (w, h) = Self::preview_size(source.0, source.1);
+        let Some([drawn_w, drawn_h]) = drawn else {
+            return match current {
+                Some(now) if long_unseen && now[0].max(now[1]) > Self::MAX_DIM => [w, h],
+                Some(now) => now,
+                None => [w, h],
+            };
+        };
+        // Only a size this source is made at is one to keep: its own, a
+        // step's, or the one it has before it is drawn.
+        let current = current
+            .filter(|&now| now == full || now == [w, h] || (now[0] < full[0] && now == shaped(now[0])));
         let wanted = Self::WIDTHS
             .iter()
             .map(|&width| shaped(width))
             .find(|&[w, h]| w < full[0] && w >= drawn_w && h >= drawn_h)
             .unwrap_or(full);
         match current {
-            Some(now) if wanted[0] < now[0] && wanted[0] * 3 > now[0] * 2 => now,
+            Some(now)
+                if wanted[0] < now[0]
+                    && (wanted[0] * 3 > now[0] * 2
+                        || u64::from(drawn_w) * 32 > u64::from(wanted[0]) * 31
+                        || u64::from(drawn_h) * 32 > u64::from(wanted[1]) * 31) =>
+            {
+                now
+            }
             _ => wanted,
         }
     }
@@ -248,7 +319,20 @@ impl PreviewEncoder {
         drawn: Option<[u32; 2]>,
     ) -> bool {
         let current = self.targets.get(key).map(|(t, _)| [t.width(), t.height()]);
-        let [w, h] = Self::target_size(Self::preview_size(src_w, src_h), drawn, current);
+        let unseen = if drawn.is_some() {
+            self.unseen.remove(key);
+            0
+        } else {
+            let times = self.unseen.entry(key.to_string()).or_insert(0);
+            *times = times.saturating_add(1);
+            *times
+        };
+        let [w, h] = Self::target_size(
+            (src_w, src_h),
+            drawn,
+            current,
+            unseen >= Self::UNSEEN_LONG,
+        );
         let stale = self
             .targets
             .get(key)
@@ -371,6 +455,7 @@ impl PreviewEncoder {
     fn retain_keys(&mut self, live: &std::collections::HashSet<String>) {
         self.targets.retain(|k, _| live.contains(k));
         self.encoded.retain(|k, _| live.contains(k));
+        self.unseen.retain(|k, _| live.contains(k));
     }
 }
 
@@ -484,13 +569,21 @@ impl UIRunner {
         let mut out: Vec<(PreviewSlot, &wgpu::TextureView, u32, u32)> = Vec::new();
         for (ch_idx, ch) in mixer.channels().iter().enumerate() {
             for slot in &ch.decks {
+                // A key asked to show what it is given (its screen to be
+                // drawn over or picked): that copy in the layer's place —
+                // here, in the control window's pictures, and nowhere else.
+                let (view, of) = given_of(&slot.deck.effects)
+                    .unwrap_or((&slot.deck.texture_view, &slot.deck.texture));
                 out.push((
                     PreviewSlot::Deck(slot.deck.uuid().to_string()),
-                    &slot.deck.texture_view,
-                    slot.deck.texture.width(),
-                    slot.deck.texture.height(),
+                    view,
+                    of.width(),
+                    of.height(),
                 ));
             }
+            // (An input's own picture is not given a key's copy: the
+            // Preview window falls back to it, and that window may stand
+            // on a screen the audience sees.)
             out.push((
                 PreviewSlot::Channel(ch_idx),
                 &ch.composite_view,
@@ -594,6 +687,26 @@ impl UIRunner {
             .collect();
         for uuid in stale_decks {
             if let Some(tid) = self.deck_preview_textures.remove(&uuid) {
+                egui_renderer.free_texture(&tid);
+            }
+        }
+        // A channel's too: the last one removed left its picture — now up
+        // to the show's size — registered until another took its place.
+        let live_channels: std::collections::HashSet<usize> = sources
+            .iter()
+            .filter_map(|(s, ..)| match s {
+                PreviewSlot::Channel(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        let stale_channels: Vec<usize> = self
+            .channel_preview_textures
+            .keys()
+            .copied()
+            .filter(|i| !live_channels.contains(i))
+            .collect();
+        for idx in stale_channels {
+            if let Some(tid) = self.channel_preview_textures.remove(&idx) {
                 egui_renderer.free_texture(&tid);
             }
         }
@@ -842,22 +955,236 @@ mod tests {
         }
     }
 
+    // ── A big picture of a 4K show ──────────────────────────────────
+
+    /// A show's picture (w × h, linear light, opaque) white where `lit`
+    /// says, black elsewhere.
+    fn pattern(
+        gpu: &crate::renderer::GpuContext,
+        (w, h): (u32, u32),
+        lit: impl Fn(u32, u32) -> bool,
+    ) -> wgpu::Texture {
+        let source = gpu.create_compositing_texture(w, h);
+        let (one, none) = (
+            half::f16::from_f32(1.0).to_bits(),
+            half::f16::from_f32(0.0).to_bits(),
+        );
+        let mut texels: Vec<u16> = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = if lit(x, y) { one } else { none };
+                texels.extend([v, v, v, one]);
+            }
+        }
+        gpu.queue.write_texture(
+            source.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 8),
+                rows_per_image: Some(h),
+            },
+            source.size(),
+        );
+        source
+    }
+
+    /// `source` as the preview drawn `drawn` pixels wide and high is made:
+    /// its size, and the red of every pixel.
+    fn previewed(
+        gpu: &crate::renderer::GpuContext,
+        source: &wgpu::Texture,
+        drawn: [u32; 2],
+    ) -> ([u32; 2], Vec<u8>) {
+        let (w, h) = (source.width(), source.height());
+        let view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = PreviewEncoder::new(&gpu.device);
+        encoder.ensure_target(gpu, "ch:0", w, h, Some(drawn));
+        encoder.encode_all(gpu, &[(PreviewSlot::Channel(0), &view, w, h)]);
+        let target = &encoder.targets["ch:0"].0;
+        let reds = read_rgba8(gpu, target)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0])
+            .collect();
+        ([target.width(), target.height()], reds)
+    }
+
+    /// KJ, 4 Dec 2026: the picture of the Input Settings window "is very low
+    /// quality" beside the screens and the recording. A 3840 × 2160 show's
+    /// picture drawn 900 pixels wide was made 960 wide from ONE sample a
+    /// pixel — the middle four of the sixteen show pixels it stands for, the
+    /// other twelve never seen: fine detail came and went by where it fell.
+    /// Each pixel of a preview is the mean of all the show's pixels it
+    /// covers: here a quarter of them lit, every one the same grey, where
+    /// one sample saw only the lit middle and gave white.
+    #[test]
+    fn a_preview_of_a_4k_show_is_the_mean_of_what_each_pixel_covers() {
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            return;
+        };
+        // The middle four of every four-by-four lit.
+        let middles = pattern(&gpu, (3840, 2160), |x, y| {
+            matches!(x % 4, 1 | 2) && matches!(y % 4, 1 | 2)
+        });
+        let (size, reds) = previewed(&gpu, &middles, [900, 507]);
+        assert_eq!(size, [960, 540]);
+        // A quarter of the light, as sRGB: 137.
+        let (lowest, highest) = (
+            *reds.iter().min().expect("pixels"),
+            *reds.iter().max().expect("pixels"),
+        );
+        assert!(
+            lowest >= 135 && highest <= 139,
+            "a quarter lit is one grey, 137: found {lowest}–{highest}"
+        );
+        assert!(gpu.errors.fault_count() == 0, "{:?}", gpu.errors.take_faults());
+    }
+
+    /// And drawn bigger than 960 pixels — a settings window on a Retina
+    /// screen, 1800 across — the preview is made as big as it is drawn (it
+    /// was 960 at most, and stretched): here half the show's size, each
+    /// pixel the mean of its four.
+    #[test]
+    fn a_preview_drawn_big_is_made_as_big() {
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            return;
+        };
+        // Columns one pixel wide, every other one lit: lines no picture of
+        // 960 across can hold.
+        let lines = pattern(&gpu, (3840, 2160), |x, _| x % 2 == 0);
+        let (size, reds) = previewed(&gpu, &lines, [1800, 1013]);
+        assert_eq!(size, [1920, 1080], "as big as it is drawn, a step up");
+        // Half the light, as sRGB: 188.
+        assert!(
+            reds.iter().all(|r| (186..=190).contains(r)),
+            "each pixel the mean of its two columns"
+        );
+        // A third of the show's size: every third column lit is a third of
+        // the light everywhere, 156 — each of the three columns a pixel
+        // covers counting the same, whichever is the lit one.
+        for lit in 0..3 {
+            let thirds = pattern(&gpu, (3840, 2160), |x, _| x % 3 == lit);
+            let (size, reds) = previewed(&gpu, &thirds, [1200, 675]);
+            assert_eq!(size, [1280, 720]);
+            let (lowest, highest) = (
+                *reds.iter().min().expect("pixels"),
+                *reds.iter().max().expect("pixels"),
+            );
+            assert!(
+                lowest >= 154 && highest <= 158,
+                "column {lit} of three lit is 156 everywhere: found {lowest}–{highest}"
+            );
+        }
+        // A picture that is itself 1920 across is not made bigger than it is.
+        let small = pattern(&gpu, (1920, 1080), |x, _| x % 2 == 0);
+        let (size, reds) = previewed(&gpu, &small, [2400, 1350]);
+        assert_eq!(size, [1920, 1080], "never bigger than its source");
+        assert!(
+            reds.as_chunks::<2>().0.iter().all(|p| *p == [255, 0]),
+            "its own pixels, each as it is"
+        );
+    }
+
+    /// What the previews of a 4K show cost the GPU a frame of the control
+    /// window: ten tiles drawn 300 pixels wide, two pictures made 960 across
+    /// (as the Main and Preview monitors are, `monitor_frames`), the Input
+    /// Settings picture drawn 1800 — and each of those alone. A measurement,
+    /// run by hand (`-- --ignored --nocapture`). Mac mini M4, 2026-12-04,
+    /// before → after the four taps and the bigger targets: tiles 0.78 →
+    /// 0.82 ms, the two 0.44 → 0.45, the settings picture 0.22 → 0.29.
+    #[test]
+    #[ignore = "a measurement"]
+    fn cost_of_the_previews_of_a_4k_show() {
+        let Ok(gpu) = crate::renderer::context::GpuContext::new_headless() else {
+            return;
+        };
+        let mut seed = 0x9e37_79b9_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 31 == 1
+        };
+        let dots: Vec<bool> = (0..3840 * 2160).map(|_| noise()).collect();
+        let source = pattern(&gpu, (3840, 2160), |x, y| dots[(y * 3840 + x) as usize]);
+        let view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let tiles: Vec<[u32; 2]> = vec![[300, 169]; 10];
+        let monitors = vec![[900, 507]; 2];
+        let settings = vec![[1800, 1013]];
+        let all: Vec<[u32; 2]> = [tiles.clone(), monitors.clone(), settings.clone()].concat();
+        for (name, drawn) in [
+            ("ten tiles", tiles),
+            ("two 960 across", monitors),
+            ("the settings picture", settings),
+            ("all thirteen", all),
+        ] {
+            let mut encoder = PreviewEncoder::new(&gpu.device);
+            let sources: Vec<(PreviewSlot, &wgpu::TextureView, u32, u32)> = (0..drawn.len())
+                .map(|i| (PreviewSlot::Channel(i), &view, 3840, 2160))
+                .collect();
+            for (i, d) in drawn.iter().enumerate() {
+                encoder.ensure_target(&gpu, &PreviewSlot::Channel(i).key(), 3840, 2160, Some(*d));
+            }
+            let sizes: std::collections::BTreeSet<u32> =
+                encoder.targets.values().map(|(t, _)| t.width()).collect();
+            let wait = || {
+                gpu.device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    })
+                    .ok();
+            };
+            for _ in 0..20 {
+                encoder.encode_all(&gpu, &sources);
+            }
+            wait();
+            let rounds = 300;
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                encoder.encode_all(&gpu, &sources);
+            }
+            wait();
+            let ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
+            println!("{name}: {ms:.3} ms a frame (targets {sizes:?} wide)");
+        }
+    }
+
     // ── Sizing ──────────────────────────────────────────────────────
 
     /// A preview target is made the size it is drawn at, a step up, never
-    /// above the full preview or its source; it grows at once, shrinks only
-    /// once drawn two-thirds the size or less, and stays as it is while not
-    /// drawn.
+    /// above its source; it grows at once, shrinks only once drawn
+    /// two-thirds the size or less, and stays as it is while not drawn.
     #[test]
     fn a_preview_is_made_the_size_it_is_drawn_at() {
-        let full = (960, 540);
-        let size = |drawn, current| PreviewEncoder::target_size(full, drawn, current);
-        assert_eq!(size(None, None), [960, 540], "not drawn yet: full");
+        let show = (3840, 2160);
+        let size = |drawn, current| PreviewEncoder::target_size(show, drawn, current, false);
+        assert_eq!(size(None, None), [960, 540], "not drawn yet: 960 across");
         assert_eq!(size(Some([300, 169]), None), [320, 180], "a tile");
         assert_eq!(
-            size(Some([1400, 788]), Some([320, 180])),
+            size(Some([900, 507]), Some([320, 180])),
             [960, 540],
-            "the Program picture: full, at once"
+            "the Program picture: as big, at once"
+        );
+        assert_eq!(
+            size(Some([1800, 1013]), Some([960, 540])),
+            [1920, 1080],
+            "the Input Settings picture on a Retina screen"
+        );
+        assert_eq!(
+            size(Some([900, 507]), Some([1280, 720])),
+            [1280, 720],
+            "a little smaller: kept"
+        );
+        assert_eq!(
+            size(Some([5000, 2813]), None),
+            [3840, 2160],
+            "never bigger than the show"
+        );
+        assert_eq!(
+            PreviewEncoder::target_size((1080, 1920), Some([300, 534]), None, false),
+            [320, 569],
+            "a picture standing on end keeps its shape"
         );
         assert_eq!(
             size(Some([600, 338]), Some([960, 540])),
@@ -869,13 +1196,56 @@ mod tests {
             [640, 360],
             "a little smaller: kept"
         );
+        // A window dragged to and fro about a step remakes nothing: the
+        // bigger is kept until it is drawn clearly under the smaller.
+        for drawn in [[1280, 720], [1281, 721], [1280, 720], [1250, 703]] {
+            assert_eq!(size(Some(drawn), Some([1920, 1080])), [1920, 1080]);
+        }
+        assert_eq!(size(Some([1200, 675]), Some([1920, 1080])), [1280, 720]);
+        // The same of a source bigger than any step.
+        let huge = |drawn, current| PreviewEncoder::target_size((7680, 4320), drawn, current, false);
+        for drawn in [[5120, 2880], [5121, 2881], [5120, 2880]] {
+            assert_eq!(huge(Some(drawn), Some([7680, 4320])), [7680, 4320]);
+        }
         assert_eq!(
             size(None, Some([320, 180])),
             [320, 180],
             "not drawn: as it is"
         );
         assert_eq!(
-            PreviewEncoder::target_size((200, 112), Some([300, 169]), None),
+            size(None, Some([3840, 2160])),
+            [3840, 2160],
+            "not drawn for a moment, and big: as it is"
+        );
+        assert_eq!(
+            PreviewEncoder::target_size(show, None, Some([3840, 2160]), true),
+            [960, 540],
+            "not drawn for long, and big: back to 960 across"
+        );
+        assert_eq!(
+            PreviewEncoder::target_size(show, None, Some([640, 360]), true),
+            [640, 360],
+            "not drawn for long, and small: as it is"
+        );
+        assert_eq!(
+            PreviewEncoder::target_size((3200, 2400), Some([3000, 2250]), Some([3840, 2160]), false),
+            [3200, 2400],
+            "its source resized: not kept in the old shape"
+        );
+        // A source of an odd size, hidden and shown again: the same target —
+        // and from the one it has before it is drawn, kept as any other.
+        let odd = (1923, 1080);
+        assert_eq!(PreviewEncoder::target_size(odd, None, None, false), [960, 539]);
+        assert_eq!(
+            PreviewEncoder::target_size(odd, Some([630, 354]), Some([960, 539]), false),
+            [960, 539]
+        );
+        let shown = PreviewEncoder::target_size(odd, Some([900, 506]), None, false);
+        let hidden = PreviewEncoder::target_size(odd, None, Some(shown), true);
+        assert_eq!(hidden, shown);
+        assert_eq!(PreviewEncoder::target_size(odd, Some([900, 506]), Some(hidden), false), shown);
+        assert_eq!(
+            PreviewEncoder::target_size((200, 112), Some([300, 169]), None, false),
             [200, 112],
             "never bigger than its source"
         );

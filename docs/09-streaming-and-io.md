@@ -67,7 +67,7 @@ SRT output uses **listener mode**. Nida acts as an SRT server that clients conne
 2. Enter a URL (default: `srt://0.0.0.0:9001?mode=listener`)
 3. Start the output — Nida begins listening for SRT clients
 
-When a client disconnects, the SRT listener automatically restarts so new clients can connect. Frame delivery is non-blocking.
+When a client disconnects, the SRT listener automatically restarts so new clients can connect. Frame delivery is non-blocking. When Nida quits, the encoders of its outgoing streams are ended with it: one still waiting for its first viewer would otherwise stay behind, holding its port, and the next Nida's output could not listen on it.
 
 ### Input (Receiving)
 
@@ -77,9 +77,23 @@ SRT input uses **caller mode**. Nida connects to a remote SRT listener.
 2. Add a URL (e.g., `srt://192.168.1.50:9001`)
 3. **Drag** the source into a channel to create a live deck
 
+**Latency** (Add Input → Stream → SRT): how long SRT holds each picture so that packets lost on the way can be sent again — 120 ms as SRT comes, and the larger of this and the sender's own is used. On a cable to a camera 20 ms is enough, and the picture comes that much sooner (a Z CAM: 0.15 s behind its HDMI at 120, where RTSP was 0.04 s); over the internet, more. It is written into the address as `latency=` in microseconds, which is also how to set it by the API (`srt://10.98.32.1:9091?latency=20000`).
+
 SRT input supports receiver deduplication such that the same URL used by multiple decks shares a single connection.
 
 > **Note:** Requires ffmpeg built with `--enable-libsrt` for native SRT protocol support.
+
+**An address that is plainly another kind is read by its address.** A stream asked for as SRT or as RTMP whose address says otherwise — `rtsp://`, `rtsps://`, `rtp://`, `udp://`, `http(s)://`, an `rtmp://` address asked for as SRT, an `srt://` one as RTMP — is read as an address input is (the RTSP and HLS tabs' kind), wherever it comes from: Add Input, the Library, the API, a saved show. In Add Input the SRT and RTMP tabs say so under the address: a camera's or a web address is added as what it is; an SRT address typed under RTMP, or an RTMP one under SRT, is sent to its own tab, where which end calls is chosen. (KJ's camera, 9 Dec 2026: its `rtsp://` address typed into the RTMP tab made an input that listened for a push and never connected.) Nothing else is read otherwise than it was: an address added by its address stays so whatever its scheme.
+
+**One address is read one way in a show.** Its inputs share one receiver, and one strip of sound. Adding an address that is in the show already with the other end calling — to be listened on where it is called, or called where it is listened on — is refused, and says how it is in the show; take the input that has it off first. A layer taken off lets go of its receiver's pictures and connection at once, and `stream_receivers` lists only the streams the show has.
+
+**RTMP Listen** waits for OBS or an encoder to push to this Mac: the input's address names no host — `rtmp://0.0.0.0:1935/live/stream`, as the tab comes — and the encoder is given `rtmp://<this Mac's address>:1935/live/stream`. Whatever is pushed to that port is shown: the stream's name in the address is not checked. One encoder at a time; a call that says nothing for five seconds is let go of, and it listens again; so it does when the encoder stops.
+
+Until 9 Dec 2026 an input set to Listen never listened: it called its address — and so pulled from a server whose address was typed under it, the tab coming set to Listen. That is kept exactly: an address that names a host (a server's, `localhost`, this Mac's own; `rtmps://` too) is called, as Pull is, and the tab says so. The all-zeros address is called first as well, and listened on only when nobody is there to take the call; whichever first brings its stream is how the input stays.
+
+### RTSP input
+
+A camera's own stream, called by its address: **Add Input → Stream → RTSP**, the address (`rtsp://10.98.32.1/live_stream`), **TCP** or **UDP**. TCP loses nothing on the way and is the one to start with; UDP is a frame or so sooner on a quiet wire, and a lost packet tears the picture. On KJ's Z CAM (9 Dec 2026) it came 0.00–0.05 s behind the camera's HDMI and showed its first picture 0.65 s after it was added. It is shown as it comes, like an SRT or RTMP input (see below), decodes on the Mac's media engine, keeps ten bits where the camera sends them, and is called again by itself when the camera's stream stops and comes back. By the API it is an address input — `{"source": {"kind": "hls", "url": "rtsp://…"}}` to `POST /api/inputs` — with `#udp` at the address's very end for UDP (Nida's own mark, not sent to the camera; RTSP over TLS, `rtsps://`, is always TCP); a camera that takes the call and then says nothing is given five seconds, and called again; `stream_receivers[].mode` says `rtsp`.
 
 ---
 
@@ -496,11 +510,16 @@ In the state, a tap deck's `tap` says what it shows: `kind` (`master_program`, `
 All stream **input** protocols (SRT, HLS, DASH, and RTMP) share the same resilience layer:
 
 - **Deduplication** — the same URL used by multiple decks shares one underlying connection, so adding a stream to several channels costs a single receive.
-- **Stall detection** — if no frames arrive for a timeout window, the receiver reconnects. The window is **5 s** for the live protocols (SRT, RTMP) and **15 s** for segment protocols (HLS, DASH), which buffer in larger chunks.
+- **Stall detection** — if no pictures arrive for a timeout window — its sound going on or not — the receiver reconnects. The window is **5 s** for the live protocols (SRT, RTMP) and **15 s** for segment protocols (HLS, DASH), which buffer in larger chunks.
 - **Dead connections** — a sender that goes quiet without hanging up (a dead network, a crashed encoder behind an open socket) counts as a stall: the read is abandoned after the same window and the stream connected again, rather than the input freezing.
 - **Auto-reconnect** — on failure or stall, the receiver retries with **exponential backoff** (500 ms up to 10 s) until the source returns.
 - **Independent** — a stream waiting for its sender (a listener nobody has called yet) holds up no other: a second remote presenter connects while the first is still awaited.
-- **Paced** — frames show at the times they carry, not as they arrive: HLS, which arrives a segment at a time, and RTMP or SRT, which arrive in network bursts, play smoothly, with a tenth of a second held in hand.
+- **Paced** — frames show at the times they carry, not as they arrive. HLS and DASH, which arrive a segment at a time, play from the first frame read, a tenth of a second held in hand. SRT and RTMP — a camera or an encoder sending as it goes — are shown as soon after they come as keeps them even: each frame the least time after its arrival that any has taken of late, and a twentieth of a second over. What was read while the stream was being looked into at the connect is gone through at the speed of the decoder, not carried: Nida adds its decoding and that twentieth of a second to the stream's own delay, and no more (it added a second: the line at the connect never drained). `GET /api/state` gives it for each stream input as `stream_receivers[].delay_ms`.
+- **Told of** — a stream that stops sending is told of in a notice ("… no longer sending"), and again when it is back; why one cannot connect is told once. `GET /api/state` has each stream input's `problem` (why it cannot connect, while it cannot) and `quiet_s` (how long since its last picture, once that is over a second).
+- **Closed at Quit** — a quit tells every stream input to stop and waits (three seconds at the most) for their connections to have closed, before Nida goes; one that will not close in that time is left, and Nida goes without taking its libraries apart under it. (Gone with one still open, Nida fell on its way out — "Nida quit unexpectedly" — with an SRT input in the show.)
+- **From its key frame** — a stream come into mid-way (a camera called again) shows from its next key frame: the pictures before it, which cannot be made, are not given to the decoder — given to it, the Mac's media engine refused them and the stream was decoded on the CPU from then on, or showed nothing. A stream that marks no key frames is decoded as it comes after three seconds.
+- **Its own bits** — a stream of ten or twelve bits a channel (a camera's HEVC Main 10) keeps them: its planes go to the GPU as the decoder gives them and the picture is made there, in light, at 16 bits — where every stream was made RGBA at eight bits on the CPU before, and a key or a grade showed the steps. The picture's own matrix and range are used, as for eight bits. `stream_receivers[].bits` in `GET /api/state` says what is kept (8, 10, 12). An eight-bit stream goes as before. (`NIDA_STREAM_8BIT=1` in the environment puts every stream back to eight bits.)
+- **Said in its settings** — a stream layer's Input Settings have a **📡 Stream** line: what it is (SRT listening or calling, RTMP, RTSP, HLS), whether it is showing, the bits kept, and how many milliseconds after a picture arrives it is shown — Nida's own part of its delay — or that it waits for its sender, has had no picture for so many seconds, or cannot connect and why. The same is in `GET /api/state` on the layer, as `stream`.
 - **Its own size** — the picture keeps the stream's size and shape (up to 3840×2160), rather than being stretched to 1920×1080.
 - **Sound** — a stream's sound becomes a strip in the Audio Mixer named after the input, Audio Auto on, as an NDI source's does.
 

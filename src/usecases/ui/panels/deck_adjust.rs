@@ -24,6 +24,11 @@ fn view_id() -> egui::Id {
     egui::Id::new("deck_adjust_view")
 }
 
+/// Have the picture show the layer alone ("This layer"), whatever it showed.
+pub(super) fn show_the_layer_alone(ctx: &egui::Context) {
+    ctx.memory_mut(|m| m.data.insert_temp(view_id(), View::Input));
+}
+
 fn drag_start_id() -> egui::Id {
     egui::Id::new("deck_adjust_drag_start")
 }
@@ -139,18 +144,70 @@ pub(super) fn render_preview(
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Adjust preview"));
 
+    // A key's stroke over its screen: the drag is it, and does not move the
+    // layer; one stroke, or Cancel here by the picture.
+    if super::key_stroke::handle_preview(
+        ui,
+        &response,
+        (ch_idx, deck),
+        matches!(view, View::Input),
+        data,
+        actions,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Drag over the screen in the picture ·")
+                    .small()
+                    .weak(),
+            )
+            .on_hover_text(
+                "The picture here shows the layer unkeyed while you draw; what goes out \
+                 stays keyed",
+            );
+            if ui
+                .small_button("Cancel")
+                .on_hover_text("No stroke: a drag on the picture moves the layer again (Esc too)")
+                .clicked()
+            {
+                super::key_stroke::disarm(ui.ctx());
+            }
+        });
+        return;
+    }
+
     // Drawing a mask: the picture is the frame the mask is in, so not a
     // screen's own picture; the drag draws it, and does not move the layer.
-    if !matches!(view, View::Output(_))
-        && super::mask_edit::handle_preview(ui, &response, data, actions)
-    {
-        ui.label(
-            egui::RichText::new(
-                "Drag on the picture to draw the mask · Done or Esc when it is right",
-            )
-            .small()
-            .weak(),
-        );
+    // The way out is here by the picture, where the drag is: the mask's own
+    // row, with its Done, may be on a tab that is not the one open.
+    let drag = super::mask_edit::handle_preview(
+        ui,
+        &response,
+        (ch_idx, deck),
+        matches!(view, View::Output(_)),
+        data,
+        actions,
+    );
+    if drag == super::mask_edit::Picture::Spent {
+        return;
+    }
+    if drag == super::mask_edit::Picture::Mask {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Drag on the picture to draw the mask ·")
+                    .small()
+                    .weak(),
+            );
+            if ui
+                .small_button("Done drawing")
+                .on_hover_text(
+                    "The mask stays as it is, and a drag on the picture moves the layer again \
+                     (Esc does the same)",
+                )
+                .clicked()
+            {
+                super::mask_edit::done(ui.ctx());
+            }
+        });
         return;
     }
 

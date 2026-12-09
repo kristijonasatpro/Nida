@@ -87,7 +87,7 @@ freely.
 | **Position** | Opacity, blend mode, **Crop** (left, right, top, bottom, feather), **Border** and **Transform** (position, scale — or separate X / Y — rotation, and **Flip horizontal** / **Flip vertical** for a webcam that comes in mirrored or a camera hung upside down; a crop is mirrored with the picture). **Copy position** / **Paste position** carry crop, border and transform to another layer, of this channel or any other |
 | **Playback** | For a video or sound file: what it does **on air** (below), then play / pause, scrub, speed, loop, in and out points. A sound file has only this tab |
 | **Colour** | **Colour correction** (brightness, contrast, saturation, hue, gamma), **Colour balance** (red, green, blue of the shadows, midtones and highlights — vMix's lift, gamma, gain) and **Levels** |
-| **Key** | **Chroma key** (a green or blue screen: target colour, tolerance, softness) and **Luma key** (dark — or, inverted, bright — parts). Beside the target colour — and every colour setting — **Pick**, then click the green in the picture (or anywhere on the screen) to take it (macOS) |
+| **Key** | **Green screen** (a person in front of a green or blue screen — see [Green screen](#green-screen)), **Chroma key** (one flat colour made transparent: a graphic's background) and **Luma key** (dark — or, inverted, bright — parts). Beside a colour — and every colour setting — **Pick**, then click the colour in the picture (or anywhere on the screen) to take it (macOS) |
 | **Effects** | Every other effect, run top to bottom: on / off, ⏶ ⏷ to run earlier or later, **Remove**, and each one's controls. **+ Add effect** lists the Library's effects; type to find one |
 
 A tab's effect that is not there yet has a button to add it.
@@ -215,9 +215,13 @@ picture above to draw it where it should be (hold **Shift** for a square or a
 circle). **Draw** traces an outline by hand as you drag — up to 64 points,
 simplified when it is longer. **Feather** softens the edge: the width of the
 fade across it, in pixels of a 1080-line picture, half inside the shape and
-half out. The outline shows on the picture while you draw; **Done** or
-**Esc** finishes, and **Redraw** draws it again. While a mask is being drawn
-the drag draws it and does not move the layer.
+half out. The outline shows on the picture while you draw; **Done** — in the
+mask's row, or **Done drawing** under the picture — or **Esc** finishes, and
+**Redraw** draws it again. While a mask is being drawn the drag draws it and
+does not move the layer. Picking another layer or another input finishes it
+too — a mask is drawn only on the picture of the layer it belongs to — and so
+does closing the window, showing a screen on the picture, undoing the mask, or
+opening another show.
 
 A mask is kept with the show and copied with its effect
 (`PUT /api/effects/{uuid}/mask` sets or clears it).
@@ -237,6 +241,87 @@ it stays where it was drawn when the layer is moved or scaled. It goes
 through everything on the layer — its effects, its border — and is kept with
 the show (`PUT /api/decks/{uuid}/mask` sets or clears it). For a circle with
 a ring round it, the Border's **Circle** is simpler.
+
+### Green screen
+
+For a person in front of a lit green or blue screen — a presenter, a
+sign-language interpreter put in a corner of the picture. On the **Key** tab,
+**+ Green screen**, then **Take the screen from the picture**: Nida looks
+at the picture the key is given, finds the screen in it — the one strong
+colour a good part of it has — and sets **Screen colour** to its middle and
+**Dim or shaded screen** to what takes its dimmest part (a darker corner, a
+shadow with screen all about it; not the person's edge). That is usually
+all there is to do. (It takes the strongest colour that fills a good part of
+the picture for the screen: pressed on a picture with no screen but a red
+wall, it would take the wall.) A notice says so when none is found; then
+**Pick** beside **Screen colour** and click the screen in the picture, where
+it is neither its brightest nor its darkest. The layer has to be drawn — on
+Preview, on air, or its settings open — and the key on.
+
+The key is how much of the screen's light is in each pixel, not how near the
+pixel's colour is to the screen's. So grey, white and black clothes stay
+solid whatever is set; a pixel part screen and part person — the edge of a
+shirt, of a face — is part transparent, a little fuller than it truly is
+(what is nearly solid is made solid: **Clip white**); and the screen's light
+on the person (a green edge on a shoulder, a cast through hair) is taken out
+of what is kept.
+
+The key goes on the layer that is the camera. On a whole input of several
+layers (its Key tab with no layer picked) and on Main, no key works yet:
+what is keyed away stays as a veil.
+
+**Draw over the screen** takes the screen from a part of the picture you
+choose: press it, then drag once over the screen in the picture above
+(**Show: This layer**). The key takes its colour, and how dim it gets, from
+what the stroke covers and nothing else — across the screen from its bright
+side to its dark one; or over its darkest part alone, where a veil of it is
+left (a screen brighter than the colour taken always goes). One stroke and
+it is done; Esc or **Cancel** leaves it. While the stroke is waited for the
+picture above shows the layer **unkeyed** — the screen is there to draw
+over — and keyed again as the stroke ends; so it does while the colour
+sampler of **Pick** beside Screen colour is open. Only that picture: the
+layer itself stays keyed, on air or off, and no output changes. What is
+shown is the picture the key is given, and the stroke is read from that
+same picture at the places drawn.
+
+| Setting | What it does |
+|---|---|
+| **Screen colour** | The screen, picked from the picture |
+| **View matte** | Shows what is kept in white and what goes in black, in place of the picture. Look here first. Grey where the screen should be black is a veil over everything behind — a faint tint that ends in a straight line at the side of the picture; grey inside the person is a hole |
+| **Dim or shaded screen** | How much dimmer than the colour picked the screen may be and still go altogether: its darker corner, the person's shadow on it. Raise it till the screen is black in the matte. (A screen washed out — lit so hard it is pale — is not dimmer but whiter, and this does not take it: light it less, or raise **Clip black**.) What it costs: something dark half in front of the screen looks the same as the screen in shadow, so the higher it is, the more of dark hair's finest edge goes |
+| **Clip black** | What is nearly gone is made gone: raise it to clear the last grey from the screen |
+| **Clip white** | What is nearly solid is made solid: lower it to close a hole in the person; raise it for a softer, truer edge |
+| **Tolerance** | How far from the screen's own hue still counts as screen. Raise it for a screen that is not one green all over; lower it when something yellow-green or blue-green of the person's goes see-through |
+| **Shrink (+) or grow (−) the edge**, **Soften the edge** | The matte's edge moved in or out and blurred, in pixels of a 1080-line picture. Both at 0 cost nothing; used, they are most of what the key costs the GPU |
+| **Spill removal** | How much of the screen's light is taken off the person |
+
+What is outside the screen — a light stand, the studio beyond its edge — is
+cut away with the layer's [Mask](#mask-the-layers-own) or its Crop.
+
+What no key can tell from a single pixel, and how it comes out here: skin
+half in front of the screen (a hand moving fast) is kept more solid than it
+is, in the hand's colour, not green; a strand of fair hair a little fuller
+than it is; a strand of black hair thinner (see **Dim or shaded screen**).
+A camera that sends colour at half the picture's sharpness (4:2:0 — most
+HDMI cameras and all phones' clips) limits how fine the edge can be.
+
+What it adds to the time a frame takes, measured on a Mac mini (M4): on a
+3840 × 2160 layer 1.7 ms, as Chroma key does (1.5), and 4 to 6 ms with the
+edge softened or shrunk; on a 1920 × 1080 layer 0.5 ms, and 1.2 to 1.7.
+
+**Chroma key** is still there for what it suits: one flat colour made
+transparent, a graphic's background.
+
+API: `{"KeyScreenFromPicture": {"effect_uuid": "…"}}` to `POST /api/command`
+does what the button does — its answer says it was asked for; what came of
+it is in a notice a frame or two later, and in the key's settings. With
+`"points": [[x, y], …]` — each 0–1 across and down the picture — it does
+what **Draw over the screen** does: the screen is what those points cover.
+`{"ViewKeyAsGiven": {"effect_uuid": "…", "for_ms": 1500}}` has the key keep
+a copy of the picture it is given for that long (3000 at the most; 0 ends
+it now), which the control window shows in the layer's place — what the
+window asks, again and again, while a stroke or a pick is waited for. It
+ends by itself, no show keeps it, and no output shows it.
 
 ### Copy and paste
 

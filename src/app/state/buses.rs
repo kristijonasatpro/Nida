@@ -356,9 +356,9 @@ impl VardaApp {
             config.target = OutputTargetConfig::Display {
                 name: monitor.to_string(),
             };
-            return CommandResult::OkWithId {
-                uuid: config.uuid.clone(),
-            };
+            let output = config.uuid.clone();
+            self.screen_chosen_for(&output, monitor);
+            return CommandResult::OkWithId { uuid: output };
         }
 
         let surface = self.add_polygon_surface(
@@ -378,6 +378,7 @@ impl VardaApp {
         }];
         let output = config.uuid.clone();
         self.output.pending_output_creates.push(config);
+        self.screen_chosen_for(&output, monitor);
         CommandResult::OkWithId { uuid: output }
     }
 

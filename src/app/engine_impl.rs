@@ -1754,6 +1754,7 @@ impl OutputCommands for VardaApp {
         }
         let removed = self.output.outputs.remove(idx);
         if let crate::renderer::context::UnifiedOutput::Window(w) = removed {
+            self.output.put_over_controls.forget(&w.uuid);
             w.destroy();
         }
         log::info!("Closed output '{name}'");
@@ -1775,6 +1776,8 @@ impl OutputCommands for VardaApp {
                 monitor_index: mi,
             };
             output.set_target(target, Some(handle));
+            let uuid = output.uuid.clone();
+            self.screen_chosen_for(&uuid, monitor_name);
         }
         Ok(())
     }
@@ -2398,6 +2401,295 @@ mod tests {
         assert!(coded.is_some(), "and its code values");
         assert_eq!(coded.as_ref(), app.camera_manager.coded_view(id));
         assert_ne!(coded, light, "another view of it");
+    }
+
+    /// A page of fine lines as a laptop sends one, 1920×1080, its code
+    /// values: 1-px black columns every eighth (top quarter), black and
+    /// white columns in turn (second), 1-px black rows every eighth
+    /// (third), 2-px black columns every eighth (last).
+    fn fine_page(x: u32, y: u32) -> u8 {
+        let black = match y / 270 {
+            0 => x % 8 == 4,
+            1 => x.is_multiple_of(2),
+            2 => y % 8 == 4,
+            _ => x % 8 == 4 || x % 8 == 5,
+        };
+        if black {
+            0
+        } else {
+            255
+        }
+    }
+
+    /// A page of soft things, 1920×1080, its code values: greys in no
+    /// order, every pixel another (top half) — and slopes across with a
+    /// soft-edged dark bar every 64 pixels, as smoothed text and a camera's
+    /// picture have them (bottom half).
+    fn soft_page(x: u32, y: u32) -> u8 {
+        if y < 540 {
+            let mixed = x.wrapping_mul(0x9e37_79b9) ^ y.wrapping_mul(0x85eb_ca6b);
+            let h = mixed.wrapping_mul(0xc2b2_ae35);
+            (h >> 24) as u8
+        } else {
+            let slope = x * 255 / 1919;
+            let bar = match x % 64 {
+                30 | 33 => 2,
+                31 | 32 => 4,
+                _ => 0,
+            };
+            (slope * (4 - bar) / 4) as u8
+        }
+    }
+
+    type Page = fn(u32, u32) -> u8;
+
+    /// A capture box at 1920×1080 sending the fine page.
+    fn sends_the_fine_page(
+        device: &crate::camera::CameraDeviceInfo,
+        mode: Option<crate::camera::CameraMode>,
+        sink: &std::sync::Arc<crate::camera::Sink>,
+        stop: &std::sync::atomic::AtomicBool,
+        opened: &std::sync::mpsc::Sender<Result<crate::camera::CameraMode>>,
+    ) {
+        sends(fine_page, device, mode, sink, stop, opened);
+    }
+
+    /// The same sending the soft page.
+    fn sends_the_soft_page(
+        device: &crate::camera::CameraDeviceInfo,
+        mode: Option<crate::camera::CameraMode>,
+        sink: &std::sync::Arc<crate::camera::Sink>,
+        stop: &std::sync::atomic::AtomicBool,
+        opened: &std::sync::mpsc::Sender<Result<crate::camera::CameraMode>>,
+    ) {
+        sends(soft_page, device, mode, sink, stop, opened);
+    }
+
+    fn sends(
+        page: Page,
+        _: &crate::camera::CameraDeviceInfo,
+        _: Option<crate::camera::CameraMode>,
+        sink: &std::sync::Arc<crate::camera::Sink>,
+        stop: &std::sync::atomic::AtomicBool,
+        opened: &std::sync::mpsc::Sender<Result<crate::camera::CameraMode>>,
+    ) {
+        let _ = opened.send(Ok(crate::camera::CameraMode {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        }));
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut data = sink.buffer();
+            data.clear();
+            for y in 0..1080 {
+                for x in 0..1920 {
+                    let v = page(x, y);
+                    data.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            sink.put(
+                crate::camera::Frame {
+                    data,
+                    width: 1920,
+                    height: 1080,
+                    planes: None,
+                },
+                crate::host_clock::host_seconds(),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+
+    /// A page from a 1920×1080 capture box (`camera` sends it), its layer
+    /// filling a 3840×2160 show, as a screen half the show's size shows it
+    /// — a laptop on a 1080 confidence screen: `(x, y, shown)` for every
+    /// pixel of the screen. `through_a_tap`: what is on air is another
+    /// input, showing the capture box's input through a tap that fills it
+    /// (KJ's "sufler", which shows his "Magewell" so).
+    fn a_page_on_a_half_size_screen(
+        app: &mut super::super::VardaApp,
+        camera: crate::camera::RunCamera,
+        through_a_tap: bool,
+    ) -> Vec<(u32, u32, u8)> {
+        use crate::engine::value::led::{LedFit, LedLayout, LedScreen};
+        use crate::engine::{CommandResult, EngineCommand};
+        use crate::renderer::context::{OutputSource, OutputTarget, UnifiedOutput};
+        let send = |app: &mut super::super::VardaApp, cmd: EngineCommand| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.command_sender().send((cmd, Some(tx))).unwrap();
+            crate::testing::reply_of(app, rx)
+        };
+        send(
+            app,
+            EngineCommand::SetRenderResolution {
+                width: 3840,
+                height: 2160,
+            },
+        );
+        app.camera_manager = crate::camera::CameraManager::with_devices(
+            &[("a", "USB Capture HDMI")],
+            camera,
+        );
+        let id = app.camera_manager.devices()[0].id;
+        let channel = channel_uuid(app, 0);
+        app.add_camera_deck(&channel, id, None).expect("added");
+        if through_a_tap {
+            let r = send(
+                app,
+                EngineCommand::AddTapDeck {
+                    channel_uuid: channel_uuid(app, 1),
+                    source: crate::scene::TapSourceConfig::Channel { uuid: channel },
+                },
+            );
+            assert!(matches!(r, CommandResult::OkWithId { .. }), "{r:?}");
+            send(app, EngineCommand::SetCrossfader(1.0));
+        } else {
+            send(app, EngineCommand::SetCrossfader(0.0));
+        }
+        let r = send(
+            app,
+            EngineCommand::CreateHeadlessOutput {
+                target: OutputTarget::NdiSend {
+                    sender_name: "Screen".into(),
+                },
+            },
+        );
+        assert!(matches!(r, CommandResult::Ok), "{r:?}");
+        let out = app.build_engine_state().outputs.windows.last().unwrap().uuid.clone();
+        send(
+            app,
+            EngineCommand::StartOutput {
+                output_uuid: out.clone(),
+            },
+        );
+        let layout = LedLayout {
+            feed: [3840, 2160],
+            screens: vec![LedScreen {
+                fit: LedFit::Fit,
+                ..LedScreen::new("Confidence", [1920, 1080], [0, 0], OutputSource::Master)
+            }],
+            test_card: false,
+        };
+        let r = send(
+            app,
+            EngineCommand::SetOutputLed {
+                output_uuid: out.clone(),
+                layout: Some(layout),
+            },
+        );
+        assert!(matches!(r, CommandResult::Ok), "{r:?}");
+        let start = std::time::Instant::now();
+        while !app.camera_manager.is_active(id)
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            app.reconcile_cameras();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for _ in 0..12 {
+            app.reconcile_cameras();
+            app.render_mixer_frame();
+            app.render_outputs();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let tex = app
+            .outputs_ref()
+            .iter()
+            .find_map(|o| match o {
+                UnifiedOutput::Headless(h) if h.uuid == out => Some(&h.texture),
+                _ => None,
+            })
+            .expect("the output");
+        let ctx = app.gpu_context();
+        let (w, h) = (tex.width(), tex.height());
+        let padded = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("the screen read back"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        let data = buffer.slice(..).get_mapped_range().unwrap();
+        let mut shown = Vec::with_capacity(1920 * 1080);
+        for y in 0..1080 {
+            for x in 0..1920 {
+                shown.push((x, y, data[(y * padded + x * 4) as usize]));
+            }
+        }
+        shown
+    }
+
+    /// A laptop's 1920×1080 picture through a capture box, filling a
+    /// 3840×2160 show, is on a 1920×1080 screen of that show the picture
+    /// the laptop sent, pixel for pixel — fine lines and soft slopes alike:
+    /// drawn at twice its size each of its pixels is shared among four of
+    /// the show's (`sample_twice`), and the screen takes each four back as
+    /// their average. Drawn bigger by the bicubic, a one-pixel black line
+    /// on white came back 53 of 255 between two pixels of 228, and more
+    /// than half the fine page's pixels were not what was sent (KJ, 3 Dec
+    /// 2026: his laptop softer on Nida's 1080 screens than straight into
+    /// the screen).
+    #[test]
+    fn a_1080_page_in_a_4k_show_is_on_a_1080_screen_as_it_was_sent() {
+        let pages: [(&str, Page, crate::camera::RunCamera, bool); 3] = [
+            ("the fine page", fine_page, sends_the_fine_page, false),
+            ("the soft page", soft_page, sends_the_soft_page, false),
+            ("the soft page through a tap", soft_page, sends_the_soft_page, true),
+        ];
+        for (what, page, sent, through_a_tap) in pages {
+            let Some(mut app) = headless_app() else {
+                return;
+            };
+            let shown = a_page_on_a_half_size_screen(&mut app, sent, through_a_tap);
+            assert_eq!(shown.len(), 1920 * 1080);
+            // (The picture's outermost pixels have no neighbour beyond
+            // them, as before.)
+            let mut worst = (0u8, 0, 0, 0u8, 0u8);
+            for &(x, y, got) in &shown {
+                if !(2..1918).contains(&x) || !(2..1078).contains(&y) {
+                    continue;
+                }
+                let want = page(x, y);
+                if got.abs_diff(want) > worst.0 {
+                    worst = (got.abs_diff(want), x, y, got, want);
+                }
+            }
+            assert!(
+                worst.0 <= 1,
+                "{what}: the screen's pixel {},{} shows {}, the laptop sent {}",
+                worst.1,
+                worst.2,
+                worst.3,
+                worst.4
+            );
+        }
     }
 
     /// A camera started for a new layer opens at the format its other

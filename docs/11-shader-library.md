@@ -82,6 +82,7 @@ Shaders are classified automatically by type:
 | `channel_mixer.fs` | Reroute and mix RGB channels |
 | `chroma_flow.fs` | Warps the previous frame through a drifting camera and grades the result into flat color groups, so the groups slither and morph like a Deforum animation. Dark ground acts as a boundary the flow crawls around, with an adjustable hardness that lets it burst its banks. A circular mask can hold part of the frame still while the rest flows |
 | `chroma_key.fs` | Keys a target color to a given opacity |
+| `green_screen.fs` | A person in front of a green or blue screen: keyed by how much of the screen's light is in each pixel, with matte clip, edge shrink and soften, spill removal and a matte view — see [Green screen](21-input-settings.md#green-screen) |
 | `color_balance.fs` | Adjust shadows, midtones, highlights independently |
 | `color_correction.fs` | Brightness, contrast, saturation, hue shift grading |
 | `color_replace.fs` | Match a source color and replace with a target color |

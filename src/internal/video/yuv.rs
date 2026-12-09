@@ -56,6 +56,26 @@ impl YuvEncoding {
     }
 }
 
+impl YuvEncoding {
+    /// Red's and blue's part of luma in this matrix (BT.709: 0.2126,
+    /// 0.0722), for a conversion done elsewhere than in swscale (see
+    /// `renderer::yuv_planes`).
+    pub fn weights(self) -> (f64, f64) {
+        match self.matrix {
+            ffmpeg::ffi::SWS_CS_ITU601 => (0.299, 0.114),
+            ffmpeg::ffi::SWS_CS_SMPTE240M => (0.212, 0.087),
+            ffmpeg::ffi::SWS_CS_FCC => (0.30, 0.11),
+            ffmpeg::ffi::SWS_CS_BT2020 => (0.2627, 0.0593),
+            _ => (0.2126, 0.0722),
+        }
+    }
+
+    /// Full range (0–255 of 256), not video levels.
+    pub fn full_range(self) -> bool {
+        self.full_range
+    }
+}
+
 /// Keeps one scaler configured for the frames going through it, touching
 /// swscale only when the encoding changes.
 #[derive(Debug, Default)]

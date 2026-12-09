@@ -923,6 +923,7 @@ mod tests {
         let full = CameraColour {
             range: CameraRange::Full,
             matrix: CameraMatrix::Bt709,
+            ten_bit: false,
         };
         let set = |app: &mut VardaApp, deck_uuid: &str| {
             app.execute_command(EngineCommand::SetCameraColour {
@@ -963,6 +964,7 @@ mod tests {
         let full = CameraColour {
             range: CameraRange::Full,
             matrix: CameraMatrix::Bt709,
+            ten_bit: false,
         };
         for command in [
             EngineCommand::SetCameraColour {

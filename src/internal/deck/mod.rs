@@ -4,6 +4,7 @@ pub mod media;
 pub mod playlist;
 pub mod presenter;
 mod render;
+pub mod screen_probe;
 pub mod slides;
 mod source;
 pub mod svg;
@@ -801,6 +802,14 @@ pub struct PreprocessorSlot {
     pub view: wgpu::TextureView,
 }
 
+/// A copy of the picture an effect is given (see `Effect::given_till`), and
+/// what draws it.
+pub(crate) struct GivenCopy {
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+    pub(crate) blit: crate::renderer::blit::BlitPipeline,
+}
+
 /// An effect in the deck's effect chain (ISF filter)
 // Each bool is an independent property of the effect, not a state enum.
 #[allow(clippy::struct_excessive_bools)]
@@ -867,6 +876,20 @@ pub struct Effect {
     /// is made from and what the shader gives back; an input's own picture
     /// and Main's hold it weighted, and get no such target.
     pub(crate) on_layer: bool,
+    /// A reading of the picture the effect is given, asked for and on its
+    /// way: a Green screen key's screen, taken from the picture (see
+    /// [`screen_probe`]).
+    pub screen_probe: Option<screen_probe::ScreenProbe>,
+    /// Till when a copy of the picture the effect is given is kept (see
+    /// `given`): asked by the settings window while a key's screen is to
+    /// be drawn over or picked — keyed, there is no screen left in the
+    /// layer's picture to point at. The window shows the copy in the
+    /// layer's place; the effect itself runs as ever, so nothing an output
+    /// reads changes. It ends by itself — the window asks again while it
+    /// wants it. Not a setting: no show keeps it.
+    given_till: Option<std::time::Instant>,
+    /// That copy, once the effect has been drawn while it is asked for.
+    given: Option<GivenCopy>,
     /// Where the effect shows: only inside (or outside) this shape. `None`
     /// is everywhere.
     pub mask: Option<crate::engine::value::mask::EffectMask>,
@@ -2490,6 +2513,21 @@ impl Deck {
         {
             *kind = ExternalSourceKind::Camera(id);
             (*source_width, *source_height) = size;
+        }
+    }
+
+    /// A stream layer's receiver (see `stream::StreamManager`), by its place.
+    pub fn stream_receiver(&self) -> Option<usize> {
+        match &self.source {
+            DeckSource::ExternalSource {
+                kind:
+                    ExternalSourceKind::Srt(idx)
+                    | ExternalSourceKind::Hls(idx)
+                    | ExternalSourceKind::Dash(idx)
+                    | ExternalSourceKind::Rtmp(idx),
+                ..
+            } => Some(*idx),
+            _ => None,
         }
     }
 

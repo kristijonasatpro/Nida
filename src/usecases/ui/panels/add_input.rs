@@ -106,11 +106,33 @@ impl Kind {
     }
 }
 
+/// SRT's own latency, ms.
+const SRT_LATENCY_MS: u32 = 120;
+
+/// An SRT address with its latency written into it — as ffmpeg's SRT reads
+/// it, in microseconds — when it is another than SRT's own and the address
+/// names none itself.
+fn srt_with_latency(url: &str, ms: u32) -> String {
+    // (Its own `latency` or `rcvlatency`: not `peerlatency`, the sender's.)
+    let named = url.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|pair| matches!(pair.split('=').next(), Some("latency" | "rcvlatency")))
+    });
+    if ms == SRT_LATENCY_MS || named {
+        return url.to_string();
+    }
+    let join = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{join}latency={}", u64::from(ms) * 1000)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum StreamKind {
     #[default]
     Srt,
     Rtmp,
+    /// A camera's own stream, called by its address.
+    Rtsp,
     Hls,
 }
 
@@ -139,9 +161,14 @@ struct State {
     stream: StreamKind,
     srt_url: String,
     srt_mode: SrtMode,
+    /// SRT's hold against lost packets, ms: 120 as SRT comes.
+    srt_latency_ms: u32,
     rtmp_url: String,
     rtmp_mode: RtmpMode,
     hls_url: String,
+    rtsp_url: String,
+    /// Called over UDP, not TCP.
+    rtsp_udp: bool,
     web_url: String,
     colour: [f32; 4],
     /// A generator, by shader name, and the text it is looked for by.
@@ -178,11 +205,16 @@ impl Default for State {
             screen_rate: 30.0,
             show_cursor: false,
             stream: StreamKind::default(),
-            srt_url: "srt://0.0.0.0:9000".into(),
+            // (Not 9000: that is OSC's port as Nida comes, and both are
+            // UDP — the input could never open, and said so only in the log.)
+            srt_url: "srt://0.0.0.0:9710".into(),
             srt_mode: SrtMode::Listener,
+            srt_latency_ms: SRT_LATENCY_MS,
             rtmp_url: "rtmp://0.0.0.0:1935/live/stream".into(),
             rtmp_mode: RtmpMode::Listen,
             hls_url: String::new(),
+            rtsp_url: String::new(),
+            rtsp_udp: false,
             web_url: "https://".into(),
             colour: [0.0, 0.0, 0.0, 1.0],
             generator: None,
@@ -1176,6 +1208,8 @@ fn stream_body(ui: &mut egui::Ui, state: &mut State) {
     ui.horizontal(|ui| {
         ui.selectable_value(&mut state.stream, StreamKind::Srt, "SRT");
         ui.selectable_value(&mut state.stream, StreamKind::Rtmp, "RTMP");
+        ui.selectable_value(&mut state.stream, StreamKind::Rtsp, "RTSP")
+            .on_hover_text("A camera's own stream, called by its address");
         ui.selectable_value(&mut state.stream, StreamKind::Hls, "HLS");
     });
     ui.add_space(6.0);
@@ -1186,6 +1220,19 @@ fn stream_body(ui: &mut egui::Ui, state: &mut State) {
                     .on_hover_text("Wait here for the sender to call in");
                 ui.selectable_value(&mut state.srt_mode, SrtMode::Caller, "Call")
                     .on_hover_text("Connect out to the sender");
+                ui.add_space(8.0);
+                ui.label("Latency:");
+                ui.add(
+                    egui::DragValue::new(&mut state.srt_latency_ms)
+                        .range(20..=4000)
+                        .suffix(" ms"),
+                )
+                .on_hover_text(
+                    "How long SRT holds each picture so that packets lost on the way can be \
+                     sent again: 120 ms as SRT comes. On a cable to a camera 20 is enough and \
+                     the picture comes that much sooner; over the internet, more. The larger \
+                     of this and the sender's own is used",
+                );
             });
             &mut state.srt_url
         }
@@ -1198,14 +1245,34 @@ fn stream_body(ui: &mut egui::Ui, state: &mut State) {
             });
             &mut state.rtmp_url
         }
+        StreamKind::Rtsp => {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut state.rtsp_udp, false, "TCP")
+                    .on_hover_text("Nothing lost on the way: the one to start with");
+                ui.selectable_value(&mut state.rtsp_udp, true, "UDP")
+                    .on_hover_text(
+                        "A frame or so sooner on a quiet wire; a lost packet tears the picture",
+                    );
+            });
+            &mut state.rtsp_url
+        }
         StreamKind::Hls => &mut state.hls_url,
     };
     ui.label("Address:");
     ui.add(
         egui::TextEdit::singleline(url)
-            .hint_text("srt:// rtmp:// or https://…m3u8")
+            .hint_text("srt:// rtmp:// rtsp:// or https://…m3u8")
             .desired_width(f32::INFINITY),
     );
+    // An address plainly not of the tab's kind: said, with what becomes
+    // of it.
+    if let Some((note, _)) = address_note(state) {
+        ui.label(
+            egui::RichText::new(note)
+                .small()
+                .color(ui.visuals().warn_fg_color),
+        );
+    }
 }
 
 fn audio_body(
@@ -1265,6 +1332,123 @@ fn audio_body(
 }
 
 /// What OK would add, for the live kinds.
+/// The address typed in the Stream tab shown.
+fn typed_address(state: &State) -> &str {
+    match state.stream {
+        StreamKind::Srt => &state.srt_url,
+        StreamKind::Rtmp => &state.rtmp_url,
+        StreamKind::Rtsp => &state.rtsp_url,
+        StreamKind::Hls => &state.hls_url,
+    }
+}
+
+/// The kind of stream the tab shown asks for.
+fn asked_kind(state: &State) -> crate::stream::StreamProtocol {
+    use crate::stream::StreamProtocol;
+    match state.stream {
+        StreamKind::Srt => StreamProtocol::Srt {
+            mode: state.srt_mode,
+        },
+        StreamKind::Rtmp => StreamProtocol::Rtmp {
+            mode: state.rtmp_mode,
+        },
+        StreamKind::Rtsp | StreamKind::Hls => StreamProtocol::Hls,
+    }
+}
+
+/// What is to be said of an address typed into the SRT or the RTMP tab
+/// that is plainly not that tab's kind, and whether it can be added from
+/// there all the same. None when there is nothing to say.
+///
+/// KJ, 9 Dec 2026, typed his camera's `rtsp://` address into the RTMP tab
+/// — set to Listen as it comes — and got an input that listened for a
+/// push to it, for ever. A camera's address, or a web one, is added as
+/// what it is (there is one way to read it). An SRT address under RTMP, or
+/// an RTMP one under SRT, is not: which end calls is the other tab's to
+/// say.
+fn address_note(state: &State) -> Option<(&'static str, bool)> {
+    use crate::stream::StreamProtocol;
+    if !matches!(state.stream, StreamKind::Srt | StreamKind::Rtmp) {
+        return None;
+    }
+    let url = typed_address(state).trim();
+    // (Nothing of an address OK does not take yet: a scheme alone.)
+    if url.is_empty() || url.ends_with("//") {
+        return None;
+    }
+    // Listen, on an address that names a host: said, for it is called —
+    // as it always was — and waits for no push (see `stream::RtmpWay`).
+    if state.stream == StreamKind::Rtmp
+        && state.rtmp_mode == RtmpMode::Listen
+        && crate::stream::protocol_for(url, asked_kind(state)) == asked_kind(state)
+        && url.contains("://")
+        && !crate::stream::rtmp_can_listen(url)
+    {
+        return Some((
+            "This address names a host: it is called, as Pull is. To wait for a push to this Mac, \
+             use rtmp://0.0.0.0:1935/…",
+            true,
+        ));
+    }
+    if crate::stream::protocol_for(url, asked_kind(state)) != StreamProtocol::Hls {
+        return None;
+    }
+    let scheme = url
+        .split_once("://")
+        .map(|(scheme, _)| scheme.to_ascii_lowercase())
+        .unwrap_or_default();
+    Some(match scheme.as_str() {
+        "rtsp" | "rtsps" => ("This is a camera's RTSP address: it is added as RTSP.", true),
+        "http" | "https" => ("This is a web address: it is added as the stream at that address (HLS).", true),
+        "srt" => ("This is an SRT address: add it in the SRT tab.", false),
+        "rtmp" | "rtmps" | "rtmpt" | "rtmpe" | "rtmpte" | "rtmpts" => {
+            ("This is an RTMP address: add it in the RTMP tab.", false)
+        }
+        _ => ("This is not this tab's kind of address: it is added as the stream at that address.", true),
+    })
+}
+
+/// The stream input `url`, typed in the tab shown, is added as; None for
+/// an address that belongs in another tab (see [`address_note`]).
+fn stream_source(state: &State, url: String) -> Option<InputSource> {
+    use crate::stream::StreamProtocol;
+    if matches!(address_note(state), Some((_, false))) {
+        return None;
+    }
+    Some(match crate::stream::protocol_for(&url, asked_kind(state)) {
+        StreamProtocol::Srt { mode } => InputSource::Srt {
+            url: srt_with_latency(&url, state.srt_latency_ms),
+            mode,
+        },
+        StreamProtocol::Rtmp { mode } => InputSource::Rtmp { url, mode },
+        // (Read by its address, as an HLS stream is: the mark at its
+        // end is how it is called — see `stream::how_to_open`.)
+        // What is chosen in the RTSP tab is how it is called, whatever
+        // mark the address was typed or pasted with.
+        StreamProtocol::Hls | StreamProtocol::Dash if state.stream == StreamKind::Rtsp => {
+            // (Every mark at its end, should it carry more than one.)
+            let mut address = url.as_str();
+            loop {
+                let (less, _) = crate::stream::rtsp_unmarked(address);
+                if less.len() == address.len() {
+                    break;
+                }
+                address = less;
+            }
+            InputSource::Hls {
+                url: if state.rtsp_udp {
+                    format!("{address}#udp")
+                } else {
+                    address.to_string()
+                },
+            }
+        }
+        // (From the HLS tab; or a camera's or a web address typed under
+        // SRT or RTMP: as typed, a camera called over TCP unless marked.)
+        StreamProtocol::Hls | StreamProtocol::Dash => InputSource::Hls { url },
+    })
+}
+
 fn source(data: &UIData, state: &State) -> Option<InputSource> {
     let url = |u: &str| Some(u.trim().to_string()).filter(|u| !u.is_empty() && !u.ends_with("//"));
     match state.kind {
@@ -1289,17 +1473,7 @@ fn source(data: &UIData, state: &State) -> Option<InputSource> {
                 rate: Some(state.screen_rate),
                 show_cursor: Some(state.show_cursor),
             }),
-        Kind::Stream => match state.stream {
-            StreamKind::Srt => url(&state.srt_url).map(|url| InputSource::Srt {
-                url,
-                mode: state.srt_mode,
-            }),
-            StreamKind::Rtmp => url(&state.rtmp_url).map(|url| InputSource::Rtmp {
-                url,
-                mode: state.rtmp_mode,
-            }),
-            StreamKind::Hls => url(&state.hls_url).map(|url| InputSource::Hls { url }),
-        },
+        Kind::Stream => url(typed_address(state)).and_then(|url| stream_source(state, url)),
         Kind::Web => url(&state.web_url).map(|url| InputSource::Html { url }),
         Kind::Colour => Some(InputSource::Colour {
             color: state.colour,
@@ -1416,6 +1590,145 @@ fn add(ctx: &egui::Context, data: &UIData, actions: &mut UIActions, state: &Stat
 
 #[cfg(test)]
 mod tests {
+    /// Max5, 9 Dec 2026: the Z CAM over SRT came 0.12 s later than over
+    /// RTSP — SRT's own 120 ms hold, where the camera asks 20. A latency
+    /// set in the tab is written into the address as ffmpeg's SRT reads
+    /// it (microseconds); SRT's own, and an address that names one itself,
+    /// are left alone.
+    #[test]
+    fn an_srt_latency_is_written_into_the_address() {
+        use super::srt_with_latency;
+        assert_eq!(srt_with_latency("srt://cam:9091", 120), "srt://cam:9091");
+        assert_eq!(srt_with_latency("srt://cam:9091", 20), "srt://cam:9091?latency=20000");
+        assert_eq!(
+            srt_with_latency("srt://cam:9091?passphrase=x", 300),
+            "srt://cam:9091?passphrase=x&latency=300000"
+        );
+        assert_eq!(
+            srt_with_latency("srt://cam:9091?latency=50000", 20),
+            "srt://cam:9091?latency=50000"
+        );
+        // The sender's own (`peerlatency`) is not this one.
+        assert_eq!(
+            srt_with_latency("srt://cam:9091?peerlatency=50000", 20),
+            "srt://cam:9091?peerlatency=50000&latency=20000"
+        );
+    }
+
+    /// KJ, 9 Dec 2026: his camera's `rtsp://` address typed into the RTMP
+    /// tab, which comes set to Listen, made an RTMP input listening for a
+    /// push to it — "Server returned 404 Not Found", for ever. A camera's
+    /// address typed under SRT or RTMP is added as the camera it is, and
+    /// the tab says so; an SRT address under RTMP (or the other way) is
+    /// sent to its own tab; and each tab's own addresses go as they did.
+    #[test]
+    fn an_address_typed_in_another_kinds_tab_is_added_as_what_it_is() {
+        let camera = "rtsp://10.98.32.1/live_stream";
+        let mut state = State {
+            kind: Kind::Stream,
+            stream: StreamKind::Rtmp,
+            ..State::default()
+        };
+        let added = |state: &State| {
+            let typed = typed_address(state).trim().to_string();
+            stream_source(state, typed)
+        };
+        assert_eq!(state.rtmp_mode, RtmpMode::Listen, "as the tab comes");
+        // Every tab as it comes: nothing to say.
+        for tab in [StreamKind::Srt, StreamKind::Rtmp, StreamKind::Rtsp, StreamKind::Hls] {
+            state.stream = tab;
+            assert_eq!(address_note(&state), None, "{tab:?}");
+        }
+        state.stream = StreamKind::Rtmp;
+        // (A scheme alone: nothing to add yet, nothing said.)
+        state.rtmp_url = "rtsp://".into();
+        assert_eq!(address_note(&state), None);
+        state.rtmp_url = format!("  {camera} ");
+        let (note, addable) = address_note(&state).expect("said");
+        assert!(note.contains("RTSP") && addable, "{note}");
+        assert_eq!(added(&state), Some(InputSource::Hls { url: camera.into() }));
+        // In the SRT tab, with a latency set: no SRT latency written into
+        // a camera's address; marked for UDP as it was typed, so added.
+        state.stream = StreamKind::Srt;
+        state.srt_latency_ms = 20;
+        state.srt_url = camera.into();
+        assert!(address_note(&state).is_some_and(|(note, addable)| note.contains("RTSP") && addable));
+        assert_eq!(added(&state), Some(InputSource::Hls { url: camera.into() }));
+        state.srt_url = format!("{camera}#udp");
+        assert_eq!(added(&state), Some(InputSource::Hls { url: format!("{camera}#udp") }));
+        // A web address under SRT.
+        state.srt_url = "https://x/live/a.m3u8".into();
+        assert!(address_note(&state).is_some_and(|(note, addable)| note.contains("web") && addable));
+        assert_eq!(added(&state), Some(InputSource::Hls { url: "https://x/live/a.m3u8".into() }));
+        // An RTMP address under SRT, an SRT one under RTMP: which end calls
+        // is the other tab's to say — not added from here.
+        state.srt_url = "rtmp://server/app/key".into();
+        assert_eq!(
+            address_note(&state),
+            Some(("This is an RTMP address: add it in the RTMP tab.", false))
+        );
+        assert_eq!(added(&state), None);
+        state.stream = StreamKind::Rtmp;
+        state.rtmp_url = "srt://:9710".into();
+        assert_eq!(
+            address_note(&state),
+            Some(("This is an SRT address: add it in the SRT tab.", false))
+        );
+        assert_eq!(added(&state), None);
+        // Listen on an address that names a host: said — it is called, as
+        // it always was; added all the same. Set to Pull: nothing to say.
+        state.rtmp_url = "rtmp://server.example/live/cam".into();
+        let (note, addable) = address_note(&state).expect("said");
+        assert!(note.contains("names a host") && addable, "{note}");
+        assert_eq!(
+            added(&state),
+            Some(InputSource::Rtmp {
+                url: "rtmp://server.example/live/cam".into(),
+                mode: RtmpMode::Listen
+            })
+        );
+        state.rtmp_mode = RtmpMode::Pull;
+        assert_eq!(address_note(&state), None);
+        state.rtmp_mode = RtmpMode::Listen;
+        // Each tab's own kind: as before.
+        state.rtmp_url = "rtmp://0.0.0.0:1935/live/stream".into();
+        assert_eq!(address_note(&state), None);
+        assert_eq!(
+            added(&state),
+            Some(InputSource::Rtmp {
+                url: "rtmp://0.0.0.0:1935/live/stream".into(),
+                mode: RtmpMode::Listen
+            })
+        );
+        state.stream = StreamKind::Srt;
+        state.srt_url = "srt://cam:9091".into();
+        assert_eq!(address_note(&state), None);
+        assert_eq!(
+            added(&state),
+            Some(InputSource::Srt {
+                url: "srt://cam:9091?latency=20000".into(),
+                mode: state.srt_mode
+            })
+        );
+        // The RTSP and HLS tabs take any address, as they did: nothing
+        // said, no SRT latency written from a tab not shown.
+        state.stream = StreamKind::Rtsp;
+        state.rtsp_url = format!("{camera}#udp");
+        state.rtsp_udp = false;
+        assert_eq!(address_note(&state), None);
+        assert_eq!(
+            added(&state),
+            Some(InputSource::Hls { url: camera.into() }),
+            "the RTSP tab's own choice, whatever the address was marked"
+        );
+        state.stream = StreamKind::Hls;
+        for address in [camera, "srt://cam:9091?mode=listener", "rtmp://:1935/live/key", "https://x/a.mpd"] {
+            state.hls_url = address.into();
+            assert_eq!(address_note(&state), None, "{address}");
+            assert_eq!(added(&state), Some(InputSource::Hls { url: address.into() }));
+        }
+    }
+
     use super::*;
     use egui_kittest::kittest::{NodeT, Queryable};
 

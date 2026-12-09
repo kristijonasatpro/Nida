@@ -99,6 +99,72 @@ fn sample_bicubic(
     return clamp(colour, lowest, highest);
 }
 
+// How nearly a picture is drawn at exactly twice its size, each texel over
+// two pixels across and two down that are its own — an HD picture filling
+// a 4K show: 1 where it is, 0 where it is not, between the two by degrees
+// (a layer growing through twice its size in a Merge takes no jump).
+fn drawn_twice(uv: vec2<f32>, size: vec2<f32>, covers: vec2<f32>) -> f32 {
+    let off = abs(covers - vec2<f32>(0.5));
+    // A pixel's middle a quarter or three quarters of the way into a texel.
+    let lies = abs(fract(uv * size * 2.0) - vec2<f32>(0.5));
+    return (1.0 - smoothstep(0.004, 0.012, max(off.x, off.y)))
+        * (1.0 - smoothstep(0.02, 0.08, max(lies.x, lies.y)));
+}
+
+// How a texel's value leans across it, from the texels `before` and
+// `after` it: the mean of the two steps, held to twice the smaller, and
+// nothing where the texel is the highest or lowest of the three. A quarter
+// of a texel along it, the value stays between the texel and its neighbour.
+fn lean(before: vec4<f32>, here: vec4<f32>, after: vec4<f32>) -> vec4<f32> {
+    let a = here - before;
+    let b = after - here;
+    let mean = (a + b) * 0.5;
+    let held = sign(mean) * min(abs(mean), 2.0 * min(abs(a), abs(b)));
+    return select(vec4<f32>(0.0), held, a * b > vec4<f32>(0.0));
+}
+
+// A picture drawn at exactly twice its size (see `drawn_twice`): each
+// texel's four pixels are the texel, leaning a quarter of the way towards
+// its neighbours (see `lean`) — two a little to one side, two as much to
+// the other, so the four AVERAGE TO THE TEXEL EXACTLY, and none leaves the
+// range of the texels around it. Anything that later draws the picture at
+// half size again by averaging each two by two — a 4K show on an HD screen,
+// in a recording or a stream at half its size — gives back the picture
+// that came, pixel for pixel: an HD laptop on an HD screen of a 4K show as
+// sharp as plugged straight into the screen. The bicubic did not: a
+// one-pixel black line on white came back as 53 of 255 between two pixels
+// of 228 (its taps mix two texels, and it holds what it makes within what
+// they saw). A hard edge comes out as the picture's own pixels twice as
+// big; a soft one — a camera's, smoothed text's — keeps its slope.
+// Five texels read, where the bicubic takes five taps.
+fn sample_twice(
+    t: texture_2d<f32>,
+    s: sampler,
+    uv: vec2<f32>,
+    size: vec2<f32>,
+    part: vec4<f32>,
+) -> vec4<f32> {
+    let pos = uv * size;
+    let centre = floor(pos) + 0.5;
+    // A quarter of a texel before its middle or after it, exactly: what was
+    // reckoned for the pixel is off by a hair, and the four would not
+    // average to the texel to the last place.
+    let d = select(vec2<f32>(-0.25), vec2<f32>(0.25), pos > centre);
+    let here = textureSampleLevel(t, s, inside(centre / size, part, size), 0.0);
+    let left = textureSampleLevel(t, s, inside((centre - vec2<f32>(1.0, 0.0)) / size, part, size), 0.0);
+    let right = textureSampleLevel(t, s, inside((centre + vec2<f32>(1.0, 0.0)) / size, part, size), 0.0);
+    let above = textureSampleLevel(t, s, inside((centre - vec2<f32>(0.0, 1.0)) / size, part, size), 0.0);
+    let below = textureSampleLevel(t, s, inside((centre + vec2<f32>(0.0, 1.0)) / size, part, size), 0.0);
+    // Where it turns transparent, one bilinear tap, as the bicubic takes
+    // there and for its reason: colour and solidity lean apart.
+    let clearest = min(min(min(above.a, left.a), min(right.a, below.a)), here.a);
+    let densest = max(max(max(above.a, left.a), max(right.a, below.a)), here.a);
+    if (densest - clearest > 0.002) {
+        return textureSampleLevel(t, s, inside(uv, part, size), 0.0);
+    }
+    return here + d.x * lean(left, here, right) + d.y * lean(above, here, below);
+}
+
 // A picture's code values (sRGB) as light: what the GPU does of itself
 // reading an sRGB texture, done here for a picture read as it was coded —
 // a screen or window captured (see `ScreenCaptureManager::coded_view`) —
@@ -240,8 +306,9 @@ fn sample_reduced(
 // `texels_per_pixel`), only its `part` drawn (see `drawn_part`): averaged
 // over them where drawn a quarter smaller or more, bicubic where drawn
 // bigger or a little smaller, one bilinear tap at its own size — so a
-// picture drawn at its own size stays exactly as it is — each turning into
-// the next by degrees: a layer growing or shrinking in a Merge took a jump
+// picture drawn at its own size stays exactly as it is — and at exactly
+// twice its size each texel's four pixels averaging to it (see
+// `sample_twice`), each turning into the next by degrees: a layer growing or shrinking in a Merge took a jump
 // in sharpness where one met the other.
 fn sample_scaled(
     t: texture_2d<f32>,
@@ -264,12 +331,20 @@ fn sample_scaled(
     if (own >= 1.0) {
         return tap;
     }
+    // At exactly twice its size, each texel's four pixels average to it.
+    let twice = drawn_twice(uv, size, covers);
+    if (twice >= 1.0) {
+        return sample_twice(t, s, uv, size, part);
+    }
     // Bicubic where drawn other than its own size, a little smaller too:
     // one bilinear tap there blurred text as much as averaging it (a 4K
     // screen at 0.89 of the show, measured on an M5 Max: a fifth of its
     // edges' contrast gone, as sharp as ffmpeg's bilinear, where its bicubic
     // kept them).
-    let sharp = mix(sample_bicubic(t, s, uv, size, part), tap, own);
+    var sharp = mix(sample_bicubic(t, s, uv, size, part), tap, own);
+    if (twice > 0.0) {
+        sharp = mix(sharp, sample_twice(t, s, uv, size, part), twice);
+    }
     if (reduce <= 0.0) {
         return sharp;
     }

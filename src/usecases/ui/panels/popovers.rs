@@ -155,6 +155,28 @@ pub(super) fn render_fps_popover(ui: &mut egui::Ui, data: &UIData) {
                 .strong(),
         );
     });
+    // The outputs whose screens are not showing every frame, first: the
+    // figure above is the show's own, and says nothing of them.
+    let stuttering = || {
+        data.outputs
+            .iter()
+            .filter(|o| super::monitoring::held_said(o.held_frames))
+    };
+    for output in stuttering().take(HELD_LISTED) {
+        ui.label(
+            egui::RichText::new(format!(
+                "'{}': {}",
+                output.name,
+                super::monitoring::held_text(output.held_frames)
+            ))
+            .color(super::monitoring::late_color(output.held_frames)),
+        )
+        .on_hover_text(super::monitoring::HELD_FRAMES);
+    }
+    let more = stuttering().count().saturating_sub(HELD_LISTED);
+    if more > 0 {
+        ui.label(egui::RichText::new(format!("… and {more} more outputs")).weak());
+    }
     ui.add_space(4.0);
 
     if data.channel_render_stats.is_empty() {
@@ -212,6 +234,10 @@ pub(super) fn render_fps_popover(ui: &mut egui::Ui, data: &UIData) {
     }
 }
 
+/// Outputs named in the frame-rate details for the frames their screens
+/// held, at most: the rest are counted (the details have no scroll).
+const HELD_LISTED: usize = 4;
+
 /// Beside an input in the frame-rate details whose tile is left undrawn,
 /// and on that tile.
 pub(super) const TILE_RESTS: &str = "Off air and heavy to draw: drawing it for its tile made frames start late, \
@@ -256,7 +282,7 @@ pub(super) fn render_gpu_popover(ui: &mut egui::Ui, data: &UIData) {
             util,
             data.gpu_utilization_measured,
             data.fps,
-            data.late_frames,
+            super::monitoring::late_or_held(data),
             data.target_fps,
         );
         // Whose each figure is: Nida's own share is the one Activity
@@ -1058,6 +1084,34 @@ fn render_latency(ui: &mut egui::Ui, data: &UIData, actions: &mut UIActions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frame-rate details name each output whose screen is holding
+    /// frames, above the channels: the figure there is the show's own.
+    #[test]
+    fn the_frame_rate_details_name_an_output_holding_frames() {
+        use egui_kittest::kittest::Queryable;
+        let mut data = UIData::test_fixture();
+        let harness = egui_kittest::Harness::new_ui(|ui| render_fps_popover(ui, &data));
+        assert!(harness.query_by_label_contains("late on its screen").is_none());
+        drop(harness);
+        let window = crate::usecases::ui::OutputUI::test_window;
+        let held = |name: &str, held: u32| {
+            let mut output = window(name);
+            output.held_frames = held;
+            output
+        };
+        // One or two in five seconds are not said.
+        data.outputs = vec![held("tribuna", 2), held("LED", 9)];
+        let harness = egui_kittest::Harness::new_ui(|ui| render_fps_popover(ui, &data));
+        harness.get_by_label("'LED': 9 frames late on its screen in the last 5 s");
+        assert_eq!(harness.query_all_by_label_contains("late on its screen").count(), 1);
+        drop(harness);
+        // Many: four named, the rest counted.
+        data.outputs = (0..6).map(|i| held(&format!("wall {i}"), 20)).collect();
+        let harness = egui_kittest::Harness::new_ui(|ui| render_fps_popover(ui, &data));
+        assert_eq!(harness.query_all_by_label_contains("late on its screen").count(), 4);
+        harness.get_by_label("… and 2 more outputs");
+    }
 
     /// The European broadcast rates must be offered: a show mixed into a
     /// 50 Hz ATEM at 60 judders.

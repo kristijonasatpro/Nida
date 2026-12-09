@@ -180,6 +180,41 @@ impl ApplicationHandler for UIRunner {
         if self.varda.is_none() && self.engine.is_none() {
             return;
         }
+        // An output covers the control window's screen: Esc in a window of
+        // Nida's lying under it takes it off — the operator sees one picture
+        // where the controls were, not which window hears the keys. (An
+        // output's own window, and another output's: see
+        // `take_output_off_screen_by_id`.) A click or another key at that
+        // output puts the hint up again (see the output's window, below).
+        let under_the_cover = self.over_controls.as_ref().is_some_and(|over| {
+            esc_is_for_the_cover(
+                self.main_window_id == Some(window_id),
+                self.panel_windows.is_on(window_id, over.display),
+            )
+        });
+        if under_the_cover && is_esc_press(&event) {
+            // (By where the control window is now: a frame ago is what
+            // `over_controls` knows.)
+            let control = self.window.and_then(Window::current_monitor);
+            let taken = self.with_engine("Esc at an output over the controls", |this| {
+                this.varda.as_mut().and_then(|varda| {
+                    varda.look_by_the_controls_now(control)?;
+                    varda.take_off_output_over_controls(None)
+                })
+            });
+            match taken {
+                Some(Some(name)) => {
+                    log::info!("Output '{name}' taken off the control window's screen (Esc)");
+                    return;
+                }
+                // None covers it any more: the key is the window's own.
+                Some(None) => {}
+                None => {
+                    log::warn!("Esc at an output over the controls went unhandled: the engine was busy");
+                    return;
+                }
+            }
+        }
         // A panel's window of its own: its egui input (the show's shortcuts
         // run in its pass, on its keys). Nida holding the keyboard in either
         // window, for the clicker.
@@ -237,6 +272,13 @@ impl ApplicationHandler for UIRunner {
         } else {
             // An output (or interactive HTML) window: the engine's, so it is
             // borrowed for events that change it — not for every pointer move.
+            // A click or a key at the output over the controls puts its
+            // hint up again; an Esc at any output's window is weighed. Both
+            // by where the control window is at this moment, not a frame
+            // ago (see `look_by_the_controls_now`).
+            let at_the_cover = is_press(&event)
+                && self.over_controls.as_ref().is_some_and(|over| over.window == window_id);
+            let esc = is_esc_press(&event);
             let wanted = matches!(
                 event,
                 WindowEvent::CloseRequested
@@ -244,10 +286,18 @@ impl ApplicationHandler for UIRunner {
                     | WindowEvent::Moved(_)
                     | WindowEvent::Occluded(_)
                     | WindowEvent::KeyboardInput { .. }
-            ) || cfg!(feature = "html");
+            ) || at_the_cover
+                || cfg!(feature = "html");
             if wanted {
+                let control = (esc || at_the_cover).then(|| self.window.and_then(Window::current_monitor));
                 let handled = self.with_engine("an output window's event", |this| {
                     if let Some(varda) = this.varda.as_mut() {
+                        if let Some(control) = control {
+                            let over = varda.look_by_the_controls_now(control);
+                            if let Some(over) = over.filter(|over| !esc && over.window == window_id) {
+                                Self::hint_over_controls(&over);
+                            }
+                        }
                         output_window_event(varda, window_id, event);
                     }
                 });
@@ -358,6 +408,26 @@ impl ApplicationHandler for UIRunner {
             log::info!("Quit: saving workspace and exiting...");
             self.shut_down();
         }
+        // The encoders of outgoing streams ended: one still waiting for its
+        // viewer never learns that Nida has gone, and keeps its port (see
+        // `end_outgoing_streams`). The show is saved by here.
+        let ended = crate::renderer::subprocess::end_outgoing_streams();
+        if ended > 0 {
+            log::info!("Quit: {ended} outgoing stream encoder(s) ended");
+        }
+        // The stream inputs closed before the process ends: a thread still
+        // inside the SRT library as its state is taken apart at exit
+        // brought Nida down on its way out (see `stream::ended_within`).
+        if let Some(varda) = self.varda.as_mut() {
+            varda.stop_stream_inputs();
+        }
+        let left = crate::stream::ended_within(STREAMS_END);
+        if left > 0 {
+            log::warn!(
+                "Quit: {left} stream input(s) still closing after {} s",
+                STREAMS_END.as_secs()
+            );
+        }
         // Blackmagic captures stopped before the process ends — headless
         // too, whose Quit comes here without its shutdown flag.
         crate::decklink::input::shutdown();
@@ -378,8 +448,22 @@ impl ApplicationHandler for UIRunner {
         }
         // The process ends as this returns: the last lines into the log.
         crate::app::log_file::drain(std::time::Duration::from_secs(1));
+        // A stream input that would not close in its time (a host name
+        // being looked up, which nothing breaks off) is still inside its
+        // library: the usual way out takes that library's state apart
+        // under it, and Nida falls. All is saved and written: go without
+        // taking anything apart.
+        if left > 0 {
+            // (Nothing more is waited for here: letting go of the whole
+            // show first could itself wait on what will not end.)
+            // Safety: ends the process at once; nothing runs after it.
+            unsafe { libc::_exit(0) }
+        }
     }
 }
+
+/// How long a quit waits for the stream inputs to have closed.
+const STREAMS_END: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How long a quit waits for the shaders being compiled.
 const COMPILES_END: std::time::Duration = std::time::Duration::from_secs(5);
@@ -400,6 +484,35 @@ fn control_window() -> winit::window::WindowAttributes {
             .with_maximized(true),
         crate::app::app_id::MAIN,
     )
+}
+
+/// Whether an Esc pressed in a window of Nida's is meant for the output put
+/// over the control window's screen: in the control window, which lies
+/// under it, and in a panel's own window on that same screen. A panel's
+/// window on another screen is in sight and in use — its Esc closes its own
+/// menus, and an output put over the control window on purpose stays. (An
+/// output's window, or a web page's: the show decides those.)
+fn esc_is_for_the_cover(control_window: bool, panel_on_that_screen: bool) -> bool {
+    control_window || panel_on_that_screen
+}
+
+/// Whether `event` is Esc going down — pressed, not held: one press takes
+/// one output off, and a key held does not go on to the next.
+fn is_esc_press(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::KeyboardInput { event, .. }
+        if event.state.is_pressed()
+            && !event.repeat
+            && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
+}
+
+/// Whether `event` is a key or a mouse button going down (pressed, not
+/// held).
+fn is_press(event: &WindowEvent) -> bool {
+    match event {
+        WindowEvent::KeyboardInput { event, .. } => event.state.is_pressed() && !event.repeat,
+        WindowEvent::MouseInput { state, .. } => state.is_pressed(),
+        _ => false,
+    }
 }
 
 /// An event on an output window (main thread, engine borrowed).
@@ -426,10 +539,12 @@ fn output_window_event(varda: &mut VardaApp, window_id: WindowId, event: WindowE
         WindowEvent::Occluded(hidden) => {
             varda.occlude_output_window_by_id(window_id, hidden);
         }
-        // Esc on an output takes it off its screen, like leaving a
-        // slideshow: the way out when one lands on the wrong screen.
+        // Esc on an output set to the control window's screen takes it off,
+        // like leaving a slideshow: the way out when one lands there. Set to
+        // a screen of its own it stays (see `take_output_off_screen_by_id`).
         WindowEvent::KeyboardInput { event, .. }
             if event.state.is_pressed()
+                && !event.repeat
                 && event.logical_key
                     == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
         {
@@ -497,6 +612,23 @@ impl UIRunner {
 
 #[cfg(test)]
 mod tests {
+
+    /// Esc is taken for the output over the control window's screen only in
+    /// a window lying under it; and a panel's window lies under it only on
+    /// that very screen, known.
+    #[test]
+    fn esc_is_for_the_cover_only_in_a_window_under_it() {
+        use super::esc_is_for_the_cover;
+        use super::super::panel_windows::same_display;
+        assert!(esc_is_for_the_cover(true, false), "the control window lies under it");
+        assert!(esc_is_for_the_cover(false, true), "a panel's window on that screen too");
+        assert!(!esc_is_for_the_cover(false, false), "any other window keeps its Esc");
+        assert!(same_display(Some(7), Some(7)));
+        assert!(!same_display(Some(3), Some(7)), "a panel's window on another screen");
+        assert!(!same_display(None, Some(7)), "its screen not known: kept");
+        assert!(!same_display(Some(7), None));
+        assert!(!same_display(None, None), "neither known: kept");
+    }
     /// The control window is asked for filling its screen — not as a
     /// full-screen Space, which hides the menu bar and the other windows.
     #[test]

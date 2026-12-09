@@ -101,7 +101,7 @@ make install_sw
 # --- libsrt ---
 echo "==> [5/6] Building libsrt (x86_64)..."
 cd "$BUILDDIR"
-git clone --depth 1 -b v1.5.4 https://github.com/Haivision/srt.git
+git clone --depth 1 -b v1.5.7 https://github.com/Haivision/srt.git
 cd srt
 cmake . \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \

@@ -1998,9 +1998,40 @@ pub enum EngineCommand {
     /// or why there is none. (Started with `NIDA_STILLS_FOLDER` set to a
     /// whole path, Nida saves them there instead: for checks on a Mac nobody
     /// sits at, where macOS would ask about Downloads.)
+    ///
+    /// `quiet`: no notice in the control window when it is saved — for a
+    /// program taking stills of a show someone is running (its file is
+    /// still named in the log, and one that is not saved is still said).
     SaveStill {
         #[serde(default)]
         channel_uuid: Option<String>,
+        #[serde(default)]
+        quiet: bool,
+    },
+    /// Set a Green screen key from its own picture: the screen's colour
+    /// (`screen_color`) and how much dimmer than it the screen gets
+    /// (`shade`), read from the picture the key is GIVEN — what comes before
+    /// it among the layer's effects — a frame or two after the asking.
+    /// `points` — each 0–1 across and down the picture — are a stroke drawn
+    /// over the screen, every one of them screen; with none the whole
+    /// picture is looked at and the screen found in it: the one strong
+    /// colour a good part of it has. A notice says it was done, or why not
+    /// (no screen found; the layer not being drawn). One step to undo.
+    KeyScreenFromPicture {
+        effect_uuid: String,
+        #[serde(default)]
+        points: Vec<[f32; 2]>,
+    },
+    /// Have a Green screen key keep a copy of the picture it is given — its
+    /// screen still in it — for the next `for_ms` milliseconds (3000 at the
+    /// most; 0 ends it now): what the settings window asks, again and again,
+    /// while the screen is to be drawn over or picked, and shows in the
+    /// layer's place meanwhile. The layer itself stays keyed: no output
+    /// changes. It ends by itself. Nothing a show keeps, and no step to
+    /// undo.
+    ViewKeyAsGiven {
+        effect_uuid: String,
+        for_ms: u32,
     },
 
     // ── Presets ────────────────────────────────────────────────

@@ -1784,6 +1784,39 @@ pub(crate) fn offline_message(name: &str, why: &anyhow::Error) -> String {
     format!("“{name}” is offline, kept in the show: {why}")
 }
 
+/// A layer saved as SRT or RTMP whose address is plainly another kind — a
+/// camera's `rtsp://` one added from the RTMP tab (KJ's show of 9 Dec
+/// 2026) — as the address input it is: it comes back so, and is saved so.
+/// None for every other source.
+fn read_by_its_address(source: &SourceConfig) -> Option<SourceConfig> {
+    use crate::stream::{protocol_for, RtmpMode, SrtMode, StreamProtocol};
+    let (url, scaling_mode, asked) = match source {
+        SourceConfig::Srt {
+            url, scaling_mode, ..
+        } => (
+            url,
+            scaling_mode,
+            StreamProtocol::Srt {
+                mode: SrtMode::Caller,
+            },
+        ),
+        SourceConfig::Rtmp {
+            url, scaling_mode, ..
+        } => (
+            url,
+            scaling_mode,
+            StreamProtocol::Rtmp {
+                mode: RtmpMode::Pull,
+            },
+        ),
+        _ => return None,
+    };
+    (protocol_for(url, asked) == StreamProtocol::Hls).then(|| SourceConfig::Hls {
+        url: url.clone(),
+        scaling_mode: *scaling_mode,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn restore_deck(
     config: &DeckConfig,
@@ -1798,7 +1831,8 @@ pub(crate) fn restore_deck(
     render_width: u32,
     render_height: u32,
 ) -> Result<Deck> {
-    let mut deck = match &config.source {
+    let by_address = read_by_its_address(&config.source);
+    let mut deck = match by_address.as_ref().unwrap_or(&config.source) {
         SourceConfig::Shader {
             path,
             params,
@@ -2695,6 +2729,47 @@ pub(crate) fn label_now(label: &str) -> String {
 mod tests {
     use super::*;
     use crate::renderer::GpuContext;
+
+    /// KJ's show of 9 Dec 2026 could be saved with his camera's `rtsp://`
+    /// address as an RTMP layer set to Listen. Such a layer comes back as
+    /// the address input it is; every layer of its own kind as it was.
+    #[test]
+    fn a_saved_layer_of_another_kinds_address_is_read_by_its_address() {
+        let fit = crate::deck::ScalingMode::default();
+        let rtmp = |url: &str, mode: &str| SourceConfig::Rtmp {
+            url: url.into(),
+            mode: mode.into(),
+            scaling_mode: fit,
+        };
+        let srt = |url: &str, mode: &str| SourceConfig::Srt {
+            url: url.into(),
+            mode: mode.into(),
+            scaling_mode: fit,
+        };
+        let by_address = |source: &SourceConfig| match read_by_its_address(source) {
+            Some(SourceConfig::Hls { url, .. }) => Some(url),
+            Some(other) => panic!("{other:?}"),
+            None => None,
+        };
+        let camera = "rtsp://10.98.32.1/live_stream";
+        assert_eq!(by_address(&rtmp(camera, "listen")), Some(camera.to_string()));
+        assert_eq!(by_address(&srt(camera, "caller")), Some(camera.to_string()));
+        assert_eq!(
+            by_address(&srt("https://x/a.m3u8", "caller")),
+            Some("https://x/a.m3u8".to_string())
+        );
+        // Its own kind, and every other source: as saved.
+        assert_eq!(by_address(&rtmp("rtmp://0.0.0.0:1935/live/stream", "listen")), None);
+        assert_eq!(by_address(&srt("srt://10.98.32.1:9091", "caller")), None);
+        assert_eq!(by_address(&srt("10.98.32.1:9091", "listener")), None);
+        assert_eq!(
+            by_address(&SourceConfig::Hls {
+                url: "srt://cam:9091?mode=listener".into(),
+                scaling_mode: fit,
+            }),
+            None
+        );
+    }
     use std::collections::HashMap;
 
     /// A depth sensor is found by its name whichever prefix its layer's
@@ -3012,6 +3087,7 @@ mod tests {
         let colour = crate::engine::value::camera::CameraColour {
             range: crate::engine::value::camera::CameraRange::Full,
             matrix: crate::engine::value::camera::CameraMatrix::Bt709,
+            ten_bit: true,
         };
         deck.camera_colour = colour;
         deck.camera_profile = crate::engine::value::camera::CameraProfile::BlackmagicFilmGen5;

@@ -26,6 +26,7 @@ mod outputs;
 pub(crate) mod render;
 mod render_hint;
 mod screen_copies;
+mod screen_key;
 pub use render_hint::RenderHint;
 pub mod shows;
 pub use render::{DeckFile, DeckLoadResult, DeckLoadToken};
@@ -57,6 +58,133 @@ pub(crate) fn clamp_resolution_to_gpu(width: u32, height: u32, max_dim: u32) -> 
 
 /// What is said when an output's window is asked to close (see
 /// `VardaApp::keep_output_window_by_id`).
+/// Whether Esc on an output's window takes the output off its screen: only
+/// when the screen it is set to is the control window's, both known.
+fn esc_takes_off<S: PartialEq>(set_to: Option<&S>, control_screen: Option<&S>) -> bool {
+    match (set_to, control_screen) {
+        (Some(its), Some(control)) => its == control,
+        _ => false,
+    }
+}
+
+/// An output whose window covers the control window's screen (see
+/// `VardaApp::mind_outputs_over_controls`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverControls {
+    /// The output's window.
+    pub window: winit::window::WindowId,
+    /// The screen, as a `CGDirectDisplayID`, where that is known.
+    pub display: Option<u32>,
+    /// The output's name.
+    pub name: String,
+}
+
+/// How an output's window stands to the control window's screen at a look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stands {
+    /// It covers that very screen.
+    Over,
+    /// It covers another, or waits for a screen that is not connected.
+    Apart,
+    /// Not to be told: a screen of the two is not known just now.
+    Unknown,
+}
+
+/// Which outputs were PUT on the control window's screen — that screen
+/// chosen for them, by the operator or by the show opened — and which only
+/// came to share a screen with it.
+///
+/// The control window comes to an output's screen by itself: the operator's
+/// own screen drops out and macOS moves its windows to one that is left —
+/// the LED wall's, as likely as not, under the wall's picture. That output
+/// was not put over the controls. Nothing is written over it, and an Esc in
+/// the control window — pressed at a screen gone dark — does not take a
+/// show's wall off air.
+///
+/// So an output is judged once, at the first look after its screen was
+/// chosen: over the control window's screen then, or not — and not at all
+/// later than [`PutOverControls::JUDGED_WITHIN`] of the choosing: what the
+/// screens do after that is not the choosing. One that was, and is seen
+/// apart from it later, is over it no more — the control window coming
+/// back by itself puts no output anywhere. A window made again, or put on
+/// its screen as that connects, keeps what it was judged.
+#[derive(Debug, Default)]
+pub(crate) struct PutOverControls {
+    /// By output: whether it was put there (`None`: not looked at since its
+    /// screen was chosen), and when its screen was chosen.
+    judged: std::collections::HashMap<String, (Option<bool>, std::time::Instant)>,
+}
+
+impl PutOverControls {
+    /// How long after its screen was chosen an output can be found put over
+    /// the control window's: time for its window to be made and to cover.
+    pub(crate) const JUDGED_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// A screen was chosen for output `uuid` (a command): judged afresh —
+    /// at once when the screen chosen is known not to be the control
+    /// window's (`elsewhere`): whatever the screens do before the next look,
+    /// it was not put over the controls.
+    pub(crate) fn chosen(&mut self, uuid: &str, now: std::time::Instant, elsewhere: bool) {
+        self.judged
+            .insert(uuid.to_string(), (elsewhere.then_some(false), now));
+    }
+
+    /// Output `uuid` is made a plain window, or removed: nothing is kept
+    /// of it. (Only then — not when it is missing from the outputs at some
+    /// look: one judged not put there, lost and found again while the
+    /// control window lies on its screen, would be judged put there.)
+    pub(crate) fn forget(&mut self, uuid: &str) {
+        self.judged.remove(uuid);
+    }
+
+    /// A look at output `uuid`, each frame: whether it lies over the control
+    /// window's screen, put there.
+    pub(crate) fn look(&mut self, uuid: &str, stands: Stands, now: std::time::Instant) -> bool {
+        if !self.judged.contains_key(uuid) {
+            // (A show's output, seen for the first time: its screen was
+            // chosen in the show.)
+            self.chosen(uuid, now, false);
+        }
+        if let Some((put, chosen_at)) = self.judged.get_mut(uuid) {
+            let in_time = now.saturating_duration_since(*chosen_at) <= Self::JUDGED_WITHIN;
+            match (*put, stands) {
+                (None, Stands::Over) => *put = Some(in_time),
+                (None | Some(true), Stands::Apart) => *put = Some(false),
+                _ => {}
+            }
+        }
+        self.is_over(uuid, stands)
+    }
+
+    /// As [`Self::look`] last judged, nothing changed.
+    pub(crate) fn is_over(&self, uuid: &str, stands: Stands) -> bool {
+        stands == Stands::Over && self.judged.get(uuid).is_some_and(|(put, _)| *put == Some(true))
+    }
+}
+
+/// What is written over an output that covers the control window's screen:
+/// what it is, and the way out. Two lines; a long name is cut short, so the
+/// first line stays on the screen.
+pub fn over_controls_hint(name: &str) -> (String, String) {
+    const LONGEST: usize = 24;
+    let name: String = if name.chars().count() > LONGEST {
+        name.chars().take(LONGEST - 1).chain(std::iter::once('…')).collect()
+    } else {
+        name.to_string()
+    };
+    (
+        format!("Output '{name}' is covering Nida's controls"),
+        "Press Esc to take it off this screen".to_string(),
+    )
+}
+
+fn esc_left_output_notice(name: &str) -> String {
+    format!(
+        "Esc: output '{name}' stays on its screen — it was not put over the control window. \
+         Take it off in the Switcher."
+    )
+}
+
 fn kept_output_notice(name: &str) -> String {
     format!(
         "Output '{name}' is kept: its window's close button does not take an output away. \
@@ -310,6 +438,10 @@ pub(crate) struct OutputSubsystem {
     keep_awake: keep_awake::KeepAwake,
     /// The screen the control window is on, by monitor name.
     control_screen: Option<String>,
+    /// The screen itself (see `note_control_window`).
+    control_monitor: Option<winit::monitor::MonitorHandle>,
+    /// Which outputs were put on that screen (see [`PutOverControls`]).
+    put_over_controls: PutOverControls,
     /// When output screens' refresh rates are next checked against the show's.
     rate_check_at: Option<std::time::Instant>,
     /// (output, screen millihertz, show fps) already warned about.
@@ -801,6 +933,9 @@ pub struct VardaApp {
     /// The camera button's pictures on their way to their files (see
     /// `crate::still`).
     stills: crate::still::Stills,
+    /// The Green screen keys whose screen is being read from their picture
+    /// (see `screen_key`), by their effect's UUID.
+    screens_asked: Vec<screen_key::ScreenAsked>,
     /// Stills asked for whose picture is not yet copied — the channel whose
     /// it is (none: Main's) and the asking: copied once the next frame is
     /// drawn (`begin_stills`).
@@ -813,6 +948,9 @@ pub struct VardaApp {
     /// Moves on each time another show replaces the mixer: what was asked
     /// of the one before is not put into this one.
     show_generation: u64,
+    /// Moves on each time a show is opened by name — Open, New: the show
+    /// to come back to, were it the one open already (see `shows_named`).
+    shows_named: u64,
     /// A Save As on its way: the show moves once its copy has landed.
     saving_as: Option<shows::SavingAs>,
     /// Presets whose files are on their way, by the writer's number (see
@@ -1200,6 +1338,8 @@ impl VardaApp {
                 bus_taps: bus_tap::BusTaps::default(),
                 keep_awake: keep_awake::KeepAwake::default(),
                 control_screen: None,
+                control_monitor: None,
+                put_over_controls: PutOverControls::default(),
                 rate_check_at: None,
                 rate_warned: std::collections::HashSet::new(),
                 reopened: std::collections::HashMap::new(),
@@ -1293,10 +1433,12 @@ impl VardaApp {
             rundown_day_was: None,
             show_writer: crate::persistence::writer::ShowWriter::default(),
             stills: crate::still::Stills::default(),
+            screens_asked: Vec::new(),
             stills_asked: Vec::new(),
             stills_into: stills::folder_named(std::env::var_os("NIDA_STILLS_FOLDER")),
             media_adds: media_adds::MediaAdds::default(),
             show_generation: 0,
+            shows_named: 0,
             saving_as: None,
             presets_on_way: Vec::new(),
             render_width: DEFAULT_RENDER_WIDTH,
@@ -1883,6 +2025,7 @@ impl VardaApp {
     pub fn update_notifications(&mut self) {
         self.report_saves();
         self.report_stills();
+        self.take_screens_read();
         self.session.notifications.update();
     }
 
@@ -1920,19 +2063,175 @@ impl VardaApp {
     }
 
     /// Resize an output window by its winit `WindowId`.
-    /// Take the output in `window_id` off its screen, back to an ordinary
-    /// window — what Esc on an output does, so one sent to the wrong screen
-    /// (the control screen above all) can always be got out of. Returns its
-    /// name if it was on a screen.
+    /// Esc at an output's window `window_id`: the output put over the
+    /// control window's screen is taken off it, back to an ordinary window
+    /// — so one sent there, over the control window, can always be got out
+    /// of. Returns its name if one was taken off.
+    ///
+    /// That output and no other (see [`PutOverControls`]): whichever
+    /// output's window heard the key — the one clicked last does, and the
+    /// operator sees one picture where the controls were, not which window
+    /// that is (a show's test, 2026-12-02: three Escs went to the wall's
+    /// and the prompter's windows, each answered by a notice under the
+    /// picture).
+    ///
+    /// An output on a screen of its own stays on it, and says so when none
+    /// is over the controls: the control window is in sight, and the
+    /// Switcher takes it off. So does one the control window has come to
+    /// share a screen with — the operator's screen dropped out and macOS
+    /// moved the control window under a show's wall: an Esc pressed at the
+    /// screen gone dark leaves the wall on air. And one waiting for a screen
+    /// that dropped out: an ordinary window, covering nothing, and an Esc
+    /// there would take away the screen it is to go back to. (The key need
+    /// not have been meant for an output at all — macOS makes an output's
+    /// window the key window as it covers a screen, and Nida makes every
+    /// output's window again when a screen drops out for a moment: an Esc
+    /// pressed at the control window some minutes after one did took a
+    /// show's LED wall and its prompter off their screens, the wall dark
+    /// till it was sent back — a show day, 2026-12-02.)
+    ///
+    /// An output set to another screen and found lying off it — macOS left
+    /// it elsewhere as screens came back, on the control window's screen as
+    /// likely as not — is sent back to its own by the same key, the screen
+    /// it is set to kept (it is put back by itself within a second or two
+    /// as well: see `put_back_strayed_outputs`).
     pub fn take_output_off_screen_by_id(
         &mut self,
         window_id: winit::window::WindowId,
     ) -> Option<String> {
-        let idx = self.output.outputs.iter().position(|o| {
-            matches!(o, UnifiedOutput::Window(w)
-                if w.window.id() == window_id
-                    && matches!(w.configured_target(), crate::renderer::context::OutputTarget::Display { .. }))
-        })?;
+        let idx = self
+            .output
+            .outputs
+            .iter()
+            .position(|o| matches!(o, UnifiedOutput::Window(w) if w.window.id() == window_id))?;
+        let name = self.output.outputs[idx].name().to_string();
+        let (set_to_a_screen, strayed) = match &self.output.outputs[idx] {
+            UnifiedOutput::Window(w) => (
+                matches!(w.configured_target(), crate::renderer::context::OutputTarget::Display { .. }),
+                w.awaiting_display.is_none() && w.off_its_screen() == Some(true),
+            ),
+            UnifiedOutput::Headless(_) => (false, false),
+        };
+        // Lying somewhere it is not set to — on the control window's
+        // screen, it may be, where this Esc was pressed to be rid of it:
+        // sent back to its own, the screen it is set to kept.
+        if strayed {
+            if let UnifiedOutput::Window(w) = &self.output.outputs[idx] {
+                w.cover_its_screen_again();
+            }
+            log::info!("Output '{name}' sent back to its screen (Esc)");
+            self.session
+                .notifications
+                .info(format!("Esc: output '{name}' sent back to its screen"));
+            return None;
+        }
+        if let Some(taken) = self.take_off_output_over_controls(Some(idx)) {
+            return Some(taken);
+        }
+        if set_to_a_screen {
+            self.session.notifications.warn_unless_up(esc_left_output_notice(&name));
+        }
+        None
+    }
+
+    /// How each output that is set to a screen stands to the control
+    /// window's: `(index, uuid, how, whether it covers its screen now)`. A
+    /// plain window is not among them. Main thread: a window is asked where
+    /// it lies — `afresh`, or as it said a moment ago.
+    fn outputs_by_the_controls(&mut self, afresh: bool) -> Vec<(usize, String, Stands, bool)> {
+        let control = self.output.control_monitor.clone();
+        self.output
+            .outputs
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(idx, o)| {
+                let UnifiedOutput::Window(w) = o else {
+                    return None;
+                };
+                let covering = matches!(w.target, crate::renderer::context::OutputTarget::Display { .. });
+                let same = match (&w.awaiting_display, w.covered_monitor.as_ref(), control.as_ref()) {
+                    // Its screen is not connected: the control window is
+                    // not on it.
+                    (Some(awaited), _, Some(_)) if awaited.was_missing => Some(false),
+                    (Some(_), _, _) => None,
+                    (None, Some(its), Some(control)) if covering => {
+                        Some(esc_takes_off(Some(its), Some(control)))
+                    }
+                    (None, _, _) if covering => None,
+                    (None, _, _) => return None,
+                };
+                let stands = match same {
+                    Some(false) => Stands::Apart,
+                    // Set to that screen and not seen lying on it (not yet,
+                    // or strayed — see `Strayed`): it covers no controls.
+                    Some(true) if cfg!(target_os = "macos") && w.off_its_screen_lately(afresh) != Some(false) => {
+                        Stands::Unknown
+                    }
+                    Some(true) => Stands::Over,
+                    None => Stands::Unknown,
+                };
+                Some((idx, w.uuid.clone(), stands, covering && w.awaiting_display.is_none()))
+            })
+            .collect()
+    }
+
+    /// The pointer left in sight over an output put over the control
+    /// window's screen (see [`PutOverControls`]) and hidden over every
+    /// other, and which output that is — the first, if there are two.
+    /// Called by the runner every frame, on the main thread, after
+    /// `note_control_window`: the control window moves between screens, and
+    /// outputs are set to the one it is on.
+    pub fn mind_outputs_over_controls(&mut self) -> Option<OverControls> {
+        self.look_at_outputs_by_the_controls(false)
+    }
+
+    fn look_at_outputs_by_the_controls(&mut self, afresh: bool) -> Option<OverControls> {
+        let now = std::time::Instant::now();
+        let mut over_controls = None;
+        for (idx, uuid, stands, covering) in self.outputs_by_the_controls(afresh) {
+            let over = self.output.put_over_controls.look(&uuid, stands, now);
+            let UnifiedOutput::Window(w) = &mut self.output.outputs[idx] else {
+                continue;
+            };
+            if covering {
+                w.show_pointer(over);
+            }
+            if over && over_controls.is_none() {
+                over_controls = Some(OverControls {
+                    window: w.window.id(),
+                    display: w.covered_monitor.as_ref().and_then(screens::display_of),
+                    name: w.name.clone(),
+                });
+            }
+        }
+        over_controls
+    }
+
+    /// The control window is on `monitor` at this moment, and the outputs
+    /// are looked at by it: before an Esc is weighed, or the hint put up
+    /// again (main thread). The frame's look is a frame old, and the control
+    /// window may have left an output's screen since — or come to one.
+    pub fn look_by_the_controls_now(
+        &mut self,
+        monitor: Option<winit::monitor::MonitorHandle>,
+    ) -> Option<OverControls> {
+        self.note_control_window(monitor);
+        self.look_at_outputs_by_the_controls(true)
+    }
+
+    /// Take the output put over the control window's screen off it — Esc
+    /// in a window of Nida's under it, or at an output's (see
+    /// `take_output_off_screen_by_id`). `first`: the output whose window
+    /// heard the key, taken if it is one of two. Its name; none where none
+    /// is.
+    pub fn take_off_output_over_controls(&mut self, first: Option<usize>) -> Option<String> {
+        let over: Vec<usize> = self
+            .outputs_by_the_controls(false)
+            .into_iter()
+            .filter(|(_, uuid, stands, _)| self.output.put_over_controls.is_over(uuid, *stands))
+            .map(|(idx, ..)| idx)
+            .collect();
+        let idx = first.filter(|idx| over.contains(idx)).or_else(|| over.first().copied())?;
         let name = self.output.outputs[idx].name().to_string();
         let _ = self.cmd_set_output_target(idx, crate::renderer::context::OutputTarget::Windowed);
         self.session.notifications.info(format!(
@@ -1941,9 +2240,29 @@ impl VardaApp {
         Some(name)
     }
 
+    /// The screen named `monitor` is chosen for output `uuid` — by a
+    /// command, for an output there or one about to be made: whether that
+    /// puts it over the control window's screen is judged afresh, and at
+    /// once when the screen is known to be another (see
+    /// `PutOverControls::chosen`). Every command that chooses a screen says
+    /// so here.
+    pub(crate) fn screen_chosen_for(&mut self, uuid: &str, monitor: &str) {
+        let elsewhere = match (
+            monitors::find(&self.output.cached_monitors, monitor),
+            self.output.control_monitor.as_ref(),
+        ) {
+            (Some((_, chosen)), Some(control)) => chosen != control,
+            _ => false,
+        };
+        self.output
+            .put_over_controls
+            .chosen(uuid, std::time::Instant::now(), elsewhere);
+    }
+
     /// Record which screen the control window is on, so the screen pickers
     /// can mark it. Called by the runner every frame.
     pub fn note_control_window(&mut self, monitor: Option<winit::monitor::MonitorHandle>) {
+        self.output.control_monitor.clone_from(&monitor);
         self.output.control_screen = monitor.and_then(|m| {
             self.output
                 .cached_monitors
@@ -2503,6 +2822,89 @@ mod pacing_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Esc on an output's window takes the output off its screen only when
+    /// the screen it is set to is the control window's — the way out from
+    /// under an output that covers the controls. Set to a screen of its own
+    /// it stays: a show's wall was taken dark by an Esc pressed at the
+    /// control window while an output's window, made again, held the
+    /// keyboard. Nor is it taken off where either screen is not known — an
+    /// output waiting for its screen, the screens coming and going.
+    #[test]
+    fn esc_takes_an_output_off_only_from_over_the_control_window() {
+        use super::esc_takes_off;
+        use super::{PutOverControls, Stands};
+        let (wall, desk) = (3_u32, 1_u32);
+        assert!(!esc_takes_off(Some(&wall), Some(&desk)), "on a screen of its own: it stays");
+        assert!(esc_takes_off(Some(&desk), Some(&desk)), "over the control window: taken off");
+        assert!(!esc_takes_off(None, Some(&desk)), "its screen not there: it waits, and stays set");
+        assert!(!esc_takes_off(Some(&wall), None), "the control window's not known");
+        assert!(!esc_takes_off::<u32>(None, None));
+        // Put over the controls, or only come to share a screen with them.
+        let mut put = PutOverControls::default();
+        let t0 = std::time::Instant::now();
+        let at = |secs: f64| t0 + std::time::Duration::from_secs_f64(secs);
+        // A show's wall, on a screen of its own from the first look.
+        assert!(!put.look("wall", Stands::Unknown, at(0.0)), "nothing told yet");
+        assert!(!put.look("wall", Stands::Apart, at(0.1)));
+        // The operator's screen drops out: macOS moves the control window
+        // onto the wall's screen. The wall was not put over the controls.
+        assert!(!put.look("wall", Stands::Over, at(60.0)), "the control window came to it: not over the controls");
+        assert!(!put.is_over("wall", Stands::Over), "so no Esc takes it off");
+        // Its window made again meanwhile (nothing told for a frame): still not.
+        assert!(!put.look("wall", Stands::Unknown, at(60.5)));
+        assert!(!put.look("wall", Stands::Over, at(61.0)));
+        // An output whose screen is chosen, and is the control window's.
+        put.chosen("pgm", at(100.0), false);
+        assert!(!put.look("pgm", Stands::Unknown, at(100.0)), "not before both screens are known");
+        assert!(put.look("pgm", Stands::Over, at(100.3)), "put over the controls");
+        assert!(put.is_over("pgm", Stands::Over));
+        assert!(!put.look("pgm", Stands::Unknown, at(200.0)));
+        assert!(put.look("pgm", Stands::Over, at(200.1)), "a frame untold changes nothing, however late");
+        // The control window is moved away, and comes back by itself.
+        assert!(!put.look("pgm", Stands::Apart, at(300.0)));
+        assert!(!put.look("pgm", Stands::Over, at(301.0)), "it came back: the output was not put there again");
+        // Chosen again: judged afresh.
+        put.chosen("pgm", at(400.0), false);
+        assert!(put.look("pgm", Stands::Over, at(400.2)));
+        // The wall's screen chosen again while the control window lies on it.
+        put.chosen("wall", at(500.0), false);
+        assert!(put.look("wall", Stands::Over, at(500.1)), "chosen there by the operator now");
+        // An output seen for the first time already over the controls (a
+        // show opened on one screen): put there by the show.
+        assert!(put.look("solo", Stands::Over, at(600.0)));
+        // One waiting for a screen that is not connected is apart.
+        put.chosen("late", at(700.0), false);
+        assert!(!put.look("late", Stands::Apart, at(700.0)));
+        assert!(!put.look("late", Stands::Over, at(700.5)), "its screen connected under the control window: not put there");
+        // One whose screen was chosen, not seen on it for a while (its
+        // window astray, the control window's screen not known): what it is
+        // found over later, it was not put over.
+        put.chosen("slow", at(800.0), false);
+        assert!(!put.look("slow", Stands::Unknown, at(800.5)));
+        assert!(!put.look("slow", Stands::Over, at(803.0)), "too late to be the choosing");
+        // A screen chosen that is not the control window's — which drops
+        // out before the next look, the control window moved onto the
+        // screen chosen: not put over the controls.
+        put.chosen("side", at(900.0), true);
+        assert!(!put.look("side", Stands::Over, at(900.01)), "chosen elsewhere: judged at the choosing");
+        // One made a plain window, or removed, is forgotten.
+        assert!(put.is_over("pgm", Stands::Over));
+        put.forget("pgm");
+        assert!(!put.is_over("pgm", Stands::Over));
+
+        let (what, way_out) = super::over_controls_hint("PGM");
+        assert_eq!(what, "Output 'PGM' is covering Nida's controls");
+        assert!(way_out.contains("Esc"), "the way out is said: {way_out}");
+        let (long, _) = super::over_controls_hint("The main picture of the second hall's wall");
+        // (65 letters: what a hint's band is made wide enough for — see
+        // `screens::tests::a_hints_band_lies_within_its_screen`.)
+        assert!(long.chars().count() <= 65, "a long name is cut, the line kept on the screen: {long}");
+        assert!(long.contains('…'));
+        let said = super::esc_left_output_notice("LED");
+        assert!(said.contains("'LED' stays on its screen") && said.contains("Switcher"), "{said}");
+        assert!(!said.contains("  "), "one space between its sentences: {said}");
+    }
+
     use super::*;
     use clap::Parser;
 

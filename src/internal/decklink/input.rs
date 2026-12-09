@@ -151,6 +151,9 @@ pub fn generation() -> u64 {
 pub enum Pixels {
     /// 8-bit 4:2:2 YUV, '2vuy': U Y V Y.
     Uyvy,
+    /// 10-bit 4:2:2 YUV, 'v210': three samples to a 32-bit word, six
+    /// pixels to sixteen bytes, rows padded to 48 pixels.
+    V210,
     /// 8-bit RGB, B G R A.
     Bgra,
 }
@@ -223,8 +226,11 @@ impl Capture {
     ///
     /// The device has gone, has no such format, or would not start (another
     /// app taking pictures from it).
-    pub fn open(arrival: u64, code: u32, taker: Box<dyn Taker>) -> Result<Self, String> {
-        sdk::Capture::open(arrival, code, taker).map(|inner| Self { inner })
+    ///
+    /// `deep`: YUV taken in at ten bits ([`Pixels::V210`]) where the device
+    /// gives it at this format; eight ([`Pixels::Uyvy`]) where it does not.
+    pub fn open(arrival: u64, code: u32, deep: bool, taker: Box<dyn Taker>) -> Result<Self, String> {
+        sdk::Capture::open(arrival, code, deep, taker).map(|inner| Self { inner })
     }
 
     /// Whether its device is still connected, and taking pictures in at
@@ -300,6 +306,7 @@ mod sdk {
         fn nida_dl_capture_open(
             id: u64,
             mode: u32,
+            deep: i32,
             ctx: *mut c_void,
             video: VideoFn,
             audio: AudioFn,
@@ -327,6 +334,7 @@ mod sdk {
     }
 
     const UYVY: u32 = u32::from_be_bytes(*b"2vuy");
+    const V210: u32 = u32::from_be_bytes(*b"v210");
     const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
     #[allow(clippy::cast_precision_loss)]
@@ -431,6 +439,7 @@ mod sdk {
             height,
             pixels: match pixel_format {
                 UYVY => Some(Pixels::Uyvy),
+                V210 => Some(Pixels::V210),
                 BGRA => Some(Pixels::Bgra),
                 _ => None,
             },
@@ -472,7 +481,12 @@ mod sdk {
     unsafe impl Send for Capture {}
 
     impl Capture {
-        pub(super) fn open(arrival: u64, code: u32, taker: Box<dyn Taker>) -> Result<Self, String> {
+        pub(super) fn open(
+            arrival: u64,
+            code: u32,
+            deep: bool,
+            taker: Box<dyn Taker>,
+        ) -> Result<Self, String> {
             let taker = Box::into_raw(Box::new(taker));
             let mut err = [0 as c_char; 256];
             // SAFETY: `taker` lives till the capture is closed (`Drop`), or
@@ -481,6 +495,7 @@ mod sdk {
                 nida_dl_capture_open(
                     arrival,
                     code,
+                    i32::from(deep),
                     taker.cast(),
                     on_video,
                     on_audio,
@@ -549,6 +564,7 @@ mod sdk {
         pub(super) fn open(
             _arrival: u64,
             _code: u32,
+            _deep: bool,
             _taker: Box<dyn Taker>,
         ) -> Result<Self, String> {
             Err("Blackmagic inputs are taken on a Mac".into())

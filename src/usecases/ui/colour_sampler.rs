@@ -84,6 +84,35 @@ fn finish(srgb: Option<[f32; 3]>) {
     }
 }
 
+/// One test at a time with the pick, which is one for the whole app.
+#[cfg(test)]
+pub(crate) static TEST_PICK: Mutex<()> = Mutex::new(());
+
+/// As a pick for `field` under way, without showing the sampler. Hold
+/// [`TEST_PICK`] round it and what ends it.
+#[cfg(test)]
+pub(crate) fn picking_for_test(field: egui::Id) {
+    if let Ok(mut pick) = PICK.lock() {
+        *pick = Some(Pick {
+            field,
+            stage: Stage::Picking,
+        });
+    }
+}
+
+/// As a pick for `field` that the sampler closed with `srgb`, without
+/// showing the sampler. Hold [`TEST_PICK`] round it and its `take`.
+#[cfg(test)]
+pub(crate) fn picked_for_test(field: egui::Id, srgb: [f32; 3]) {
+    if let Ok(mut pick) = PICK.lock() {
+        *pick = Some(Pick {
+            field,
+            stage: Stage::Picking,
+        });
+    }
+    finish(Some(srgb));
+}
+
 /// The screen shows sRGB; colours in Nida are linear light.
 fn linear_from_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
@@ -186,6 +215,7 @@ mod tests {
 
     #[test]
     fn a_picked_colour_goes_to_its_field_once_in_linear_light_and_esc_picks_none() {
+        let _alone = TEST_PICK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let field = egui::Id::new("test colour field");
         let other = egui::Id::new("another field");
         start_picking_for(field);

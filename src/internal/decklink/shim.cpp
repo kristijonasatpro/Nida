@@ -354,7 +354,28 @@ public:
     // Its settings — the connection video comes in on; null if it has none.
     IDeckLinkConfiguration* config_ = nullptr;
     uint64_t id_;
+    // Ten-bit YUV ('v210') asked for, and the device gives it at the format
+    // opened: taken so, and again so when the format coming in changes.
+    bool deep_ = false;
+    // Ten bits were on offer and the device refused them all the same (on
+    // the connection it is on): eight for as long as this capture is open.
+    bool refused_ = false;
     BMDPixelFormat pixel_format_ = bmdFormat8BitYUV;
+
+    // YUV as it is taken in at `mode`: ten bits when asked for and on
+    // offer there, else eight.
+    BMDPixelFormat yuv_at(BMDDisplayMode mode) const {
+        if (deep_ && !refused_) {
+            bool supported = false;
+            if (input_->DoesSupportVideoMode(bmdVideoConnectionUnspecified, mode, bmdFormat10BitYUV,
+                                             bmdNoVideoInputConversion, bmdSupportedVideoModeDefault, nullptr,
+                                             &supported) == S_OK &&
+                supported) {
+                return bmdFormat10BitYUV;
+            }
+        }
+        return bmdFormat8BitYUV;
+    }
     std::atomic<uint32_t> colorspace_{0};
     std::atomic<int32_t> progressive_{1};
     std::atomic<int64_t> frame_duration_{0};
@@ -400,8 +421,8 @@ public:
             return S_OK;
         }
         // RGB comes in as BGRA when the device can give it so; else, and for
-        // YUV, as 8-bit YUV.
-        BMDPixelFormat format = bmdFormat8BitYUV;
+        // YUV, as YUV — of ten bits when asked for (see `yuv_at`), else eight.
+        BMDPixelFormat format = yuv_at(mode->GetDisplayMode());
         if ((flags & bmdDetectedVideoInputRGB444) != 0) {
             bool supported = false;
             if (input_->DoesSupportVideoMode(bmdVideoConnectionUnspecified, mode->GetDisplayMode(),
@@ -424,6 +445,13 @@ public:
                                                  bmdVideoInputEnableFormatDetection) == S_OK &&
                         input_->FlushStreams() == S_OK && input_->StartStreams() == S_OK;
         if (!ok) {
+            // (Ten bits that would not start at this format: it is opened
+            // afresh AT this format — not the one it was opened at — where
+            // the open falls back to eight if they are refused there too.
+            // No second try here, in whatever state the first left it.)
+            if (format == bmdFormat10BitYUV) {
+                detected_ = mode->GetDisplayMode();
+            }
             failed_ = true;
             return S_OK;
         }
@@ -844,8 +872,8 @@ int32_t nida_dl_input_modes(uint64_t id, nida_dl_in_mode* modes, int32_t max) {
 // display mode `mode` — following the format that comes in, when the device
 // can tell it — calling `video` and `audio` with what comes, on the API's
 // thread, with `ctx`. Null on failure, why in `err`.
-void* nida_dl_capture_open(uint64_t id, uint32_t mode, void* ctx, nida_dl_video_fn video, nida_dl_audio_fn audio,
-                           char* err, int32_t errlen) {
+void* nida_dl_capture_open(uint64_t id, uint32_t mode, int32_t deep, void* ctx, nida_dl_video_fn video,
+                           nida_dl_audio_fn audio, char* err, int32_t errlen) {
     auto fail = [&](const char* why) -> void* {
         if (errlen > 0) {
             std::strncpy(err, why, static_cast<size_t>(errlen) - 1);
@@ -880,9 +908,23 @@ void* nida_dl_capture_open(uint64_t id, uint32_t mode, void* ctx, nida_dl_video_
     auto* capture = new Capture(device, input, id, ctx, video, audio);
     capture->take_mode(display);
     display->Release();
+    // (Ten bits where asked for and on offer; eight as ever otherwise.)
+    capture->deep_ = deep != 0;
+    capture->pixel_format_ = capture->yuv_at(mode);
     const BMDVideoInputFlags flags = detects ? bmdVideoInputEnableFormatDetection : bmdVideoInputFlagDefault;
-    if (input->SetCallback(capture) != S_OK ||
-        input->EnableVideoInput(mode, bmdFormat8BitYUV, flags) != S_OK) {
+    bool enabled = input->SetCallback(capture) == S_OK;
+    if (enabled) {
+        enabled = input->EnableVideoInput(mode, capture->pixel_format_, flags) == S_OK;
+        if (!enabled && capture->pixel_format_ == bmdFormat10BitYUV) {
+            // Ten bits on offer, and refused all the same (on the
+            // connection it is on): eight, as it would have been opened
+            // without the asking — for as long as this capture is open.
+            capture->refused_ = true;
+            capture->pixel_format_ = bmdFormat8BitYUV;
+            enabled = input->EnableVideoInput(mode, bmdFormat8BitYUV, flags) == S_OK;
+        }
+    }
+    if (!enabled) {
         input->SetCallback(nullptr);
         capture->close();
         capture->Release();

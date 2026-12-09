@@ -124,6 +124,13 @@ pub struct PacingSnapshot {
     /// late, or, where frames come evenly but too few, how many the show
     /// fell short of its rate by; the greater of the two.
     pub late_frames: u32,
+    /// Frames that came up late on an output's screen in the last five
+    /// seconds, on the output with the most
+    /// (`outputs[].on_screen.held_frames`). The show's own frames can all be
+    /// on time (`fps` at its rate, `late_frames` 0) while a screen does not
+    /// show them all: this is that.
+    #[serde(default)]
+    pub held_frames: u32,
     /// Each output window's presents since it opened.
     pub outputs: Vec<OutputPacing>,
     /// Each live camera's and captured screen's delay inside Nida.
@@ -319,6 +326,12 @@ pub struct OnScreenStats {
     /// Frames up more than half a frame too long: the one before repeated,
     /// the hitch an eye sees in a moving slide.
     pub hitches: u64,
+    /// Of the last five seconds' frames, those that came up later than the
+    /// show's rate and the screen's own explain, the frame before each held
+    /// meanwhile: what the screen is doing now. (A show at 50 on a 60 Hz
+    /// screen has every sixth frame up two refreshes by the rates alone;
+    /// those are `hitches`, and not held.)
+    pub held_frames: u32,
     /// Frames replaced less than half a frame after they came up.
     pub early: u64,
     /// How long each frame should stay up, ms.
@@ -414,6 +427,18 @@ pub struct OutputPacing {
     pub on_screen: OnScreenStats,
 }
 
+/// The output whose screen held the most frames in the last five seconds,
+/// and how many (`OnScreenStats::held_frames`); `None` with none held.
+pub fn most_held(outputs: &[OutputPacing]) -> Option<(&str, u32)> {
+    outputs
+        .iter()
+        .map(|output| (output.name.as_str(), output.on_screen.held_frames))
+        .filter(|(_, held)| *held > 0)
+        // The first of equals: `max_by_key` alone gives the last.
+        .rev()
+        .max_by_key(|(_, held)| *held)
+}
+
 /// The engine's state as last published, for other threads (the API): a
 /// reader takes the pointer and lets go of the lock at once, then reads or
 /// serializes what it points to — the engine never waits on a reader that
@@ -493,11 +518,28 @@ pub struct EngineState {
 }
 
 /// Snapshot of an active stream receiver for UI consumption.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StreamReceiverSnapshot {
     pub url: String,
     pub mode: String,
     pub connected: bool,
+    /// How long after it came off the network its last picture was shown,
+    /// ms: what Nida itself adds to the stream's own delay (the decoding and
+    /// the moment held in hand). None while it shows nothing.
+    #[serde(default)]
+    pub delay_ms: Option<u32>,
+    /// Why it cannot connect, as its last try said (a port something else
+    /// has, a host not found). None while it connects, waits or shows.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Seconds it has shown no new picture since its sender stopped: its
+    /// last picture is still up. None while it shows, and before its first.
+    #[serde(default)]
+    pub quiet_s: Option<u32>,
+    /// Bits a channel of its picture as Nida keeps it: 8, or a ten- or
+    /// twelve-bit stream's own. None before its first picture.
+    #[serde(default)]
+    pub bits: Option<u32>,
 }
 
 // ── Clock Snapshot ──────────────────────────────────────────────
@@ -943,6 +985,11 @@ pub struct DeckSnapshot {
     /// matrix, range (None = not a camera, or no picture read yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera_signal: Option<crate::engine::value::camera::CameraSignal>,
+    /// A stream layer's stream as it is now: connected or why not, the
+    /// bits kept, how long after it comes a picture is shown (None = not a
+    /// stream input).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamReceiverSnapshot>,
     /// A camera layer's camera, by id (`GET /api/state/cameras`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera_id: Option<crate::camera::CameraId>,
@@ -1543,6 +1590,29 @@ pub struct RunningAnalyzerSnapshot {
 mod tests {
     use super::*;
 
+    /// The output named for its screen's held frames is the one that held
+    /// the most — the first of equals — and none is, with none held.
+    #[test]
+    fn the_output_named_for_held_frames_is_the_one_that_held_the_most() {
+        let output = |name: &str, held: u32| OutputPacing {
+            name: name.into(),
+            on_screen: OnScreenStats {
+                held_frames: held,
+                hitches: 900,
+                ..OnScreenStats::default()
+            },
+            ..OutputPacing::default()
+        };
+        assert_eq!(most_held(&[]), None);
+        assert_eq!(
+            most_held(&[output("tribuna", 0), output("sufleris", 0)]),
+            None,
+            "hitches of the past are not held now"
+        );
+        let outputs = [output("tribuna", 2), output("LED", 9), output("sufleris", 9)];
+        assert_eq!(most_held(&outputs), Some(("LED", 9)));
+    }
+
     // ── EffectTarget tests ───────────────────────────────────────────
 
     #[test]
@@ -1930,6 +2000,7 @@ mod tests {
             camera_profile: None,
             camera_lowest_latency: None,
             camera_signal: None,
+            stream: None,
             camera_id: None,
             camera_mode: None,
             opacity: 1.0,

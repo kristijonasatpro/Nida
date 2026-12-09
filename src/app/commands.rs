@@ -1447,18 +1447,30 @@ impl VardaApp {
                 channel_uuid,
                 url,
                 mode,
-            } => self.cmd_add_srt_deck(&channel_uuid, &url, mode),
-            EngineCommand::AddHlsDeck { channel_uuid, url } => {
-                self.cmd_add_hls_deck(&channel_uuid, &url)
-            }
-            EngineCommand::AddDashDeck { channel_uuid, url } => {
-                self.cmd_add_dash_deck(&channel_uuid, &url)
-            }
+            } => self.cmd_add_stream_deck(
+                &channel_uuid,
+                &url,
+                &crate::stream::StreamProtocol::Srt { mode },
+            ),
+            EngineCommand::AddHlsDeck { channel_uuid, url } => self.cmd_add_stream_deck(
+                &channel_uuid,
+                &url,
+                &crate::stream::StreamProtocol::Hls,
+            ),
+            EngineCommand::AddDashDeck { channel_uuid, url } => self.cmd_add_stream_deck(
+                &channel_uuid,
+                &url,
+                &crate::stream::StreamProtocol::Dash,
+            ),
             EngineCommand::AddRtmpDeck {
                 channel_uuid,
                 url,
                 mode,
-            } => self.cmd_add_rtmp_deck(&channel_uuid, &url, mode),
+            } => self.cmd_add_stream_deck(
+                &channel_uuid,
+                &url,
+                &crate::stream::StreamProtocol::Rtmp { mode },
+            ),
             EngineCommand::ReloadHtmlDeck { deck_uuid } => self.cmd_reload_html_deck(&deck_uuid),
             EngineCommand::AddHtmlDeck { channel_uuid, url } => {
                 self.cmd_add_html_deck(&channel_uuid, &url)
@@ -2509,9 +2521,18 @@ impl VardaApp {
                     data: serde_json::json!({ "path": path, "secs": secs }),
                 }
             }
-            EngineCommand::SaveStill { channel_uuid } => {
-                self.cmd_save_still(channel_uuid.as_deref())
-            }
+            EngineCommand::KeyScreenFromPicture {
+                effect_uuid,
+                points,
+            } => self.key_screen_from_picture(&effect_uuid, points),
+            EngineCommand::ViewKeyAsGiven {
+                effect_uuid,
+                for_ms,
+            } => self.view_key_as_given(&effect_uuid, for_ms),
+            EngineCommand::SaveStill {
+                channel_uuid,
+                quiet,
+            } => self.cmd_save_still(channel_uuid.as_deref(), quiet),
 
             // ── Presets ───────────────────────────────────────────
             EngineCommand::LoadDeckPreset {
@@ -2868,6 +2889,8 @@ pub(crate) fn command_is_undoable(cmd: &EngineCommand) -> bool {
             | C::TracePresents { .. }
             // A still is a file beside the show, no change to it.
             | C::SaveStill { .. }
+            // A view for a moment, nothing of the show's.
+            | C::ViewKeyAsGiven { .. }
             // Param toggle is a live keyboard/shortcut affordance (SetParam edits
             // stay undoable; the two-value toggle does not pollute the timeline).
             | C::ToggleParam { .. }

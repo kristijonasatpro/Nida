@@ -19296,6 +19296,7 @@
           "shown",
           "dropped",
           "hitches",
+          "held_frames",
           "early",
           "expected_ms",
           "interval_mean_ms",
@@ -19318,6 +19319,12 @@
             "type": "number",
             "format": "float",
             "description": "How long each frame should stay up, ms."
+          },
+          "held_frames": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Of the last five seconds' frames, those that came up later than the\nshow's rate and the screen's own explain, the frame before each held\nmeanwhile: what the screen is doing now. (A show at 50 on a 60 Hz\nscreen has every sixth frame up two refreshes by the rates alone;\nthose are `hitches`, and not held.)",
+            "minimum": 0
           },
           "hitches": {
             "type": "integer",
@@ -19926,6 +19933,12 @@
                 "description": "Where Nida's GPU time went over the last second, by part of the app\n(macOS: when each command buffer ran on the GPU); absent elsewhere."
               }
             ]
+          },
+          "held_frames": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Frames that came up late on an output's screen in the last five\nseconds, on the output with the most\n(`outputs[].on_screen.held_frames`). The show's own frames can all be\non time (`fps` at its rate, `late_frames` 0) while a screen does not\nshow them all: this is that.",
+            "minimum": 0
           },
           "inputs": {
             "type": "array",

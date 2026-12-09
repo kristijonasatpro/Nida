@@ -2166,6 +2166,7 @@ mod tests {
         let colour = crate::engine::value::camera::CameraColour {
             range: crate::engine::value::camera::CameraRange::Full,
             matrix: crate::engine::value::camera::CameraMatrix::Bt709,
+            ten_bit: true,
         };
         let profile = crate::engine::value::camera::CameraProfile::Lut {
             file: "SLog3SGamut3.CineToLC-709.cube".into(),

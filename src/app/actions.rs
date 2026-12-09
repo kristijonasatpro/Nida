@@ -89,6 +89,8 @@ impl VardaApp {
                 // A camera button pressed with too many pictures on their
                 // way: no file comes, and no other notice.
                 EngineCommand::SaveStill { .. } => Some("📷 Not saved"),
+                // A key that is off, or gone since the window drew it.
+                EngineCommand::KeyScreenFromPicture { .. } => Some("Screen not taken"),
                 EngineCommand::SetLayerFrame { .. } => Some("Frame not set"),
                 // A step not taken says so itself, wherever the press came
                 // from; these are the window's alone to say.

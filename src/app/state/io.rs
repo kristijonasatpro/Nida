@@ -138,6 +138,62 @@ impl VardaApp {
         }
     }
 
+    /// Add a stream input of `url`, asked for as `asked` — read by its
+    /// address when that is plainly another kind (see
+    /// `stream::protocol_for`): a camera's `rtsp://` address added from the
+    /// RTMP tab is the camera's stream, not an RTMP input listening for it.
+    ///
+    /// Refused when the address is in the show already with the OTHER end
+    /// calling — listened on where this asks to call it, or called where
+    /// this asks to listen: the inputs of one address share one receiver
+    /// (and one strip of sound), so the new one would silently be the old
+    /// one's (Max5, 9 Dec 2026). Any other second input of an address
+    /// shares its receiver, as it always has.
+    pub fn cmd_add_stream_deck(
+        &mut self,
+        channel_uuid: &str,
+        url: &str,
+        asked: &crate::stream::StreamProtocol,
+    ) -> CommandResult {
+        use crate::stream::{RtmpMode, SrtMode, StreamProtocol};
+        let kind = crate::stream::protocol_for(url, asked.clone());
+        if kind != *asked {
+            log::info!("Stream input '{url}': asked for as {asked:?}, read by its address — what it is");
+        }
+        let listens = |p: &StreamProtocol| {
+            matches!(
+                p,
+                StreamProtocol::Srt {
+                    mode: SrtMode::Listener
+                } | StreamProtocol::Rtmp {
+                    mode: RtmpMode::Listen
+                }
+            )
+        };
+        if let Some(has) = self.external_io.stream_manager.in_use_as(url) {
+            if listens(has) != listens(&kind) {
+                let (is, asked) = if listens(has) {
+                    ("listened on", "called")
+                } else {
+                    ("called", "listened on")
+                };
+                return CommandResult::Err {
+                    code: ErrorCode::InvalidInput,
+                    message: format!(
+                        "{url} is in the show already, {is} — it cannot be {asked} beside that. \
+                         Take the input that has it off first, or add it the same way"
+                    ),
+                };
+            }
+        }
+        match kind {
+            StreamProtocol::Srt { mode } => self.cmd_add_srt_deck(channel_uuid, url, mode),
+            StreamProtocol::Rtmp { mode } => self.cmd_add_rtmp_deck(channel_uuid, url, mode),
+            StreamProtocol::Hls => self.cmd_add_hls_deck(channel_uuid, url),
+            StreamProtocol::Dash => self.cmd_add_dash_deck(channel_uuid, url),
+        }
+    }
+
     pub fn cmd_add_srt_deck(
         &mut self,
         channel_uuid: &str,
