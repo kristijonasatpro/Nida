@@ -525,6 +525,8 @@ fn configure_like(
     let mut config = like.clone();
     config.width = size.width.max(1);
     config.height = size.height.max(1);
+    // (Its way of presenting is `like`'s: the caller gives the control
+    // window's own from the start, not the one it has for the moment.)
     gpu.configure_surface(surface, &config);
     config
 }

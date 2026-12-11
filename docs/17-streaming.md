@@ -241,9 +241,14 @@ A destination that drops reconnects **on its own**, while the others keep
 going. One that stays connected but sends nothing for 20 seconds is
 reconnected too. The encoder itself is restarted if it ever stops.
 
-**Stop streaming** takes two clicks — the first turns it into **Click again to
-stop** for three seconds — because stopping by accident ends the event for
-everyone watching. Stopping tells every server the stream has ended.
+**Stop streaming** takes two clicks — because stopping by accident ends the
+event for everyone watching. They are clicks of the pointer, half a second
+or more apart: the button reads **Click again to stop** once the second
+click counts, for three seconds from the first. A double-click does not stop
+the stream, and no key does. They stop the stream they were made on and no
+other: if it was stopped and started again meanwhile (over the API, say),
+the new one stays on and Nida says so. Closing the window puts a first click
+away. Stopping tells every server the stream has ended.
 
 Opening another workspace stops the stream; loading one never starts it.
 

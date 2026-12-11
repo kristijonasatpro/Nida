@@ -22,6 +22,7 @@ mod drag_position;
 mod engine_thread;
 mod event_loop;
 mod monitor_frames;
+mod frame_mix;
 mod panel_windows;
 mod preview;
 mod shows;
@@ -115,6 +116,10 @@ pub struct UIRunner {
     /// How long each frame is held on the control window, as last set on
     /// its surface.
     ui_frame_hold: Option<f64>,
+    /// Whether that hold is off because the window's screen does not fit
+    /// the show's rate (see `control_hold`): said in the log when it
+    /// changes, either way.
+    ui_hold_off_for_screen: bool,
     /// How evenly the control window's frames reached its screen.
     ui_on_screen: crate::renderer::on_screen::OnScreen,
     /// Each control frame presented and not yet reported on screen: the wait
@@ -161,6 +166,27 @@ pub struct UIRunner {
     /// the texture of each this frame (see `pick_monitor_frames`).
     monitor_picker: monitor_frames::Picker,
     monitor_picked: [Option<egui::TextureId>; 2],
+    /// The window's screen and the show are such that the monitors may mix
+    /// frames (see `frame_mix` and [`mixing_for`]): the window is presented
+    /// in step with its screen for as long as this holds — not only while
+    /// pictures move, for a change of that costs the outputs frames.
+    mixing: Option<Mixing>,
+    /// The pass that mixes two frames (made at start: see
+    /// `sync_preview_registrations`).
+    frame_mixer: Option<frame_mix::FrameMixer>,
+    /// The refreshes of the window's screen, counted from a moment of its
+    /// own while frames are mixed: that moment, and how many had passed
+    /// when the monitors' frames were last picked (see [`MixClock`]).
+    mix_clock: Option<MixClock>,
+    /// Pictures last moved in the show: the window keeps drawing at each
+    /// refresh for [`MIXING_LINGERS`] after (see [`Self::mixing_now`]).
+    pictures_moved_at: Option<std::time::Instant>,
+    /// The window left off drawing at each refresh though it might: its
+    /// screen gave it no frame, or kept it waiting (see [`MixingRest`]).
+    mixing_rest: MixingRest,
+    /// How the monitors' frames were last picked — mixed, or what kept them
+    /// from it: what the readings say, so they say it of the frame drawn.
+    mixing_picked: crate::engine::MonitorsMixing,
     /// The Preview monitor was drawn last frame (it says so — its texture
     /// is a tile's too, until its frames come).
     preview_monitor_shown: bool,
@@ -340,6 +366,7 @@ impl UIRunner {
             ui_stall: UiStall::from_env(),
             last_ui_stall: None,
             ui_frame_hold: None,
+            ui_hold_off_for_screen: false,
             ui_on_screen: crate::renderer::on_screen::OnScreen::default(),
             ui_presented_allowances: std::collections::VecDeque::new(),
             ui_queue: crate::renderer::on_screen::Waiting::default(),
@@ -369,6 +396,12 @@ impl UIRunner {
             main_output_texture: None,
             monitor_picker: monitor_frames::Picker::default(),
             monitor_picked: [None, None],
+            mixing: None,
+            frame_mixer: None,
+            mix_clock: None,
+            pictures_moved_at: None,
+            mixing_rest: MixingRest::default(),
+            mixing_picked: crate::engine::MonitorsMixing::Off,
             preview_monitor_shown: false,
             dome_preview_renderer: None,
             dome_preview_texture: None,
@@ -1400,9 +1433,13 @@ impl UIRunner {
         let t_submit = std::time::Instant::now();
         self.submit_frame(&paint_jobs, pixels_per_point, &shown);
         self.part("ui submit", t_submit);
+        // A frame's time: the show's — or, while the window draws at each
+        // refresh of its screen, a refresh.
         #[allow(clippy::cast_precision_loss)]
-        let frame_ms =
-            (1000.0 / shown.target_fps.max(1) as f32).max(self.ui_frame_allowance.as_secs_f32() * 1000.0);
+        let a_frame_ms = self.mixing_now().map_or(1000.0 / shown.target_fps.max(1) as f32, |mixing| {
+            mixing.refresh.as_secs_f32() * 1000.0
+        });
+        let frame_ms = a_frame_ms.max(self.ui_frame_allowance.as_secs_f32() * 1000.0);
         self.ui_parts.end(std::time::Instant::now(), frame_ms);
     }
 
@@ -1548,6 +1585,19 @@ impl UIRunner {
     /// say what the window shows — the cued input, the sizes drawn — and
     /// step each to the frame after the one it showed.
     fn pick_monitor_frames(&mut self) {
+        // While the window draws at each refresh: how many refreshes of its
+        // screen since the frames were last picked (see [`MixClock`]).
+        // Asked once, for the picking and for the readings alike.
+        self.mixing_picked = self.mixing_state();
+        let mixing = self
+            .mixing
+            .filter(|_| self.mixing_picked == crate::engine::MonitorsMixing::Mixing);
+        let refreshes = if let Some(mixing) = mixing {
+            MixClock::tick(&mut self.mix_clock, std::time::Instant::now(), mixing.refresh)
+        } else {
+            self.mix_clock = None;
+            1
+        };
         let (Some(engine), Some(varda), Some(egui_renderer)) =
             (&self.engine, &self.varda, self.egui_renderer.as_mut())
         else {
@@ -1600,9 +1650,19 @@ impl UIRunner {
             if wanted != Some(frames.source.clone()) {
                 continue;
             }
-            self.monitor_picked[at] =
-                self.monitor_picker
-                    .pick(at, frames, varda.gpu_context(), egui_renderer);
+            let gpu = varda.gpu_context();
+            self.monitor_picked[at] = match (mixing, self.frame_mixer.as_ref()) {
+                (Some(mixing), Some(mixer)) => {
+                    let how = monitor_frames::Mixed {
+                        mixer,
+                        a_refresh: mixing.a_refresh,
+                        refreshes,
+                    };
+                    self.monitor_picker
+                        .pick_mixed(at, frames, &how, gpu, egui_renderer)
+                }
+                _ => self.monitor_picker.pick(at, frames, gpu, egui_renderer),
+            };
         }
     }
 
@@ -1639,8 +1699,64 @@ impl UIRunner {
     /// shows.
     fn ui_before(&mut self, event_loop: &ActiveEventLoop) -> Option<crate::usecases::ui::UIData> {
         if let (Some(ws), Some(varda)) = (&mut self.window_surface, &self.varda) {
-            ws.set_vsync(varda.gpu_context(), varda.control_vsync());
-            let hold = varda.frame_hold_secs();
+            let span = self.window.and_then(crate::renderer::context::refresh_span);
+            // The monitors mix frames where the switch is on and the screen
+            // does not fit the show: the window then draws at each refresh
+            // of its screen, presented in step with it.
+            //
+            // The way the window is presented follows the SWITCH, the show's
+            // rate and the screen — things an operator changes, now and
+            // then — and not whether pictures move just now: each change of
+            // it has the GPU finish all it was given first, the show held
+            // meanwhile, and a show goes from still to moving at every cue.
+            let mixing = mixing_for(varda.smooth_monitors(), varda.target_fps(), span);
+            if mixing.is_some() != self.mixing.is_some() {
+                match (mixing, span) {
+                    (Some(_), Some(span)) => log::info!(
+                        "The monitors mix frames: this screen refreshes {:.2} times a second, \
+                         the show makes {} frames",
+                        1.0 / span.shortest,
+                        varda.target_fps()
+                    ),
+                    _ => log::info!("The monitors step through whole frames again"),
+                }
+                self.mix_clock = None;
+                self.mixing_rest = MixingRest::default();
+            }
+            self.mixing = mixing;
+            if self.ui_motion == crate::app::state::ui_motion::UiMotion::Pictures {
+                self.pictures_moved_at = Some(std::time::Instant::now());
+            }
+            ws.set_vsync(varda.gpu_context(), varda.control_vsync() || mixing.is_some());
+            // Held a frame's time only on a screen that can keep a frame up
+            // exactly that long (see `control_hold`).
+            let asked = varda.frame_hold_secs();
+            let hold = control_hold(asked, span);
+            // Said both ways — off for its screen's sake, and on again: a
+            // screen's mode changes under a show (Nida's own doing, or the
+            // operator's), and the log is what tells afterwards which way
+            // the window was held when its frames were counted.
+            let off_for_its_screen = asked.is_some() && hold.is_none();
+            if off_for_its_screen != self.ui_hold_off_for_screen {
+                if let (Some(period), Some(span)) = (asked, span) {
+                    let (hz, fps) = (1.0 / span.shortest, 1.0 / period);
+                    if off_for_its_screen {
+                        log::info!(
+                            "The control window's frames are not held a frame's time: its screen \
+                             refreshes {hz:.2} times a second, not a whole number of times a frame \
+                             at {fps:.0} fps — held, each would stay up a refresh too long and \
+                             frames be skipped"
+                        );
+                    } else {
+                        log::info!(
+                            "The control window's frames are held a frame's time again: its \
+                             screen refreshes {hz:.2} times a second, a whole number of times a \
+                             frame at {fps:.0} fps"
+                        );
+                    }
+                }
+                self.ui_hold_off_for_screen = off_for_its_screen;
+            }
             if self.ui_frame_hold != hold {
                 crate::renderer::context::set_frame_hold(&ws.surface, hold);
                 self.ui_frame_hold = hold;
@@ -1738,7 +1854,10 @@ impl UIRunner {
             .reanchor(&self.selection_anchor, &self.frame_order);
         // The monitors' next frames, for the selection as it now is.
         self.pick_monitor_frames();
-        let stats = self.monitor_picker.stats();
+        let stats = crate::engine::ControlMonitorsStats {
+            mixing: self.mixing_picked,
+            ..self.monitor_picker.stats()
+        };
         if let Some(varda) = self.varda.as_mut() {
             varda.set_control_monitors(stats);
         }
@@ -2373,7 +2492,9 @@ impl UIRunner {
             self.ui_queue.reported(times.len());
             self.ui_waiting_most = self.ui_waiting_most.max(self.ui_queue.waiting());
             if !times.is_empty() {
-                let frame = 1.0 / f64::from(shown.target_fps.max(1));
+                let frame = self.mixing_now().map_or(1.0 / f64::from(shown.target_fps.max(1)), |mixing| {
+                    mixing.refresh.as_secs_f64()
+                });
                 record_presented(
                     &mut self.ui_on_screen,
                     &times,
@@ -2425,13 +2546,19 @@ impl UIRunner {
         let (Some(gpu), Some(ws)) = (&self.gpu, &self.window_surface) else {
             return;
         };
-        let failed = self.panel_windows.make_wanted(
-            &self.egui_ctx,
-            event_loop,
-            gpu,
-            &ws.surface_config,
-            self.window,
-        );
+        // A panel's window is presented as the machine's windows are — not
+        // as the control window happens to be now: that one is presented in
+        // step with its screen while its monitors may mix frames (see
+        // `frame_mix`), and a panel opened meanwhile kept that; on a slower
+        // screen of its own, its wait for a frame paced the whole window's
+        // drawing.
+        let like = wgpu::SurfaceConfiguration {
+            present_mode: ws.default_present_mode,
+            ..ws.surface_config.clone()
+        };
+        let failed = self
+            .panel_windows
+            .make_wanted(&self.egui_ctx, event_loop, gpu, &like, self.window);
         for (id, why) in failed {
             let screen = match actions.session.screen_layout.as_mut() {
                 Some(screen) => screen,
@@ -2485,13 +2612,28 @@ impl UIRunner {
         let t_part = std::time::Instant::now();
         let _ = context.device.poll(wgpu::PollType::Poll);
         parts.push(("ui poll", t_part.elapsed()));
+        // Its screen has kept it waiting twice running (see `MixingRest`):
+        // not asked for a frame again just yet.
+        if self.mixing.is_some() && self.mixing_rest.skips(std::time::Instant::now()) {
+            return parts;
+        }
         let t_part = std::time::Instant::now();
         let acquired = win_surface.surface.get_current_texture();
-        parts.push((UI_ACQUIRE, t_part.elapsed()));
+        let waited = t_part.elapsed();
+        parts.push((UI_ACQUIRE, waited));
         let had = matches!(
             acquired,
             wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_)
         );
+        // Presented in step with its screen, the window waits here for the
+        // screen's next frame. A screen that gives none, or keeps it
+        // waiting (locked, asleep, a window not really shown), is not drawn
+        // for at each refresh for a while: the controls would stand still
+        // through each wait, one after another.
+        if self.mixing.is_some() {
+            let kept_waiting = !had || waited >= MIXING_WAITS_AT_MOST;
+            self.mixing_rest.asked(std::time::Instant::now(), kept_waiting);
+        }
         let step = if had { Step::Acquired } else { Step::NoFrame };
         TRACE.note(CONTROL, u64::from(self.ui_frames), step);
         let t_draw = std::time::Instant::now();
@@ -2717,6 +2859,200 @@ fn record_presented(
     }
 }
 
+/// How long the control window's frames are held on screen: a frame's time
+/// (`asked`; `None`: not held) — only on a screen that can keep a frame up
+/// exactly that long (see `RefreshSpan::keeps_a_frame_time`). On a 165 Hz
+/// screen at 50 fps each frame held 20 ms stayed up four refreshes, 24.2 ms,
+/// and the window showed 41 frames a second of the show's 50 (2026-12-09).
+/// Nothing known of its screen (`span`): as asked.
+fn control_hold(
+    asked: Option<f64>,
+    span: Option<crate::renderer::context::RefreshSpan>,
+) -> Option<f64> {
+    asked.filter(|period| span.is_none_or(|span| span.keeps_a_frame_time(*period)))
+}
+
+/// How long after pictures last moved the window keeps drawing at each
+/// refresh of its screen: a still between two takes does not have it change
+/// its pace and back.
+const MIXING_LINGERS: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The longest the window waits for its screen's next frame without taking
+/// it that the screen is not showing it (a refresh is 7 to 33 ms).
+const MIXING_WAITS_AT_MOST: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long the window then leaves off drawing at each refresh.
+const MIXING_RESTS: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl UIRunner {
+    /// Whether the window draws at each refresh of its screen NOW, its
+    /// monitors mixing frames, and how: its screen and the show are such
+    /// ([`mixing_for`]), pictures move or did a moment ago, it is not
+    /// covered, and its screen has not just kept it waiting.
+    fn mixing_now(&self) -> Option<Mixing> {
+        self.mixing
+            .filter(|_| self.mixing_state() == crate::engine::MonitorsMixing::Mixing)
+    }
+
+    /// The same, said for the readings (`control_monitors.mixing`): whether
+    /// the monitors mix frames now, or the first thing that keeps them
+    /// from it.
+    fn mixing_state(&self) -> crate::engine::MonitorsMixing {
+        let now = std::time::Instant::now();
+        let moving = self
+            .pictures_moved_at
+            .is_some_and(|at| now.duration_since(at) < MIXING_LINGERS);
+        if self.mixing.is_none() {
+            return crate::engine::MonitorsMixing::Off;
+        }
+        mixing_state(self.ui_occluded, self.mixing_rest.resting(now), moving)
+    }
+}
+
+/// Where the monitors may mix frames (the switch on, a screen that needs
+/// it): whether they do now, or the first thing that keeps them from it —
+/// a window `covered`, a screen the window is `resting` from, a show in
+/// which nothing is `moving`.
+fn mixing_state(covered: bool, resting: bool, moving: bool) -> crate::engine::MonitorsMixing {
+    use crate::engine::MonitorsMixing as State;
+    match (covered, resting, moving) {
+        (true, ..) => State::WindowCovered,
+        (false, true, _) => State::ScreenGivesNoFrame,
+        (false, false, false) => State::NothingMoves,
+        (false, false, true) => State::Mixing,
+    }
+}
+
+/// How long the window, kept waiting by its screen twice running, goes
+/// without asking it for a frame at all.
+const MIXING_ASKS_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The window left off drawing at each refresh of its screen: the screen
+/// gave it no frame, or kept it waiting for one (locked, asleep, a window
+/// not really shown).
+///
+/// Once: for [`MIXING_RESTS`] the window draws when the show has drawn, as
+/// with the switch off — a hiccup costs nothing to see. Kept waiting AGAIN
+/// while it rests: it stops asking its screen for a frame but twice a
+/// second, until one comes without a wait — presented in step with its
+/// screen, every asking would be another wait, and the controls stood still
+/// through one after another.
+#[derive(Debug, Clone, Copy, Default)]
+struct MixingRest {
+    until: Option<std::time::Instant>,
+    asks_again_at: Option<std::time::Instant>,
+}
+
+impl MixingRest {
+    fn resting(&self, now: std::time::Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    /// Whether the window does not ask its screen for a frame at `now`.
+    fn skips(&self, now: std::time::Instant) -> bool {
+        self.asks_again_at.is_some_and(|at| now < at)
+    }
+
+    /// The window asked its screen for a frame at `now`, and was — or was
+    /// not — `kept_waiting`.
+    fn asked(&mut self, now: std::time::Instant, kept_waiting: bool) {
+        if !kept_waiting {
+            self.asks_again_at = None;
+            return;
+        }
+        if self.resting(now) {
+            self.asks_again_at = Some(now + MIXING_ASKS_AGAIN_AFTER);
+        }
+        self.until = Some(now + MIXING_RESTS);
+    }
+}
+
+/// The refreshes of the window's screen, counted while frames are mixed.
+///
+/// From a moment of its own, each time the frames are picked: how many
+/// refreshes had passed by then — and so, since the last pick. Not the time
+/// since the last pick rounded to refreshes: a window frame begun 9 ms late
+/// and the next on time are 26 ms and 7 ms apart, two refreshes and "one"
+/// — three for the two that passed, and the monitors a refresh ahead of
+/// the show from then on. Counted from one moment, a late frame is made up
+/// by the next: two and none.
+#[derive(Debug, Clone, Copy)]
+struct MixClock {
+    from: std::time::Instant,
+    refreshes: u64,
+    /// The time between two refreshes it counts by: another screen's, it
+    /// counts anew.
+    refresh: std::time::Duration,
+}
+
+impl MixClock {
+    /// The refreshes since the frames were last picked, at `now`, on a
+    /// screen refreshing every `refresh`: one for the first pick, and after
+    /// a gap of more than eight (counted anew from now).
+    fn tick(clock: &mut Option<Self>, now: std::time::Instant, refresh: std::time::Duration) -> u32 {
+        let passed = clock.filter(|was| !refresh.is_zero() && was.refresh == refresh).map(|was| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let by_now = (now.duration_since(was.from).as_secs_f64() / refresh.as_secs_f64()).round() as u64;
+            (was, by_now)
+        });
+        match passed {
+            Some((was, by_now)) if by_now.saturating_sub(was.refreshes) <= 8 => {
+                *clock = Some(Self {
+                    refreshes: by_now.max(was.refreshes),
+                    ..was
+                });
+                u32::try_from(by_now.saturating_sub(was.refreshes)).unwrap_or(1)
+            }
+            _ => {
+                *clock = Some(Self {
+                    from: now,
+                    refreshes: 0,
+                    refresh,
+                });
+                1
+            }
+        }
+    }
+}
+
+/// How the monitors mix frames (see `frame_mix`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Mixing {
+    /// Show frames passing at each refresh of the window's screen.
+    a_refresh: f64,
+    /// The time between two refreshes of the window's screen.
+    refresh: std::time::Duration,
+}
+
+/// Whether the monitors may mix frames, and how: the switch is on
+/// (`SetSmoothMonitors`), the show has a rate, and the window's screen
+/// refreshes at a fixed rate that the show's frames do not fit — one under
+/// twice the show's rate. (At twice and more, a frame stays up three
+/// refreshes or four rather than one or two: little to gain, and the window
+/// drawn two and three times as often to gain it. A screen that varies its
+/// refresh shows each frame its own time already.) Whether they do so just
+/// now is [`UIRunner::mixing_now`].
+fn mixing_for(on: bool, fps: u32, span: Option<crate::renderer::context::RefreshSpan>) -> Option<Mixing> {
+    let span = span.filter(|span| on && fps > 0 && !span.varies() && span.shortest > 0.0)?;
+    let refresh = 1.0 / span.shortest;
+    crate::screen_rate::uneven(refresh, fps)?;
+    let a_refresh = f64::from(fps) / refresh;
+    (a_refresh > 0.5).then(|| Mixing {
+        a_refresh,
+        refresh: std::time::Duration::from_secs_f64(span.shortest),
+    })
+}
+
+/// While the monitors mix frames the window draws at each refresh of its
+/// screen, not when the show has drawn a frame: whether it is due again,
+/// `since` it last began one. Nine tenths of a refresh — presented in step
+/// with the screen, it waits out the rest for its picture; were it not to
+/// wait (a window that is not on screen), this keeps it from drawing
+/// without rest.
+fn mixing_frame_due(since: Option<std::time::Duration>, refresh: std::time::Duration) -> bool {
+    since.is_none_or(|since| since >= refresh.mul_f64(0.9))
+}
+
 /// The wait a control frame is judged against: the longer of the wait it
 /// is drawn after (`period`) and the one before (`previous`) — a hand back
 /// on a window drawn at the idle rate makes the next frame come after an
@@ -2730,6 +3066,139 @@ mod frame_period_tests {
     use super::*;
     use crate::app::state::ui_motion::UiMotion;
     use std::time::Duration;
+
+    /// The monitors mix frames where the switch is on, pictures move, and
+    /// the window's screen refreshes at a fixed rate that the show's frames
+    /// do not fit, under twice the show's: 50 on 60, a screen slower than
+    /// the show. Not where the screen fits (60 on 60, 30 on 60), refreshes
+    /// twice as often or more (50 on 120 or 165), varies its refresh, or
+    /// says nothing; not for an uncapped show. (Whether pictures move
+    /// just now is not asked here: the window's way of presenting must not
+    /// change at every cue.)
+    #[test]
+    fn the_monitors_mix_frames_only_where_the_screen_does_not_fit_the_show() {
+        use crate::renderer::context::RefreshSpan;
+        let fixed = |hz: f64| Some(RefreshSpan::fixed(1.0 / hz));
+        let at = mixing_for;
+        let mixing = at(true, 50, fixed(60.0)).expect("50 on 60");
+        assert!((mixing.a_refresh - 50.0 / 60.0).abs() < 1e-9, "{mixing:?}");
+        assert!((mixing.refresh.as_secs_f64() - 1.0 / 60.0).abs() < 1e-9);
+        assert!(at(true, 60, fixed(50.0)).is_some(), "a screen slower than the show");
+        assert!(at(true, 50, fixed(59.94)).is_some());
+        assert_eq!(at(false, 50, fixed(60.0)), None, "the switch is off");
+        for (fps, hz) in [(60, 60.0), (30, 60.0), (60, 59.94), (50, 100.0)] {
+            assert_eq!(at(true, fps, fixed(hz)), None, "{fps} fits {hz}");
+        }
+        for hz in [120.0, 144.0, 165.0] {
+            assert_eq!(at(true, 50, fixed(hz)), None, "twice the show's rate and more: {hz}");
+        }
+        let varies = RefreshSpan {
+            shortest: 1.0 / 120.0,
+            longest: 1.0 / 48.0,
+        };
+        assert_eq!(at(true, 50, Some(varies)), None, "a screen that varies its refresh");
+        assert_eq!(at(true, 50, None), None, "a screen that says nothing");
+        assert_eq!(at(true, 0, fixed(60.0)), None, "an uncapped show");
+    }
+
+    /// The monitors mix only with the switch on a screen that needs it, the
+    /// window seen, its screen giving frames and pictures moving — and the
+    /// readings name the first of those that is missing.
+    #[test]
+    fn the_readings_say_what_keeps_the_monitors_from_mixing() {
+        use crate::engine::MonitorsMixing as State;
+        assert_eq!(mixing_state(false, false, true), State::Mixing);
+        assert_eq!(mixing_state(true, false, true), State::WindowCovered);
+        assert_eq!(mixing_state(true, true, false), State::WindowCovered);
+        assert_eq!(mixing_state(false, true, true), State::ScreenGivesNoFrame);
+        assert_eq!(mixing_state(false, true, false), State::ScreenGivesNoFrame);
+        assert_eq!(mixing_state(false, false, false), State::NothingMoves);
+        assert_eq!(State::default(), State::Off);
+        assert_eq!(serde_json::to_string(&State::ScreenGivesNoFrame).unwrap(), "\"screen_gives_no_frame\"");
+    }
+
+    /// A screen that keeps the window waiting once: it rests — draws when
+    /// the show has drawn — for two seconds, and goes on asking its screen
+    /// for frames. Kept waiting again while it rests: it asks only twice a
+    /// second, till a frame comes without a wait.
+    #[test]
+    fn a_screen_that_keeps_the_window_waiting_is_asked_less() {
+        let begun = std::time::Instant::now();
+        let at = |ms: u64| begun + Duration::from_millis(ms);
+        let mut rest = MixingRest::default();
+        assert!(!rest.resting(at(0)) && !rest.skips(at(0)));
+        rest.asked(at(0), false);
+        assert!(!rest.resting(at(1)), "a frame came: nothing to rest from");
+        rest.asked(at(10), true);
+        assert!(rest.resting(at(100)) && rest.resting(at(2000)) && !rest.resting(at(2011)));
+        assert!(!rest.skips(at(100)), "once: it goes on asking");
+        rest.asked(at(1000), true);
+        assert!(rest.skips(at(1100)) && rest.skips(at(1499)) && !rest.skips(at(1500)));
+        assert!(rest.resting(at(2900)), "and rests two seconds from then");
+        rest.asked(at(1500), true);
+        assert!(rest.skips(at(1999)) && !rest.skips(at(2000)), "twice a second");
+        rest.asked(at(2000), false);
+        assert!(!rest.skips(at(2001)), "a frame without a wait: asked as ever again");
+    }
+
+    /// Refreshes are counted from one moment, not from pick to pick: a
+    /// window frame begun late and the next on time are two refreshes and
+    /// none — two in all, as passed — where each gap rounded by itself made
+    /// three. One for the first pick, and anew after a long gap. And while
+    /// frames are mixed a window frame is due nine tenths of a refresh after
+    /// the last began.
+    #[test]
+    fn refreshes_are_counted_from_one_moment_and_a_mixed_frame_is_due_each_refresh() {
+        let refresh = Duration::from_secs_f64(1.0 / 60.0);
+        let begun = std::time::Instant::now();
+        let at = |ms: f64| begun + Duration::from_secs_f64(ms / 1000.0);
+        let mut clock = None;
+        assert_eq!(MixClock::tick(&mut clock, at(0.0), refresh), 1, "the first");
+        // On time, on time; 9.5 ms late; on time again; on time.
+        let picks = [16.7, 33.3, 59.5, 66.7, 83.3];
+        let counted: Vec<u32> = picks.iter().map(|ms| MixClock::tick(&mut clock, at(*ms), refresh)).collect();
+        assert_eq!(counted, [1, 1, 2, 0, 1], "five refreshes passed, five counted");
+        // A long wait: counted anew.
+        assert_eq!(MixClock::tick(&mut clock, at(1500.0), refresh), 1);
+        assert_eq!(MixClock::tick(&mut clock, at(1516.7), refresh), 1);
+        // Another screen, refreshing 75 times a second: counted anew, by
+        // its refreshes (counted on from the old moment by the new
+        // refresh, none seemed to pass for seconds).
+        let faster = Duration::from_secs_f64(1.0 / 75.0);
+        assert_eq!(MixClock::tick(&mut clock, at(31_516.7), faster), 1);
+        let counted: Vec<u32> = [13.3, 26.7, 40.0]
+            .iter()
+            .map(|ms| MixClock::tick(&mut clock, at(31_516.7 + ms), faster))
+            .collect();
+        assert_eq!(counted, [1, 1, 1]);
+        assert!(mixing_frame_due(None, refresh));
+        assert!(!mixing_frame_due(Some(Duration::from_millis(10)), refresh));
+        assert!(mixing_frame_due(Some(Duration::from_micros(15_100)), refresh));
+    }
+
+    /// The control window's frames are held a frame's time where its screen
+    /// can keep one up exactly that long, and not where it cannot: a 165 Hz
+    /// screen at 50 fps kept each up four refreshes — 41 frames a second
+    /// shown of 50 (2026-12-09).
+    #[test]
+    fn the_control_window_holds_frames_only_where_its_screen_fits_the_show() {
+        use crate::renderer::context::RefreshSpan;
+        let fixed = |hz: f64| Some(RefreshSpan::fixed(1.0 / hz));
+        let fifty = Some(1.0 / 50.0);
+        let sixty = Some(1.0 / 60.0);
+        assert_eq!(control_hold(fifty, fixed(165.0)), None, "3.3 refreshes a frame");
+        assert_eq!(control_hold(fifty, fixed(60.0)), None);
+        assert_eq!(control_hold(fifty, fixed(50.0)), fifty, "as before");
+        assert_eq!(control_hold(fifty, fixed(100.0)), fifty);
+        assert_eq!(control_hold(sixty, fixed(60.0)), sixty, "as before");
+        assert_eq!(control_hold(sixty, fixed(120.0)), sixty, "as before");
+        assert_eq!(control_hold(sixty, fixed(165.0)), None);
+        assert_eq!(control_hold(sixty, fixed(50.0)), None, "a screen slower than the show");
+        let varying = Some(RefreshSpan { shortest: 1.0 / 120.0, longest: 1.0 / 24.0 });
+        assert_eq!(control_hold(fifty, varying), fifty, "a varying screen: as before");
+        assert_eq!(control_hold(fifty, None), fifty, "its screen not known: as before");
+        assert_eq!(control_hold(None, fixed(50.0)), None, "not asked");
+    }
 
     /// Every frame with a hand on the window or pictures moving; about 30
     /// a second for sound alone; about 15 standing still — sooner when egui

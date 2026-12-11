@@ -22,6 +22,7 @@ pub mod midi;
 pub mod mixer;
 pub mod modulation;
 pub mod ndi;
+pub mod nida_audio;
 pub mod notifications;
 pub mod osc;
 pub mod param_router;

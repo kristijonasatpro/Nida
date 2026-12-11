@@ -620,7 +620,10 @@ pub(super) fn clicker_shortcuts(ui: &egui::Ui, data: &UIData, actions: &mut UIAc
     // Typing in a field: the field's keys. The clicker's keys macOS turns
     // for every app still step the show, read as the device (see
     // `crate::clicker`).
-    if data.keyboard_learn_active || data.stage_editor_open || learning || super::typing(ui.ctx())
+    if data.keyboard_learn_active
+        || data.stage_editor_open
+        || learning
+        || super::typing_as_the_frame_begins(ui.ctx())
     {
         return;
     }

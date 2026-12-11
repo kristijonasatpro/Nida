@@ -15,7 +15,7 @@
 //! ended the drawing under it.
 
 use super::super::{DeckUIInfo, EffectInfo, UIActions, UIData};
-use crate::engine::value::mask::{EffectMask, MaskShape, LAYER_MASK_EFFECT};
+use crate::engine::value::mask::{Affine, EffectMask, MaskShape, Placement, LAYER_MASK_EFFECT};
 use crate::engine::EngineCommand;
 
 /// Whose mask: an effect's — the effect shows only in the shape — or a
@@ -33,6 +33,36 @@ impl MaskOwner {
             Self::Effect(uuid) => data.effect_masks.get(uuid),
             Self::Layer(deck) => data.effect_masks.get(layer_mask_effect(data, deck)?),
         }
+    }
+
+    /// How the layer it is on is placed in the picture shown — what a mask
+    /// drawn there now is drawn against; `None` for an effect on no layer
+    /// (an input's, Main's), whose mask is where it says in the frame.
+    fn layer_placed(&self, data: &UIData) -> Option<Vec<Placement>> {
+        let layer = match self {
+            Self::Layer(deck) => Some(deck.as_str()),
+            Self::Effect(uuid) => data
+                .channels
+                .iter()
+                .flat_map(|ch| &ch.decks)
+                .find(|deck| deck.effects.iter().any(|(effect, ..)| effect == uuid))
+                .map(|deck| deck.uuid.as_str()),
+        }?;
+        Some(data.layer_placed.get(layer).cloned().unwrap_or_default())
+    }
+
+    /// Where a point of its mask is in the frame now: a mask on a layer has
+    /// gone where the layer has been moved, scaled and turned to since it
+    /// was drawn; any other is where it says.
+    fn in_frame(&self, data: &UIData) -> Affine {
+        let effect = match self {
+            Self::Effect(uuid) => Some(uuid.as_str()),
+            Self::Layer(deck) => layer_mask_effect(data, deck),
+        };
+        effect
+            .and_then(|uuid| data.mask_frames.get(uuid))
+            .copied()
+            .unwrap_or(Affine::IDENTITY)
     }
 
     /// Whether it is a mask of what the Input Settings picture is of — the
@@ -102,6 +132,18 @@ struct Editing {
     tool: Tool,
     /// Where the drag started, and the points it has passed (UV).
     drag: Vec<[f32; 2]>,
+    /// The button is down on the picture: since the frame it went down,
+    /// `drawn_on` and `feather_then` are as they were at that frame.
+    pressed: bool,
+    /// How the layer was placed in the picture when the button went down —
+    /// the frame the stroke's first point is of: what its points are drawn
+    /// against, whatever moves the layer before the button is let go (a
+    /// stroke begun on the layer in one place and sent with another was
+    /// kept with the wrong one).
+    drawn_on: Option<Vec<Placement>>,
+    /// How soft the mask there is looked on the screen then: what the mask
+    /// drawn in its place is given.
+    feather_then: f32,
     /// The frame of the control window its picture last took it in: one
     /// missed — the window closed, a screen on the picture — and the
     /// drawing is over.
@@ -159,6 +201,9 @@ fn start(ctx: &egui::Context, owner: &MaskOwner, tool: Tool, data: &UIData) {
             owner: owner.clone(),
             tool,
             drag: Vec::new(),
+            pressed: false,
+            drawn_on: None,
+            feather_then: 0.0,
             seen: frame(ctx),
             had: false,
             show: data.show_folder.clone(),
@@ -175,10 +220,12 @@ fn tool_of(mask: Option<&EffectMask>) -> Option<Tool> {
     })
 }
 
-/// A rectangle or an ellipse in the middle, or where the mask already is.
-fn shaped(tool: Tool, mask: Option<&EffectMask>) -> Option<MaskShape> {
-    let (x, y, width, height) = match mask.map(|m| &m.shape) {
-        Some(
+/// A rectangle or an ellipse where the mask already is — drawn on the
+/// layer as that one was — or in the middle of the picture, wherever the
+/// layer is (as drawn on a layer that fills the frame).
+fn shaped(tool: Tool, mask: Option<&EffectMask>) -> Option<(MaskShape, Option<Vec<Placement>>)> {
+    let ((x, y, width, height), placed) = match mask.map(|m| (&m.shape, &m.placed)) {
+        Some((
             MaskShape::Rectangle {
                 x,
                 y,
@@ -191,22 +238,29 @@ fn shaped(tool: Tool, mask: Option<&EffectMask>) -> Option<MaskShape> {
                 width,
                 height,
             },
-        ) => (*x, *y, *width, *height),
-        _ => (0.3, 0.3, 0.4, 0.4),
+            placed,
+        )) => ((*x, *y, *width, *height), placed.clone()),
+        _ => ((0.3, 0.3, 0.4, 0.4), Some(Vec::new())),
     };
     match tool {
-        Tool::Rectangle => Some(MaskShape::Rectangle {
-            x,
-            y,
-            width,
-            height,
-        }),
-        Tool::Ellipse => Some(MaskShape::Ellipse {
-            x,
-            y,
-            width,
-            height,
-        }),
+        Tool::Rectangle => Some((
+            MaskShape::Rectangle {
+                x,
+                y,
+                width,
+                height,
+            },
+            placed,
+        )),
+        Tool::Ellipse => Some((
+            MaskShape::Ellipse {
+                x,
+                y,
+                width,
+                height,
+            },
+            placed,
+        )),
         Tool::Draw => None,
     }
 }
@@ -290,7 +344,7 @@ fn render_row(
                 .on_hover_text(hover)
                 .clicked()
             {
-                if let Some(shape) = shaped(tool, mask) {
+                if let Some((shape, placed)) = shaped(tool, mask) {
                     set_mask(
                         actions,
                         owner,
@@ -298,6 +352,7 @@ fn render_row(
                             shape,
                             feather: mask.map_or(0.0, |m| m.feather),
                             invert: mask.is_some_and(|m| m.invert),
+                            placed,
                         }),
                     );
                 }
@@ -480,25 +535,49 @@ pub(super) fn handle_preview(
     }
     let square = ui.input(|i| i.modifiers.shift);
     let drawn = drawn_shape(&edit, square, rect.size());
+    // Where the mask there is, is in the frame (it is on the layer's
+    // picture, which may have been moved since it was drawn).
+    let in_frame = edit.owner.in_frame(data);
+    // The frame the button goes down on the picture: the layer as it is
+    // placed in THIS picture is what the stroke is drawn on (egui tells of
+    // the drag a frame or more later, and its first point is from here).
+    if held && !edit.pressed {
+        edit.pressed = true;
+        edit.drawn_on = edit.owner.layer_placed(data);
+        edit.feather_then = mask.map_or(0.0, |m| m.feather * in_frame.stretch());
+    }
     if response.drag_stopped() {
         if let Some(shape) = drawn.clone() {
+            // Drawn on the frame as it is seen: sent with how the layer was
+            // placed in the picture when the button went down (the layer
+            // may be moved — over the API — while it is drawn, or before
+            // this arrives). Its edge about as soft
+            // on the screen as the one before: exactly, where the layer has
+            // been scaled evenly since that one was drawn.
             set_mask(
                 actions,
                 &edit.owner,
                 Some(EffectMask {
                     shape,
-                    feather: mask.map_or(0.0, |m| m.feather),
+                    feather: edit.feather_then,
                     invert: mask.is_some_and(|m| m.invert),
+                    placed: edit.drawn_on.clone(),
                 }),
             );
         }
         edit.drag.clear();
     }
+    // Let go — whatever came of the stroke: the next is of its own frame.
+    if !held {
+        edit.pressed = false;
+        edit.drawn_on = None;
+    }
 
-    // The shape as it is, or as it is being drawn.
-    let showing = drawn.as_ref().or(mask.map(|m| &m.shape));
-    if let Some(shape) = showing {
-        outline(ui, rect, shape);
+    // The shape as it is being drawn, or as it is — where it is now.
+    match (&drawn, mask) {
+        (Some(shape), _) => outline(ui, rect, shape, &Affine::IDENTITY),
+        (None, Some(mask)) => outline(ui, rect, &mask.shape, &in_frame),
+        (None, None) => {}
     }
     set_editing(ui.ctx(), Some(edit));
     Picture::Mask
@@ -538,15 +617,21 @@ fn drawn_shape(edit: &Editing, square: bool, screen: egui::Vec2) -> Option<MaskS
                 },
                 feather: 0.0,
                 invert: false,
+                placed: None,
             };
             area.sanitized().map(|m| m.shape)
         }
     }
 }
 
-/// The mask's outline over the picture.
-fn outline(ui: &egui::Ui, rect: egui::Rect, shape: &MaskShape) {
-    let at = |x: f32, y: f32| rect.left_top() + egui::vec2(x * rect.width(), y * rect.height());
+/// The mask's outline over the picture: each of its points where
+/// `in_frame` says it is in the frame (a mask on a layer's picture is
+/// where the layer is; a rectangle on a layer that is turned is turned).
+fn outline(ui: &egui::Ui, rect: egui::Rect, shape: &MaskShape, in_frame: &Affine) {
+    let at = |x: f32, y: f32| {
+        let [x, y] = in_frame.apply([x, y]);
+        rect.left_top() + egui::vec2(x * rect.width(), y * rect.height())
+    };
     let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 210, 60));
     let painter = ui.painter_at(rect);
     match shape {
@@ -556,12 +641,8 @@ fn outline(ui: &egui::Ui, rect: egui::Rect, shape: &MaskShape) {
             width,
             height,
         } => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(at(*x, *y), at(x + width, y + height)),
-                0.0,
-                stroke,
-                egui::StrokeKind::Middle,
-            );
+            let corners = vec![at(*x, *y), at(x + width, *y), at(x + width, y + height), at(*x, y + height)];
+            painter.add(egui::Shape::closed_line(corners, stroke));
         }
         MaskShape::Ellipse {
             x,
@@ -596,6 +677,9 @@ mod tests {
             owner: MaskOwner::Effect("fx".into()),
             tool,
             drag,
+            pressed: false,
+            drawn_on: None,
+            feather_then: 0.0,
             seen: 0,
             had: false,
             show: std::path::PathBuf::new(),
@@ -685,6 +769,128 @@ mod tests {
         assert!(editing(&harness.ctx).is_none(), "the drawing is over");
     }
 
+    /// A stroke is of the picture the button went down on: the layer moved
+    /// (over the API) between the press and the frame egui calls it a drag,
+    /// and again before the button is let go, the mask is sent with how the
+    /// layer was placed — and how soft the mask there looked — at the
+    /// press. A click sets nothing, and the stroke after it is of its own
+    /// press.
+    #[test]
+    fn a_stroke_is_kept_with_how_its_layer_was_placed_when_the_button_went_down() {
+        use egui_kittest::kittest::Queryable;
+        let placed_at = |x: f32| Placement {
+            pos: [x, 0.25],
+            scale: [0.5, 0.5],
+            rotation: 0.0,
+            flip: [false, false],
+        };
+        let scaled = |by: f32| Affine { a: by, b: 0.0, tx: 0.0, c: 0.0, d: by, ty: 0.0 };
+        let mut fixture = UIData::test_fixture();
+        let deck = fixture.channels[0].decks[0].clone();
+        let effect = deck.effects[0].0.clone();
+        let owner = MaskOwner::Effect(effect.clone());
+        // A mask there already, its edge 12 soft — seen half as big.
+        fixture.effect_masks.insert(
+            effect.clone(),
+            EffectMask {
+                shape: MaskShape::Rectangle { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+                feather: 12.0,
+                invert: false,
+                placed: Some(Vec::new()),
+            },
+        );
+        let data = std::rc::Rc::new(std::cell::RefCell::new(fixture));
+        let stands = |x: f32, seen: f32| {
+            let mut data = data.borrow_mut();
+            data.layer_placed.insert(deck.uuid.clone(), vec![placed_at(x)]);
+            data.mask_frames.insert(effect.clone(), scaled(seen));
+        };
+        stands(0.25, 0.5);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(400.0, 300.0))
+            .build_ui_state(
+                {
+                    let (data, deck) = (data.clone(), deck.clone());
+                    move |ui, sent: &mut Vec<EngineCommand>| {
+                        let (_, response) = ui.allocate_exact_size(
+                            egui::vec2(320.0, 180.0),
+                            egui::Sense::click_and_drag(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Picture")
+                        });
+                        let mut actions = UIActions::new();
+                        handle_preview(ui, &response, (0, Some(&deck)), false, &data.borrow(), &mut actions);
+                        sent.append(&mut actions.commands);
+                    }
+                },
+                Vec::new(),
+            );
+        harness.run();
+        start(&harness.ctx, &owner, Tool::Rectangle, &data.borrow());
+        harness.run();
+        let picture = harness.get_by_label("Picture").rect();
+        // (Down the picture as it goes across: a shape has a height.)
+        let at = |x: f32| picture.left_top() + egui::vec2(x * picture.width(), x * picture.height());
+        let let_go = |harness: &mut egui_kittest::Harness<'_, Vec<EngineCommand>>, x: f32| {
+            harness.event(egui::Event::PointerButton {
+                pos: at(x),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run();
+        };
+        // The button down at 0.2, the layer at 0.25 …
+        harness.hover_at(at(0.2));
+        harness.run();
+        harness.drag_at(at(0.2));
+        harness.run();
+        // … moved before the pointer has: no drag yet …
+        stands(0.4, 1.0);
+        harness.run();
+        harness.hover_at(at(0.4));
+        harness.run();
+        // … and again before it is let go.
+        stands(0.6, 2.0);
+        harness.hover_at(at(0.6));
+        harness.run();
+        let_go(&mut harness, 0.6);
+        let sent = std::mem::take(harness.state_mut());
+        let [EngineCommand::SetEffectMask { effect_uuid, mask: Some(mask) }] = sent.as_slice() else {
+            panic!("one mask set: {sent:?}");
+        };
+        assert_eq!(*effect_uuid, effect);
+        assert_eq!(mask.placed, Some(vec![placed_at(0.25)]), "as the layer stood at the press");
+        assert!((mask.feather - 6.0).abs() < 1e-4, "as soft as it looked then: {}", mask.feather);
+        let MaskShape::Rectangle { x, width, .. } = mask.shape else {
+            panic!("a rectangle: {:?}", mask.shape);
+        };
+        assert!((x - 0.2).abs() < 0.01 && (width - 0.4).abs() < 0.01, "from the press: {x} {width}");
+
+        // A click: nothing set, and nothing of it kept.
+        stands(0.1, 1.0);
+        harness.hover_at(at(0.3));
+        harness.run();
+        harness.drag_at(at(0.3));
+        harness.run();
+        let_go(&mut harness, 0.3);
+        assert!(harness.state().is_empty(), "a click sets no mask: {:?}", harness.state());
+        // The stroke after it is of its own press.
+        stands(0.7, 1.0);
+        harness.run();
+        harness.drag_at(at(0.3));
+        harness.run();
+        harness.hover_at(at(0.5));
+        harness.run();
+        let_go(&mut harness, 0.5);
+        let sent = std::mem::take(harness.state_mut());
+        let [EngineCommand::SetEffectMask { mask: Some(mask), .. }] = sent.as_slice() else {
+            panic!("one mask set: {sent:?}");
+        };
+        assert_eq!(mask.placed, Some(vec![placed_at(0.7)]), "its own press's");
+    }
+
     /// A layer's own mask is set on the layer; an effect's on the effect.
     #[test]
     fn a_layers_mask_goes_to_the_layer() {
@@ -698,6 +904,7 @@ mod tests {
             },
             feather: 0.0,
             invert: false,
+            placed: None,
         };
         set_mask(&mut actions, &MaskOwner::Layer("dk000001".into()), Some(mask.clone()));
         set_mask(&mut actions, &MaskOwner::Effect("fx000001".into()), Some(mask));
@@ -742,6 +949,44 @@ mod tests {
             panic!("an ellipse");
         };
         assert!((width * screen.x - height * screen.y).abs() < 1e-3);
+    }
+
+    /// A rectangle or an ellipse picked with nothing drawn yet is put in
+    /// the middle of the PICTURE — a small layer in a corner gets it on
+    /// itself, not in the middle of the frame where it is not: it is taken
+    /// as drawn on a layer that fills the frame. Picked for a mask that is
+    /// one of the two already, it is where that one is, drawn on the layer
+    /// as that one was.
+    #[test]
+    fn a_shape_picked_is_put_in_the_middle_of_the_picture() {
+        let middle = |shape: &MaskShape| {
+            matches!(shape, MaskShape::Rectangle { x, y, width, height } | MaskShape::Ellipse { x, y, width, height }
+                if (*x, *y, *width, *height) == (0.3, 0.3, 0.4, 0.4))
+        };
+        let (shape, placed) = shaped(Tool::Ellipse, None).expect("an ellipse");
+        assert!(middle(&shape));
+        assert_eq!(placed, Some(Vec::new()), "as on a layer that fills the frame");
+        let small = Placement { pos: [0.25, 0.25], scale: [0.5, 0.5], rotation: 0.0, flip: [false, false] };
+        let drawn = EffectMask {
+            shape: MaskShape::Path { points: vec![[0.1, 0.1], [0.9, 0.1], [0.5, 0.9]] },
+            feather: 0.0,
+            invert: false,
+            placed: Some(vec![small]),
+        };
+        let (shape, placed) = shaped(Tool::Rectangle, Some(&drawn)).expect("a rectangle");
+        assert!(middle(&shape), "an outline has no rectangle to keep");
+        assert_eq!(placed, Some(Vec::new()));
+        for placed in [Some(vec![small]), Some(Vec::new()), None] {
+            let there = EffectMask {
+                shape: MaskShape::Rectangle { x: 0.1, y: 0.2, width: 0.3, height: 0.4 },
+                placed: placed.clone(),
+                ..drawn.clone()
+            };
+            let (shape, as_placed) = shaped(Tool::Ellipse, Some(&there)).expect("an ellipse");
+            assert_eq!(shape, MaskShape::Ellipse { x: 0.1, y: 0.2, width: 0.3, height: 0.4 });
+            assert_eq!(as_placed, placed, "drawn on the layer as the mask was");
+        }
+        assert_eq!(shaped(Tool::Draw, None), None);
     }
 
     #[test]

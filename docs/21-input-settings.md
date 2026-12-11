@@ -223,6 +223,18 @@ too — a mask is drawn only on the picture of the layer it belongs to — and s
 does closing the window, showing a screen on the picture, undoing the mask, or
 opening another show.
 
+A mask on a layer's effect is **on the layer's picture**: it is drawn where
+you see it, and from then on it moves, scales, turns and mirrors with the
+layer. A key kept to one person on a green screen stays round that person
+when the layer is made small and put in a corner; a blur over a face stays on
+the face. Its soft edge scales with it. (An input's or Main's effect has no
+picture to move: its mask stays where it is in the frame. On a layer whose
+Transform repeats or mirrors the picture across the frame — **Wrap** — the
+mask goes with the whole pattern, and is not itself repeated (draw it on the
+middle copy). Where a
+modulation moves the layer, the mask goes where the layer is set to be, not
+with the modulation on top.)
+
 A mask is kept with the show and copied with its effect
 (`PUT /api/effects/{uuid}/mask` sets or clears it).
 
@@ -236,11 +248,27 @@ picture — with **Feather** for a soft edge that fades the layer out rather
 than darkening it. **Invert** keeps only the shape instead, the rest of the
 layer gone. **None** takes it away.
 
-The shape is placed on the layer's frame as you see it in Input Settings, so
-it stays where it was drawn when the layer is moved or scaled. It goes
-through everything on the layer — its effects, its border — and is kept with
-the show (`PUT /api/decks/{uuid}/mask` sets or clears it). For a circle with
-a ring round it, the Border's **Circle** is simpler.
+The shape is drawn where you see it in Input Settings, and is **on the
+layer's picture** from then on: move the layer, make it smaller, turn or
+mirror it, and its mask goes with it — a shape drawn round a person stays
+round that person. A rectangle or an ellipse picked before anything is drawn
+appears in the middle of the picture, wherever the layer is. It goes through
+everything on the layer — its effects, its border — and is kept with the
+show (`PUT /api/decks/{uuid}/mask` sets or clears it). For a circle with a
+ring round it, the Border's **Circle** is simpler.
+
+Shows saved before masks went with their layers open looking the same, to
+the pixel: each mask is taken as drawn on its layer as the layer stands when
+the show is opened, and goes with it from there.
+
+Over the API a mask's positions are UV of the frame as it is seen at that
+moment (0, 0 the top left; 1, 1 the bottom right), and it is taken as drawn
+on the layer as it is placed then. `GET /api/state` shows each mask as it
+was drawn, with `placed` — how the layer was placed at that moment (each of
+its Transforms: `pos`, `scale`, `rotation`, `flip`) — and, as
+`mask_in_frame`, where a point of the mask is in the layer's frame now:
+`[a, b, tx, c, d, ty]`, the point (x, y) at (a·x + b·y + tx, c·x + d·y +
+ty). A mask put back with its `placed` is the same mask.
 
 ### Green screen
 
@@ -353,7 +381,7 @@ when a capture box's picture or sound has stuck after its source changed.
 Under **📹 Camera picture**, a camera layer shows its **Signal** as its
 pictures say: size, the rate they come at, pixel format, colour matrix and
 the range they are read in — `1920×1200 · 60.00 fps · yuvs · BT.709 · video
-range` for a Magewell. Two things are pointed out when they do not match:
+range` for a Magewell. Three things are pointed out when they do not match:
 
 - **Darks well below video black** in a picture read as video range: the
   source may send full range (an ATEM's USB picture does), its shadows
@@ -366,7 +394,24 @@ range` for a Magewell. Two things are pointed out when they do not match:
   the camera offers one) opens it again at that; or set the source to the
   camera's rate.
 
-`GET /api/state` has it for each camera layer as `camera_signal`.
+- **Pictures that repeat**: "Of the about 60 frames a second arriving from
+  this input, only about 30 are new pictures: each picture arrives twice." A
+  camera that records at 25 or 30 frames a second with its HDMI output at 50
+  or 60 sends every picture twice: the signal says 60, sixty frames arrive,
+  nothing is dropped anywhere — and a camera move looks as at 30, wherever
+  the picture goes. Nothing in the show can put back pictures that did not
+  come; where it is the camera's doing, it is set on the camera (its
+  recording or output frame rate). Nida tells it from the frames themselves
+  as they are handed over — a frame sent again over a digital link is the
+  same numbers, a new one is not — and only where same and new follow each
+  other in a steady pattern for a couple of seconds. It says nothing of a
+  picture that stands still, of slides, of a frame repeated now and then, or
+  where it cannot tell for sure (a sender that changes its repeats a
+  little). Cameras and capture devices; not NDI or stream inputs.
+
+`GET /api/state` has it for each camera layer as `camera_signal`
+(`repeats` there is `[new pictures, frames]` — `[1, 2]` for each picture
+twice — present only where pictures repeat).
 
 ### Format
 

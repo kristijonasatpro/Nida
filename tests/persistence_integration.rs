@@ -2128,6 +2128,7 @@ fn an_effects_mask_is_kept_through_save_and_load() {
         },
         feather: 40.0,
         invert: true,
+        placed: None,
     };
     assert!(matches!(
         send_cmd(
@@ -2153,6 +2154,7 @@ fn an_effects_mask_is_kept_through_save_and_load() {
                     },
                     feather: 0.0,
                     invert: false,
+                    placed: None,
                 }),
             },
         ),
@@ -2172,7 +2174,8 @@ fn an_effects_mask_is_kept_through_save_and_load() {
         .flat_map(|c| c.decks.iter().flat_map(|d| d.effects.clone()))
         .find(|e| e.uuid == effect)
         .and_then(|e| e.mask);
-    assert_eq!(kept, Some(mask));
+    // (With how the layer was placed when it was set: filling the frame.)
+    assert_eq!(kept, Some(EffectMask { placed: Some(Vec::new()), ..mask }));
 }
 
 /// A layer's own mask is kept with the show, its effect still last.
@@ -2200,6 +2203,7 @@ fn a_layers_mask_is_kept_through_save_and_load() {
         },
         feather: 25.0,
         invert: true,
+        placed: None,
     };
     assert!(matches!(
         send_cmd(
@@ -2228,7 +2232,244 @@ fn a_layers_mask_is_kept_through_save_and_load() {
         .effects;
     let last = effects.last().expect("effects");
     assert_eq!(last.name, LAYER_MASK_EFFECT);
-    assert_eq!(last.mask, Some(mask));
+    assert_eq!(last.mask, Some(EffectMask { placed: Some(Vec::new()), ..mask }));
+}
+
+/// Put `mask` in place of every effect's mask in a show's file: how many.
+fn put_masks(value: &mut serde_json::Value, mask: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(fields) => {
+            let mut put_in = 0;
+            if fields.get("mask").is_some_and(|m| m.get("shape").is_some()) {
+                fields.insert("mask".into(), mask.clone());
+                put_in += 1;
+            }
+            put_in + fields.values_mut().map(|v| put_masks(v, mask)).sum::<usize>()
+        }
+        serde_json::Value::Array(items) => items.iter_mut().map(|v| put_masks(v, mask)).sum(),
+        _ => 0,
+    }
+}
+
+/// A show saved by a Nida whose masks were of the frame and said nothing of
+/// how the layer was placed: opened, each mask is taken as drawn on its
+/// layer as the layer stands — not a number of the mask changed, the same
+/// picture as before — and saved so; from there it goes with the layer. (A
+/// layer made small, turned and put in a corner, in a show of a size that
+/// does not divide evenly, its mask soft-edged.)
+#[test]
+fn an_older_shows_mask_is_taken_as_drawn_on_the_layer_as_it_stands() {
+    use varda::engine::value::mask::{EffectMask, MaskShape, Placement, LAYER_MASK_EFFECT};
+    let tmp = TempDir::new().unwrap();
+    let Some(mut app) = headless_app_in(tmp.path()) else {
+        return;
+    };
+    fire(&mut app, EngineCommand::SetRenderResolution { width: 1920, height: 1081 });
+    let ch = channel_uuid(&mut app, 0);
+    let deck = match send_cmd(
+        &mut app,
+        EngineCommand::AddSolidColorDeck {
+            channel_uuid: ch,
+            color: [1.0, 0.0, 0.0, 1.0],
+        },
+    ) {
+        CommandResult::OkWithId { uuid } => uuid,
+        other => panic!("{other:?}"),
+    };
+    let effects = |app: &VardaApp| {
+        app.build_engine_state()
+            .mixer
+            .channels
+            .iter()
+            .flat_map(|c| &c.decks)
+            .find(|d| d.uuid == deck)
+            .expect("the layer")
+            .effects
+            .clone()
+    };
+    let transform = effects(&app).iter().find(|e| e.name == "transform").expect("Transform").uuid.clone();
+    for (name, value) in [("pos_x", 0.25), ("pos_y", 0.25), ("scale", 0.5), ("rotation", 0.4)] {
+        fire(
+            &mut app,
+            EngineCommand::SetEffectParam {
+                effect_uuid: transform.clone(),
+                name: name.into(),
+                value: varda::params::ParamValue::Float(value),
+            },
+        );
+    }
+    let placed = Placement {
+        pos: [0.25, 0.25],
+        scale: [0.5, 0.5],
+        rotation: 0.4,
+        flip: [false, false],
+    };
+    // In the frame, over a part of the small layer.
+    let of_the_frame = EffectMask {
+        shape: MaskShape::Ellipse {
+            x: 0.6,
+            y: 0.6,
+            width: 0.2,
+            height: 0.25,
+        },
+        feather: 40.0,
+        invert: false,
+        placed: None,
+    };
+    assert!(matches!(
+        send_cmd(
+            &mut app,
+            EngineCommand::SetLayerMask {
+                deck_uuid: deck.clone(),
+                mask: Some(of_the_frame.clone()),
+            },
+        ),
+        CommandResult::OkWithId { .. }
+    ));
+    let as_set = effects(&app).last().and_then(|e| e.mask.clone()).expect("the mask");
+    assert_eq!(as_set, EffectMask { placed: Some(vec![placed]), ..of_the_frame.clone() });
+    app.save_workspace(&UILayoutState::default()).expect("save workspace");
+    drop(app);
+
+    // As the older Nida wrote it: nothing said of the layer's placement.
+    let scene_file = tmp.path().join(".varda").join("scene.json");
+    let saved = std::fs::read_to_string(&scene_file).expect("the show's file");
+    assert!(saved.contains("\"placed\""), "saved with how the layer was placed");
+    let mut show: serde_json::Value = serde_json::from_str(&saved).expect("json");
+    let older = serde_json::to_value(&of_the_frame).expect("json");
+    assert!(older.get("placed").is_none());
+    assert_eq!(put_masks(&mut show, &older), 1, "the one mask of the show");
+    std::fs::write(&scene_file, serde_json::to_string_pretty(&show).expect("json")).expect("written");
+
+    let Some(mut app2) = headless_app_in(tmp.path()) else {
+        return;
+    };
+    let _ = app2.load_workspace();
+    let last = effects(&app2).last().expect("effects").clone();
+    assert_eq!(last.name, LAYER_MASK_EFFECT);
+    assert_eq!(last.mask, Some(as_set), "as drawn, on the layer as it stands");
+    // Where it was, to the pixel: every point of it where it says.
+    let in_frame = last.mask_in_frame.expect("where the mask is");
+    for (got, want) in in_frame.iter().zip([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]) {
+        assert!((got - want).abs() < 1e-6, "{in_frame:?}");
+    }
+}
+
+/// An older show's mask on an effect BEFORE Transform was looked up on the
+/// picture before it was placed — it showed where Transform took it, not
+/// where its numbers say in the frame. Opened, it is kept with the placement
+/// before its effect (none), so it shows exactly there still — and, on the
+/// picture, goes with the layer as it always did.
+#[test]
+fn an_older_shows_mask_before_transform_opens_where_it_was() {
+    use varda::engine::value::mask::{EffectMask, MaskShape};
+    let tmp = TempDir::new().unwrap();
+    let Some(mut app) = headless_app_in(tmp.path()) else {
+        return;
+    };
+    let ch = channel_uuid(&mut app, 0);
+    let deck = match send_cmd(
+        &mut app,
+        EngineCommand::AddSolidColorDeck {
+            channel_uuid: ch,
+            color: [1.0, 1.0, 1.0, 1.0],
+        },
+    ) {
+        CommandResult::OkWithId { uuid } => uuid,
+        other => panic!("{other:?}"),
+    };
+    let invert = match send_cmd(
+        &mut app,
+        EngineCommand::AddEffect {
+            target: varda::engine::EffectTarget::Deck(deck.clone()),
+            shader_name: "invert".into(),
+        },
+    ) {
+        CommandResult::OkWithId { uuid } => uuid,
+        other => panic!("{other:?}"),
+    };
+    // crop, transform, invert → crop, invert, transform.
+    fire(
+        &mut app,
+        EngineCommand::MoveEffect {
+            target: varda::engine::EffectTarget::Deck(deck.clone()),
+            from_idx: 2,
+            to_idx: 1,
+        },
+    );
+    let effects = |app: &VardaApp| {
+        app.build_engine_state()
+            .mixer
+            .channels
+            .iter()
+            .flat_map(|c| &c.decks)
+            .find(|d| d.uuid == deck)
+            .expect("the layer")
+            .effects
+            .clone()
+    };
+    assert_eq!(effects(&app).iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["crop", "invert", "transform"]);
+    let transform = effects(&app)[2].uuid.clone();
+    for (name, value) in [("pos_x", 0.25), ("pos_y", 0.25), ("scale", 0.5)] {
+        fire(
+            &mut app,
+            EngineCommand::SetEffectParam {
+                effect_uuid: transform.clone(),
+                name: name.into(),
+                value: varda::params::ParamValue::Float(value),
+            },
+        );
+    }
+    let mask = EffectMask {
+        shape: MaskShape::Rectangle {
+            x: 0.1,
+            y: 0.3,
+            width: 0.3,
+            height: 0.4,
+        },
+        feather: 0.0,
+        invert: false,
+        placed: None,
+    };
+    assert!(matches!(
+        send_cmd(
+            &mut app,
+            EngineCommand::SetEffectMask {
+                effect_uuid: invert.clone(),
+                mask: Some(mask.clone()),
+            },
+        ),
+        CommandResult::Ok
+    ));
+    app.save_workspace(&UILayoutState::default()).expect("save workspace");
+    drop(app);
+    // As the older Nida kept it: those numbers, on the picture before it is
+    // placed, nothing said of a placement.
+    let scene_file = tmp.path().join(".varda").join("scene.json");
+    let mut show: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&scene_file).expect("the show's file")).expect("json");
+    assert_eq!(put_masks(&mut show, &serde_json::to_value(&mask).expect("json")), 1);
+    std::fs::write(&scene_file, serde_json::to_string_pretty(&show).expect("json")).expect("written");
+
+    let Some(mut app2) = headless_app_in(tmp.path()) else {
+        return;
+    };
+    let _ = app2.load_workspace();
+    let opened = effects(&app2)[1].clone();
+    assert_eq!(
+        opened.mask,
+        Some(EffectMask {
+            placed: Some(Vec::new()),
+            ..mask
+        }),
+        "kept with the placement before its effect: none"
+    );
+    // Where it shows in the finished frame: where Transform takes the
+    // picture — half the size, in the bottom right quarter.
+    let in_frame = opened.mask_in_frame.expect("where the mask is");
+    for (got, want) in in_frame.iter().zip([0.5, 0.0, 0.5, 0.0, 0.5, 0.5]) {
+        assert!((got - want).abs() < 1e-5, "{in_frame:?}");
+    }
 }
 
 /// A channel deleted while buses point at it — on Preview, on Program, left

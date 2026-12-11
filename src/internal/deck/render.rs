@@ -481,6 +481,8 @@ impl Deck {
         );
         let generator_phase_times = self.phase_accumulators;
 
+        // A mask on the picture goes where Transform has put the picture.
+        self.place_masks();
         let mut enabled_effects = self.drawn_effects(modulation);
         // A picture cropped, moved and scaled is drawn straight into its
         // place: the pass that draws it does those, not passes after it.

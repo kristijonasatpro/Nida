@@ -602,6 +602,7 @@ fn a_masked_effect_on_a_covered_layer() {
         },
         feather: 80.0,
         invert: false,
+        placed: None,
     });
     background.add_effect(invert);
     let pip = framed(&ctx, solid(&ctx, [0.1, 0.2, 0.9, 1.0]), |_, t| {

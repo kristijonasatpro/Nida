@@ -12,6 +12,7 @@
 mod avf;
 #[cfg(target_os = "macos")]
 mod blackmagic;
+mod different;
 
 use anyhow::{Context, Result};
 #[cfg(not(target_os = "macos"))]
@@ -371,6 +372,9 @@ pub(crate) struct Sink {
     /// What its pictures say of the signal, lately (see
     /// [`Sink::note_signal`]).
     signal: Mutex<Option<SignalSeen>>,
+    /// Its frames told one from the next as they come: how many are new
+    /// pictures (see [`different`]).
+    different: Mutex<different::Different>,
 }
 
 /// What a camera's pictures say of its signal, as its capture reads them
@@ -614,6 +618,7 @@ impl Default for Sink {
             label: OnceLock::new(),
             newest: AtomicBool::new(false),
             signal: Mutex::default(),
+            different: Mutex::default(),
         }
     }
 }
@@ -663,6 +668,15 @@ impl Sink {
             below_black,
             shown_again: self.shown_again.load(Ordering::Relaxed),
             left_out: self.left_out.load(Ordering::Relaxed),
+            // (The lock is held to copy the last frames' answers out, not
+            // while a pattern is looked for in them.)
+            repeats: self
+                .different
+                .lock()
+                .ok()
+                .map(|different| different.lately())
+                .and_then(|lately| lately.repeats())
+                .map(|repeats| [repeats.new, repeats.frames]),
         })
     }
 
@@ -715,6 +729,11 @@ impl Sink {
     /// [`Self::put`], with how the capture called back with it, for the trace.
     pub(crate) fn put_called(&self, frame: Frame, at: f64, call: Option<CallBack>) {
         use crate::renderer::present_trace::{Step, TRACE};
+        // Told from the frame before, as it comes and before anything is
+        // done with it: a camera may send each picture more than once.
+        if let Ok(mut different) = self.different.lock() {
+            different.saw(&frame);
+        }
         // The pictures let go are dropped here, the pictures no longer held:
         // the show's frame waits for them (see `take`).
         let let_go = self
@@ -929,6 +948,10 @@ impl Sink {
             pictures.forget_lost();
             self.shown_again.store(0, Ordering::Relaxed);
             self.left_out.store(0, Ordering::Relaxed);
+        }
+        // What its frames were like says nothing of the ones to come.
+        if let Ok(mut different) = self.different.lock() {
+            different.forget();
         }
         self.arrivals
             .lock()

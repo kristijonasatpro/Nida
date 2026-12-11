@@ -338,7 +338,7 @@ varda [OPTIONS]
 
     --headless              Run without UI window (API-only control)
     --port <PORT>           HTTP API port (default: 8080)
-    --fps <FPS>             Target render FPS in headless mode (default: 60)
+    --fps <FPS>             Target render FPS (default: 60) for a show with no rate saved
     --workspace <DIR>       Workspace root directory (default: current directory)
     --scene <PATH>          Scene file to load (default: .varda/scene.json)
     --stage <PATH>          Stage file to load (default: .varda/stage.json)

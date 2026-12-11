@@ -60,13 +60,13 @@ sign with theirs.) Until then, the picture goes back one of three ways:
    - Sound: if NDI Virtual Input adds a microphone on your Mac too, give the
      NDI output's **Audio:** the call's bus (next section) and choose that
      microphone in the call app. NDI documents only its camera on a Mac, so
-     check it in rehearsal. Otherwise use a virtual audio cable (below).
+     check it in rehearsal. Otherwise use Nida Audio (below).
 2. **Through OBS** — if OBS's **Virtual Camera** already shows in the call
    app, add a **+ Windowed** output ([Outputs](07-outputs.md#creating-an-output))
    showing Main, capture that window in OBS (macOS Screen Capture, the
    window) and **Start Virtual Camera** in OBS. Keep the window open, not
    minimised; OBS adds a little delay. OBS's camera carries no sound: use a
-   virtual audio cable (below).
+   Nida Audio (below).
 3. **Over HDMI** — an output on a spare HDMI port
    ([Outputs](07-outputs.md#output-targets)) into a USB capture device the Mac
    takes as a webcam. Choose it as the call's camera. For the sound, make the
@@ -77,9 +77,29 @@ sign with theirs.) Until then, the picture goes back one of three ways:
    input on its programme with only that input's sound up, or the guest hears
    the switcher's mix.
 
-**Virtual audio cable** — play the call's bus on **BlackHole 2ch** (free,
-installed once with the Mac's password) by picking it as that bus's **Plays
-on**, and choose BlackHole as the call app's microphone.
+**Nida Audio** — Nida's own sound device for this: whatever plays on it,
+another app hears as a microphone called **Nida Audio**. Play the call's bus
+on it (the bus's ⚙ → **Plays on: Nida Audio**) and choose **Nida Audio** as
+the microphone in the call app — Zoom, Teams, or a web page in Chrome (the
+lock icon → Microphone). A web page with no choice of microphone, as in
+Safari, takes the Mac's input: System Settings → Sound → Input → Nida Audio.
+
+- **Installed once.** Audio Mixer → a bus's ⚙ → **Install Nida Audio…**;
+  macOS asks for the Mac's password. The device is in the lists after the
+  Mac is next restarted — do it on a day without a show. Until it is
+  installed the button stays there; a Nida that finds another Nida's driver
+  on the Mac offers **Update Nida Audio…**.
+- **Two of them**, Nida Audio and Nida Audio 2, for two mixes at once: a
+  call on one, a web page that writes live subtitles on the other.
+- Two channels at 48 kHz, no volume of its own: what the bus plays is what
+  the app hears, and silence when nothing plays on it.
+- Nida lists it among its own sound inputs too. Added as an input it is
+  sent to no bus, and shows on its meter what the other app hears. **Never
+  send it to a bus that plays on it** — the bus would hear itself.
+- To take it off the Mac: delete `NidaAudio.driver` from
+  `/Library/Audio/Plug-Ins/HAL` (the Mac's password) and restart the Mac.
+
+Another virtual audio cable, such as BlackHole 2ch, is used the same way.
 
 ## The call must not hear itself
 

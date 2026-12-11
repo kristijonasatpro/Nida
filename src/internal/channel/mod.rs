@@ -580,6 +580,17 @@ pub struct Channel {
     /// another, none only in parts — set by the mixer each frame for a
     /// channel in a merge, whose layers move and uncover one another.
     pub draw_every_deck: bool,
+    /// Whether the mixer drew it for what is seen — every frame — in the
+    /// frame before (its own note; see `layers_due`).
+    pub was_needed: bool,
+    /// Every layer is due this frame, whatever its own rate: set by the
+    /// mixer for the first frame of a channel drawn every frame again —
+    /// taken to air, cut to a bus's Program — after a tile's or a
+    /// kept-ready input's few draws a second. A layer drawn every sixth
+    /// visit would else show, on air, the picture of a draw up to half a
+    /// second old for some frames more. (Its rate alone is passed over:
+    /// what is drawn, and how, is as on any frame.)
+    pub layers_due: bool,
     /// Draw the first deck and each following one the blend unit composites
     /// (Normal, Add, Screen) in one render pass, which loads and stores the
     /// composite once — not once a deck: ~130 MB a deck at 4K. Off draws each
@@ -778,6 +789,8 @@ impl Channel {
             shown_alone: Vec::new(),
             draw_visible_parts: true,
             draw_every_deck: false,
+            was_needed: false,
+            layers_due: false,
             merge_layer_passes: true,
             layer_passes: 0,
             direct_layers: true,
@@ -1481,6 +1494,7 @@ impl Channel {
                     || should_render
                     || slot.deck.shows_undrawn_part()
                     || self.draw_every_deck
+                    || self.layers_due
                     || settle;
 
                 if should_render {

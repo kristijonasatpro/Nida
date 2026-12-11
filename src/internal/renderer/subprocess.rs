@@ -3590,7 +3590,7 @@ impl FfmpegSubprocess {
                     stderr.log(&label);
                     let frames = counters.written.load(Ordering::Relaxed);
                     log::info!(
-                        "ffmpeg finished: {} ({} frames{}, {:.1}s)",
+                        "ffmpeg finished: {} ({} frames given to the encoder{}, {:.1}s)",
                         label,
                         frames,
                         Self::timeline_summary(
@@ -3683,7 +3683,7 @@ impl FfmpegSubprocess {
                     }
                     stderr.log(&label);
                     log::info!(
-                        "ffmpeg finished: {} ({} frames{}, {:.1}s)",
+                        "ffmpeg finished: {} ({} frames given to the encoder{}, {:.1}s)",
                         label,
                         counters.written.load(Ordering::Relaxed),
                         Self::timeline_summary(
@@ -3715,7 +3715,10 @@ impl FfmpegSubprocess {
             String::new()
         };
         let left = if left_out > 0 {
-            format!(", {left_out} left out (drawn before the take, or for a slot already written)")
+            format!(
+                ", {left_out} more drawn and not used (drawn faster than the file's rate or \
+                 before the take, or let go while the encoder was behind)"
+            )
         } else {
             String::new()
         };

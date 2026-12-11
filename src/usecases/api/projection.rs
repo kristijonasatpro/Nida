@@ -183,6 +183,8 @@ pub(crate) mod tests {
                 channels: vec![ChannelSnapshot {
                     overlay: false,
                     on_air: None,
+                    drawn: String::new(),
+                    drawn_for: vec![],
                     color: None,
                     idx: 0,
                     uuid: "ch-001".into(),
@@ -190,6 +192,7 @@ pub(crate) mod tests {
                     opacity: 1.0,
                     blend_mode: BlendMode::Normal,
                     decks: vec![DeckSnapshot {
+                        placed: Vec::new(),
                         is_html_interactive: false,
                         idx: 0,
                         uuid: "dk-001".into(),

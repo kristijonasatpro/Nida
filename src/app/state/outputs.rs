@@ -1341,6 +1341,30 @@ pub(crate) fn follow_show_rate(
 }
 
 impl VardaApp {
+    /// A show is opened that was saved at `saved` frames a second (none: a
+    /// show from before the rate was saved, or a rate that is none — the
+    /// rate stays as it is): the show runs at it, and all that follows the
+    /// rate with it, as when the rate is set by hand — a Blackmagic output
+    /// kept open from the show before would have stayed in the old rate's
+    /// format.
+    pub(crate) fn open_at_show_rate(&mut self, saved: Option<u32>) {
+        let Some(fps) = saved else {
+            return;
+        };
+        if fps > crate::app::MAX_TARGET_FPS {
+            log::warn!(
+                "The show was saved at {fps} frames a second, which is no rate: it stays at {}",
+                self.target_fps
+            );
+            return;
+        }
+        if fps == self.target_fps {
+            return;
+        }
+        self.set_target_fps(fps);
+        self.blackmagic_follow_show_rate();
+    }
+
     /// The show's rate changed: each Blackmagic output following it put in
     /// the format for the new rate — one running started again in it.
     pub(crate) fn blackmagic_follow_show_rate(&mut self) {
@@ -1763,6 +1787,43 @@ mod tests {
         assert!(!h.active, "no such device to start on");
         assert!(h.keep_running, "still meant to run");
     }
+    /// A show opened at another rate than Nida runs at puts an output kept
+    /// from the show before in the format for it, as the rate menu does —
+    /// and a rate that is none, or no rate saved, changes nothing.
+    #[test]
+    fn a_show_opened_at_its_own_rate_puts_a_following_output_in_its_format() {
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        with_devices(vec![box_with(&[("1080p50", 50.0), ("1080p60", 60.0)])], || {
+            app.set_target_fps(60);
+            let uuid = stopped_on(&mut app, on_box("1080p60", true));
+            app.open_at_show_rate(None);
+            assert_eq!(app.target_fps(), 60, "a show from before the rate was saved");
+            app.open_at_show_rate(Some(4_000_000_000));
+            assert_eq!(app.target_fps(), 60, "no rate at all");
+            assert_eq!(target_of(&app, &uuid), on_box("1080p60", true));
+            app.open_at_show_rate(Some(50));
+            assert_eq!(app.target_fps(), 50);
+            assert_eq!(target_of(&app, &uuid), on_box("1080p50", true));
+            app.open_at_show_rate(Some(0));
+            assert_eq!(app.target_fps(), 0, "uncapped is a rate");
+        });
+    }
+
+    /// The rate asked by the API or `--fps` is no faster than the fastest
+    /// there is: one in the thousands of millions left the show unpaced.
+    #[test]
+    fn a_rate_beyond_the_fastest_is_the_fastest() {
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        app.set_target_fps(u32::MAX);
+        assert_eq!(app.target_fps(), crate::app::MAX_TARGET_FPS);
+        app.set_target_fps(120);
+        assert_eq!(app.target_fps(), 120);
+    }
+
     /// The frame rate menu's command puts a following output in the format
     /// for the new rate.
     #[test]

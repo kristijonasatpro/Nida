@@ -12,6 +12,19 @@ use crate::engine::types::{
     EffectSnapshot, ModulationSourceSnapshot, SequenceStepKindSnapshot, ShaderParamsSnapshot,
 };
 
+/// How often a channel is drawn and what for, as the GPU pop-up says it
+/// in its row (see `ChannelSnapshot::drawn`).
+pub(crate) fn drawn_said(drawn: &str, drawn_for: &[String]) -> String {
+    match drawn {
+        "every_frame" if drawn_for.is_empty() => "every frame".to_string(),
+        "every_frame" => drawn_for.join(", "),
+        "ready" => format!("ready: {}", drawn_for.join(", ")),
+        "tile" => "tile".to_string(),
+        "resting" => "tile, resting".to_string(),
+        _ => "–".to_string(),
+    }
+}
+
 /// Build a `UIData` snapshot from `VardaApp` state + UI layout state + egui texture IDs.
 /// Constructs `EngineState` first, then derives `UIData` from it.
 pub(crate) fn build_ui_data(
@@ -610,12 +623,32 @@ pub(crate) fn build_ui_data(
         .chain(&engine.mixer.master_effects)
         .filter_map(|e| Some((e.uuid.clone(), e.mask.clone()?)))
         .collect();
+    let mask_frames = engine
+        .mixer
+        .channels
+        .iter()
+        .flat_map(|ch| ch.decks.iter().flat_map(|d| &d.effects))
+        .filter_map(|e| {
+            let [a, b, tx, c, d, ty] = e.mask_in_frame?;
+            Some((e.uuid.clone(), crate::engine::value::mask::Affine { a, b, tx, c, d, ty }))
+        })
+        .collect();
+    let layer_placed = engine
+        .mixer
+        .channels
+        .iter()
+        .flat_map(|ch| &ch.decks)
+        .filter(|deck| !deck.placed.is_empty())
+        .map(|deck| (deck.uuid.clone(), deck.placed.clone()))
+        .collect();
     UIData {
         generators: engine.registry.generators,
         broadcast: engine.registry.broadcast,
         filters: engine.registry.filters,
         frames: engine.registry.frames,
         effect_masks,
+        mask_frames,
+        layer_placed,
         shader_count: engine.registry.shader_count,
         channels,
         master_effect_info,
@@ -819,6 +852,7 @@ pub(crate) fn build_ui_data(
                         active_deck_count: ch.active_deck_count,
                         render_time_ms: ch.render_time_ms,
                         tile_rests: resting.contains(&index),
+                        drawn: drawn_said(&ch.drawn, &ch.drawn_for),
                     }
                 })
                 .collect();
@@ -869,6 +903,7 @@ pub(crate) fn build_ui_data(
         target_fps: app.target_fps(),
         frames_in_flight: app.frames_in_flight(),
         control_screen_rate: app.control_screen_rate(),
+        smooth_monitors: app.smooth_monitors(),
         night_shift_off: app.night_shift_off(),
         // Populated by UIRunner after build (history/pending loads live on runner, not app)
         can_undo: false,
@@ -975,6 +1010,25 @@ fn shown_channel_name(name: &str, idx: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// What the GPU pop-up says an input is drawn for, in its row.
+    #[test]
+    fn an_input_drawn_is_said_in_a_few_words() {
+        use super::drawn_said;
+        let why = |reasons: &[&str]| reasons.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(drawn_said("every_frame", &why(&["on air"])), "on air");
+        assert_eq!(
+            drawn_said("every_frame", &why(&["Preview of LED", "cued"])),
+            "Preview of LED, cued"
+        );
+        assert_eq!(drawn_said("every_frame", &[]), "every frame");
+        assert_eq!(drawn_said("ready", &why(&["Preview of LED"])), "ready: Preview of LED");
+        assert_eq!(drawn_said("tile", &[]), "tile");
+        assert_eq!(drawn_said("resting", &[]), "tile, resting");
+        assert_eq!(drawn_said("no", &[]), "–");
+        // (A state from a build that did not say.)
+        assert_eq!(drawn_said("", &[]), "–");
+    }
+
     /// The control window's late frames and the API's are the one figure
     /// (`app::late_frames`), of the show's own frame times: a steady 41 a
     /// second for a show of 60 is about 95 short in five seconds, in both.

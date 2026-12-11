@@ -149,8 +149,12 @@ pub struct LayerMaskBody {
 /// Set or clear a layer's own mask: a shape cut out of it, or kept alone.
 ///
 /// Transparent inside the shape, so what is under the layer shows through;
-/// inverted, only the shape is kept. Answers with the UUID of the effect
-/// carrying it (empty once taken away).
+/// inverted, only the shape is kept. Positions are UV of the frame as it is
+/// seen now; the mask is taken as drawn on the layer as it is placed at
+/// this moment, and moves, scales, turns and mirrors with the layer from
+/// then on (`"placed"` in the mask says how the layer was placed when it
+/// was drawn, as the state gives it back). Answers with the UUID of the
+/// effect carrying it (empty once taken away).
 #[utoipa::path(put, path = "/api/decks/{deck_uuid}/mask", params(("deck_uuid" = String, Path, description = "Deck UUID")), request_body = LayerMaskBody, responses((status = 200, body = crate::usecases::api::ApiReply), (status = 400, description = "The mask has no area"), (status = 404, description = "Deck not found")), tag = "Decks")]
 pub async fn set_layer_mask(
     State(state): State<SharedState>,

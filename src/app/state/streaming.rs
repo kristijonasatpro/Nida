@@ -30,6 +30,9 @@ pub(crate) struct Streaming {
     /// the headless render pass can take it like any output.
     pub(crate) output: Vec<UnifiedOutput>,
     started_at: Option<Instant>,
+    /// The number of the broadcast running, or of the last one: one more at
+    /// every start.
+    pub(crate) broadcast: u64,
     /// When to try the encoder again after it stopped by itself.
     retry_at: Option<Instant>,
     encoder_problem: Option<String>,
@@ -114,12 +117,13 @@ impl super::super::VardaApp {
     /// running is stopped first: it belongs to the workspace being left.
     pub(crate) fn load_stream_settings(&mut self, settings: Option<StreamSettings>) {
         if self.stream_is_on() {
+            log::info!("Stop streaming: a show is being loaded");
             self.cmd_stop_stream();
         }
         self.streaming.settings = settings.unwrap_or_default().normalized();
     }
 
-    fn stream_is_on(&self) -> bool {
+    pub(crate) fn stream_is_on(&self) -> bool {
         !self.streaming.output.is_empty()
     }
 
@@ -170,6 +174,7 @@ impl super::super::VardaApp {
         StreamStatus {
             audio_bus: h.audio_bus.clone(),
             live: true,
+            broadcast: self.streaming.broadcast,
             live_secs: self
                 .streaming
                 .started_at
@@ -422,6 +427,7 @@ impl super::super::VardaApp {
             .filter(|bus| self.audio_mix.bus_name(bus).is_some())
             .or_else(|| self.audio_mix.default_bus().map(str::to_string));
         self.streaming.output = vec![UnifiedOutput::Headless(output)];
+        self.streaming.broadcast += 1;
         self.streaming.encoder_problem = None;
         self.streaming.retry_at = None;
         self.streaming.dropped_seen = 0;

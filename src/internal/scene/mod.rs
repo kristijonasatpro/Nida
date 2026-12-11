@@ -18,6 +18,8 @@ pub mod reidentify;
 // ── Scene (top-level) ──────────────────────────────────────────────
 
 /// Full scene configuration — the root of `.varda/scene.json`.
+// (Each of its switches is one of its own, kept with the show.)
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneConfig {
     /// File format version (for future migrations)
@@ -72,11 +74,30 @@ pub struct SceneConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames_in_flight: Option<u32>,
 
+    /// The show's frame rate (see `EngineCommand::SetTargetFps`; 0 is
+    /// uncapped). Absent in older files, which leave the rate as it is: the
+    /// `--fps` Nida was started with (60), or the rate of the show open
+    /// before. Not saved, a show set to 50 came back at 60 at every start —
+    /// on 50 Hz screens, until somebody saw it (2026-12-09). Anything but
+    /// a whole number here reads as absent: the show opens all the same.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "rate_or_none"
+    )]
+    pub target_fps: Option<u32>,
+
     /// The control window's screen left at its own refresh: Nida does not
     /// set it to the show's rate (see `crate::screen_rate`). Absent — the
     /// default — when it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub free_control_screen: bool,
+
+    /// The Main and Preview monitors mix frames where the control window's
+    /// screen does not fit the show's rate (see `SetSmoothMonitors`).
+    /// Absent — the default — when they step through whole frames.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub smooth_monitors: bool,
 
     /// Night Shift left alone while an output is on a screen: Nida does not
     /// keep it off (see `crate::night_shift`). Absent — the default — when
@@ -131,6 +152,14 @@ pub struct MainConfig {
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
 fn is_fade(transition: &crate::mixer::MainTransition) -> bool {
     *transition == crate::mixer::MainTransition::Fade
+}
+
+/// A show's saved frame rate: a whole number that fits, or none — never a
+/// reason for the show not to open.
+fn rate_or_none<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<u32>, D::Error> {
+    use serde::Deserialize as _;
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(value.as_u64().and_then(|rate| u32::try_from(rate).ok()))
 }
 
 fn default_fade_secs() -> f32 {
@@ -1945,7 +1974,9 @@ mod tests {
             render_height: None,
             render_resolution_auto: false,
             frames_in_flight: None,
+            target_fps: None,
             free_control_screen: false,
+            smooth_monitors: false,
             free_night_shift: false,
             tonemap_mode: crate::renderer::tonemap::TonemapMode::default(),
             active_lut: None,
@@ -2004,7 +2035,9 @@ mod tests {
             render_height: None,
             render_resolution_auto: false,
             frames_in_flight: None,
+            target_fps: None,
             free_control_screen: false,
+            smooth_monitors: false,
             free_night_shift: false,
             tonemap_mode: crate::renderer::tonemap::TonemapMode::default(),
             active_lut: None,
@@ -2048,7 +2081,9 @@ mod tests {
             render_height: None,
             render_resolution_auto: false,
             frames_in_flight: None,
+            target_fps: None,
             free_control_screen: false,
+            smooth_monitors: false,
             free_night_shift: false,
             tonemap_mode: crate::renderer::tonemap::TonemapMode::default(),
             active_lut: None,
@@ -2356,6 +2391,24 @@ mod tests {
         assert!(restored.free_night_shift);
     }
 
+    /// The monitors stepping through whole frames is the default, left out
+    /// of the file; a show that has them mix frames says so, and opens that
+    /// way.
+    #[test]
+    fn smooth_monitors_are_kept_with_the_show() {
+        let scene: SceneConfig = serde_json::from_str(r#"{"version": 2}"#).unwrap();
+        assert!(!scene.smooth_monitors, "an older show: whole frames");
+        let json = serde_json::to_string(&scene).unwrap();
+        assert!(!json.contains("smooth_monitors"), "the default unwritten");
+        let smooth = SceneConfig {
+            smooth_monitors: true,
+            ..scene
+        };
+        let json = serde_json::to_string(&smooth).unwrap();
+        let restored: SceneConfig = serde_json::from_str(&json).unwrap();
+        assert!(restored.smooth_monitors);
+    }
+
     #[test]
     fn deck_config_defaults() {
         let json = r#"{"source": {"type": "SolidColor", "color": [1,0,0,1]}}"#;
@@ -2526,7 +2579,9 @@ mod tests {
             render_height: Some(1080),
             render_resolution_auto: false,
             frames_in_flight: None,
+            target_fps: None,
             free_control_screen: false,
+            smooth_monitors: false,
             free_night_shift: false,
             tonemap_mode: crate::renderer::tonemap::TonemapMode::default(),
             active_lut: None,
@@ -2591,7 +2646,9 @@ mod tests {
             render_height: Some(1080),
             render_resolution_auto: false,
             frames_in_flight: None,
+            target_fps: None,
             free_control_screen: false,
+            smooth_monitors: false,
             free_night_shift: false,
             tonemap_mode: crate::renderer::tonemap::TonemapMode::default(),
             active_lut: None,
@@ -2617,7 +2674,9 @@ mod tests {
             render_height: None,
             render_resolution_auto: false,
             frames_in_flight: None,
+            target_fps: None,
             free_control_screen: false,
+            smooth_monitors: false,
             free_night_shift: false,
             tonemap_mode: crate::renderer::tonemap::TonemapMode::default(),
             active_lut: None,
@@ -2646,7 +2705,9 @@ mod tests {
             render_height: Some(0),
             render_resolution_auto: false,
             frames_in_flight: None,
+            target_fps: None,
             free_control_screen: false,
+            smooth_monitors: false,
             free_night_shift: false,
             tonemap_mode: crate::renderer::tonemap::TonemapMode::default(),
             active_lut: None,

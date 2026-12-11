@@ -345,6 +345,8 @@ impl UIData {
             broadcast: vec![],
             frames: vec![],
             effect_masks: std::collections::HashMap::new(),
+            mask_frames: std::collections::HashMap::new(),
+            layer_placed: std::collections::HashMap::new(),
             filters: vec![
                 ("test_effect".to_string(), 0),
                 ("ch_effect".to_string(), 1),
@@ -519,6 +521,7 @@ impl UIData {
                     active_deck_count: 2,
                     render_time_ms: 1.5,
                     tile_rests: false,
+                    drawn: "on air".to_string(),
                 },
                 ChannelRenderStats {
                     name: "Ch B".to_string(),
@@ -526,6 +529,7 @@ impl UIData {
                     active_deck_count: 1,
                     render_time_ms: 0.8,
                     tile_rests: false,
+                    drawn: "tile".to_string(),
                 },
             ],
             gpu_device_name: "Test GPU".to_string(),
@@ -564,6 +568,7 @@ impl UIData {
             target_fps: 60,
             frames_in_flight: 1,
             control_screen_rate: true,
+            smooth_monitors: false,
             night_shift_off: true,
             can_undo: false,
             can_redo: false,

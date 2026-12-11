@@ -174,8 +174,21 @@ pub(super) fn capture<'a>(
 #[derive(Default)]
 pub(super) struct Picker {
     shown: [Option<(u64, u64)>; 2],
-    copies: [Option<(wgpu::Texture, egui::TextureId)>; 2],
+    copies: [Option<(wgpu::Texture, wgpu::TextureView, egui::TextureId)>; 2],
     steps: [crate::engine::MonitorSteps; 2],
+    /// Where each monitor is in its frames while they are mixed (see
+    /// [`Self::pick_mixed`]).
+    playheads: [super::frame_mix::Playhead; 2],
+}
+
+/// How the window mixes a monitor's frames this time (see
+/// `super::frame_mix`).
+pub(super) struct Mixed<'a> {
+    pub mixer: &'a super::frame_mix::FrameMixer,
+    /// Show frames passing at each refresh of the window's screen.
+    pub a_refresh: f64,
+    /// Refreshes since the window last drew.
+    pub refreshes: u32,
 }
 
 impl Picker {
@@ -184,6 +197,7 @@ impl Picker {
         crate::engine::ControlMonitorsStats {
             main: self.steps[MAIN],
             preview: self.steps[PREVIEW],
+            mixing: crate::engine::MonitorsMixing::Off,
         }
     }
 
@@ -204,6 +218,8 @@ impl Picker {
             .map(|(_, n)| n);
         let pick = step(shown, oldest, newest);
         self.shown[at] = Some((frames.generation, pick));
+        // (Mixed again after this, it begins from where the frames are.)
+        self.playheads[at].forget();
         let steps = &mut self.steps[at];
         steps.shown += 1;
         match shown {
@@ -211,44 +227,110 @@ impl Picker {
             Some(before) if pick > before + 1 => steps.skipped += 1,
             _ => {}
         }
+        let source = Self::frame(frames, pick)?.0.clone();
+        let id = self.copy_for(at, &source, gpu, egui_renderer)?;
+        self.copy_in(at, &source, gpu);
+        Some(id)
+    }
+
+    /// Monitor `at`'s picture for this refresh of the window's screen: a
+    /// mix of the two of `frames` either side of where the window is in
+    /// them (see `super::frame_mix`), made in its own picture — submitted
+    /// now, while the engine is held, as [`Self::pick`]'s copy is.
+    pub(super) fn pick_mixed(
+        &mut self,
+        at: usize,
+        frames: &Frames,
+        mixed: &Mixed<'_>,
+        gpu: &crate::renderer::GpuContext,
+        egui_renderer: &mut egui_wgpu::Renderer,
+    ) -> Option<egui::TextureId> {
+        let (oldest, newest) = available(frames)?;
+        // Frames of another generation are numbered afresh: begun anew.
+        // Of the same, and whole frames shown till now: on from the one
+        // shown last.
+        match self.shown[at] {
+            Some((generation, shown)) if generation == frames.generation => {
+                self.playheads[at].begin_at(shown);
+            }
+            _ => self.playheads[at].forget(),
+        }
+        let mix = self.playheads[at].advance(oldest, newest, mixed.a_refresh, mixed.refreshes);
+        self.shown[at] = Some((frames.generation, mix.newer));
+        self.steps[at].shown += 1;
+        let older = Self::frame(frames, mix.older)?;
+        let id = self.copy_for(at, &older.0, gpu, egui_renderer)?;
+        if mix.older == mix.newer || mix.newer_share <= 0.0 {
+            // One frame whole: not a mix, and not counted as one.
+            let source = older.0.clone();
+            self.copy_in(at, &source, gpu);
+            return Some(id);
+        }
+        self.steps[at].mixed += 1;
+        let newer = Self::frame(frames, mix.newer)?;
+        let (copy, view, _) = self.copies[at].as_ref()?;
+        mixed.mixer.mix(gpu, &older.1, &newer.1, (copy, view), mix.newer_share);
+        Some(id)
+    }
+
+    /// The picture frame `n` of `frames` is in.
+    fn frame(frames: &Frames, n: u64) -> Option<&(wgpu::Texture, wgpu::TextureView)> {
         #[allow(clippy::cast_possible_truncation)]
-        let (source, _) = frames.targets.get((pick % SLOTS) as usize)?;
-        let size = wgpu::Extent3d {
-            width: source.width(),
-            height: source.height(),
-            depth_or_array_layers: 1,
-        };
+        frames.targets.get((n % SLOTS) as usize)
+    }
+
+    /// Monitor `at`'s own picture, of `source`'s size — made anew, and
+    /// registered with egui, where it is not: its texture.
+    fn copy_for(
+        &mut self,
+        at: usize,
+        source: &wgpu::Texture,
+        gpu: &crate::renderer::GpuContext,
+        egui_renderer: &mut egui_wgpu::Renderer,
+    ) -> Option<egui::TextureId> {
         let fits = self.copies[at]
             .as_ref()
-            .is_some_and(|(t, _)| t.width() == size.width && t.height() == size.height);
+            .is_some_and(|(t, ..)| t.width() == source.width() && t.height() == source.height());
         if !fits {
-            if let Some((_, old)) = self.copies[at].take() {
+            if let Some((.., old)) = self.copies[at].take() {
                 egui_renderer.free_texture(&old);
             }
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Monitor Shown"),
-                size,
+                size: wgpu::Extent3d {
+                    width: source.width(),
+                    height: source.height(),
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                // (Read back by the tests.)
+                // Copied into, or a mix written into it (see
+                // `frame_mix::FrameMixer`); read back by the tests.
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
                     | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             let id = egui_renderer.register_native_texture(&gpu.device, &view, wgpu::FilterMode::Linear);
-            self.copies[at] = Some((texture, id));
+            self.copies[at] = Some((texture, view, id));
         }
-        let (copy, id) = self.copies[at].as_ref()?;
+        self.copies[at].as_ref().map(|(.., id)| *id)
+    }
+
+    /// Copy `source` into monitor `at`'s own picture, submitted now.
+    fn copy_in(&self, at: usize, source: &wgpu::Texture, gpu: &crate::renderer::GpuContext) {
+        let Some((copy, ..)) = self.copies[at].as_ref() else {
+            return;
+        };
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Monitor Shown") });
-        encoder.copy_texture_to_texture(source.as_image_copy(), copy.as_image_copy(), size);
+        encoder.copy_texture_to_texture(source.as_image_copy(), copy.as_image_copy(), source.size());
         gpu.submit(std::iter::once(encoder.finish()));
-        Some(*id)
     }
 }
 
@@ -359,6 +441,71 @@ mod tests {
         }
         let steps = picker.stats().main;
         assert_eq!((steps.shown, steps.same_as_last, steps.skipped), (5, 1, 1));
+    }
+
+    /// With the frames mixed, the window's own picture is the mix of the
+    /// two frames either side of where it stands: it begins on the frame
+    /// before the newest, whole; half a frame on, it is half that one and
+    /// half the next, mixed in light (black and white: 187, not 128). Each
+    /// such window frame is counted as mixed — neither the same as the last
+    /// nor a skip. Back to whole frames, it shows a whole frame again.
+    #[test]
+    fn the_window_shows_a_mix_of_the_two_frames_it_stands_between() {
+        let gpu = crate::renderer::GpuContext::new_headless().expect("a GPU");
+        let mut renderer = egui_wgpu::Renderer::new(
+            &gpu.device,
+            wgpu::TextureFormat::Bgra8Unorm,
+            egui_wgpu::RendererOptions::default(),
+        );
+        let (black, white) = ([0, 0, 0, 255], [255, 255, 255, 255]);
+        // Frames 3, 4, 5 are in slots 3, 0, 1: black, black, white.
+        let frames = super::Frames {
+            targets: [black, white, black, black]
+                .into_iter()
+                .map(|rgba| frame_of(&gpu, rgba))
+                .collect(),
+            generation: 1,
+            newest: Some(5),
+            source: None,
+            first_of_source: 0,
+        };
+        let mixer = super::super::frame_mix::FrameMixer::new(&gpu.device);
+        let half_a_frame = super::Mixed {
+            mixer: &mixer,
+            a_refresh: 0.5,
+            refreshes: 1,
+        };
+        let mut picker = super::Picker::default();
+        let id = picker
+            .pick_mixed(super::MAIN, &frames, &half_a_frame, &gpu, &mut renderer)
+            .expect("a picture");
+        let shown = |picker: &super::Picker| {
+            first_pixel(&gpu, &picker.copies[super::MAIN].as_ref().expect("its picture").0)
+        };
+        assert_eq!(shown(&picker), black, "frame 4, whole");
+        let again = picker
+            .pick_mixed(super::MAIN, &frames, &half_a_frame, &gpu, &mut renderer)
+            .expect("a picture");
+        assert_eq!(again, id, "one picture, registered once");
+        let grey = shown(&picker);
+        assert!(
+            grey[0].abs_diff(187) <= 3 && grey[0] == grey[1] && grey[1] == grey[2],
+            "half frame 4, half frame 5: {grey:?}"
+        );
+        let steps = picker.stats().main;
+        assert_eq!(
+            (steps.shown, steps.mixed, steps.same_as_last, steps.skipped),
+            (2, 1, 0, 0),
+            "two pictures, one of them a mix"
+        );
+        // Whole frames again: the frame after the one it showed last.
+        let _ = picker.pick(super::MAIN, &frames, &gpu, &mut renderer);
+        assert_eq!(shown(&picker), white, "frame 5, whole");
+        assert_eq!(picker.stats().main.mixed, 1);
+        // Mixed again: on from frame 5, the one shown last — not back to
+        // the frame before the newest (frame 4, black).
+        let _ = picker.pick_mixed(super::MAIN, &frames, &half_a_frame, &gpu, &mut renderer);
+        assert!(shown(&picker)[0] >= 250, "back a frame: {:?}", shown(&picker));
     }
 
     /// The engine copies each wanted monitor into its next picture, in

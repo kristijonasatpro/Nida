@@ -293,6 +293,12 @@ fn take_chosen_files(
 /// Rows shown at once before the list scrolls.
 const ROWS_SHOWN: f32 = 10.0;
 
+/// The narrowest a name's field can be and still be typed in — and be no
+/// wider than it is told (a field cannot be made narrower than its frame
+/// and a few letters): in a pane with less than that for each of a row's
+/// three, the name alone is shown; with less than that for the name, none.
+const NARROWEST_FIELD: f32 = 40.0;
+
 /// Its controls in Input Settings: on air, its names, its list file and its
 /// look.
 pub(super) fn render_controls(
@@ -491,6 +497,10 @@ fn rows_table(
     let mut removed = None;
     // A row's height without the spacing, which the list adds.
     let row_height = ui.spacing().interact_size.y;
+    // With more names than it shows, the list's scroll bar is drawn OVER its
+    // right edge: every row keeps that much free, so that nothing of a row —
+    // its × least of all — is under the bar or beyond the edge.
+    let gutter = scroll_bar_gutter(ui);
     egui::ScrollArea::vertical()
         .id_salt(("lower_third_rows", &deck.uuid))
         .max_height((row_height + ui.spacing().item_spacing.y) * ROWS_SHOWN)
@@ -519,13 +529,35 @@ fn rows_table(
                     {
                         show(actions, &deck.uuid, Some(i));
                     }
-                    let width = ((ui.available_width() - 30.0) / 3.0).clamp(60.0, 180.0);
+                    // The three fields share what the row has left once its
+                    // × (a square as high as the row) and the scroll bar's
+                    // gutter are kept free; each is exactly that wide. In a
+                    // pane too narrow for three fields one can type in, the
+                    // name alone is shown, as wide as there is room; in one
+                    // too narrow even for that, ▶ and × alone — the × still
+                    // in sight. The rest is there again in a wider pane.
+                    // (Narrower than the row's own buttons, about 125
+                    // points, no row can be kept whole.)
+                    let spacing = ui.spacing().item_spacing.x;
+                    let remove = if from_file { 0.0 } else { spacing + row_height };
+                    let left = ui.available_width() - gutter - remove;
+                    let three = (left - 2.0 * spacing) / 3.0;
+                    let (shown, width) = if three >= NARROWEST_FIELD {
+                        (3, three.min(180.0))
+                    } else if left >= NARROWEST_FIELD {
+                        (1, left)
+                    } else {
+                        (0, 0.0)
+                    };
                     let row = &mut edited.rows[i];
                     for (salt, text, hint) in [
                         ("n", &mut row.name, "Name"),
                         ("t", &mut row.title, "Title"),
                         ("s", &mut row.title2, "Second line"),
-                    ] {
+                    ]
+                    .into_iter()
+                    .take(shown)
+                    {
                         if from_file {
                             ui.add_sized(
                                 [width, row_height],
@@ -540,7 +572,7 @@ fn rows_table(
                     }
                     if !from_file
                         && ui
-                            .small_button("×")
+                            .add_sized([row_height, row_height], egui::Button::new("×").small())
                             .on_hover_text("Remove this name")
                             .clicked()
                     {
@@ -581,6 +613,13 @@ fn rows_table(
     }
 }
 
+/// What a list's scroll bar covers of the list's right edge when it shows
+/// (it is drawn over what it scrolls, widening under the pointer).
+fn scroll_bar_gutter(ui: &egui::Ui) -> f32 {
+    let scroll = &ui.spacing().scroll;
+    scroll.bar_inner_margin + scroll.bar_width + scroll.bar_outer_margin
+}
+
 /// A field typed into `text`, kept here while it is being typed, so the
 /// engine's copy a frame behind does not undo a letter.
 fn typed(
@@ -596,11 +635,16 @@ fn typed(
     // Ahead of the engine's copy, but giving way to a change made elsewhere
     // (an undo, the list read again) — see `text::Typing`.
     let (mut typing, _) = super::text::Typing::for_field(ui.ctx(), id, text);
-    let response = ui.add(
+    // `width` is the whole field's, frame and all: a field asked for by its
+    // text's width is wider than asked by its margins, and three of them
+    // pushed the row's × out of the list.
+    let height = ui.spacing().interact_size.y;
+    let response = ui.add_sized(
+        [width, height],
         egui::TextEdit::singleline(&mut typing.text)
             .id(id.with("field"))
             .hint_text(hint)
-            .desired_width(width),
+            .desired_width(f32::INFINITY),
     );
     if response.changed() {
         text.clone_from(&typing.text);
@@ -1186,6 +1230,97 @@ mod tests {
             last.starts_with("Ona") && !last.contains('X'),
             "sent {last:?}"
         );
+    }
+
+    /// Every name's × is wholly inside the list and clear of where the
+    /// list's scroll bar is drawn — with more names than the list shows, at
+    /// a panel as wide as KJ's (10 Dec: "there is slider bar appear that
+    /// covers x") and at narrower and wider ones. No field reaches under
+    /// the × either.
+    #[test]
+    fn every_names_remove_button_is_clear_of_the_scroll_bar() {
+        struct Seen {
+            lower: LowerThirdSnapshot,
+            right: f32,
+            gutter: f32,
+        }
+        let rows: Vec<LowerThirdRow> = (0..14)
+            .map(|i| LowerThirdRow {
+                name: format!("Vardenis Pavardenis {i}"),
+                title: "Lietuvos nacionalinio radijo ir televizijos".into(),
+                title2: "generalinio direktoriaus pavaduotojas".into(),
+                ..LowerThirdRow::default()
+            })
+            .collect();
+        let mut fields_a_name = Vec::new();
+        for wide in [120.0, 130.0, 150.0, 200.0, 300.0, 420.0, 630.0, 900.0, 1400.0] {
+            let data = UIData::test_fixture();
+            let (ch, dk) = data.selected_deck.expect("fixture selects a deck");
+            let deck = data.channels[ch].decks[dk].clone();
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(wide, 600.0))
+                .build_ui_state(
+                    move |ui, seen: &mut Seen| {
+                        seen.right = ui.max_rect().right();
+                        seen.gutter = scroll_bar_gutter(ui);
+                        let mut actions = UIActions::new();
+                        render_controls(ui, &data, &deck, &seen.lower, &mut actions);
+                    },
+                    Seen {
+                        lower: LowerThirdSnapshot {
+                            settings: LowerThirdSettings {
+                                rows: rows.clone(),
+                                ..LowerThirdSettings::default()
+                            },
+                            on_air: None,
+                            live: None,
+                            problem: None,
+                        },
+                        right: 0.0,
+                        gutter: 0.0,
+                    },
+                );
+            h.run_steps(3);
+            let (right, gutter) = (h.state().right, h.state().gutter);
+            assert!(gutter >= 8.0, "a scroll bar has a width ({gutter})");
+            let removes: Vec<egui::Rect> = h
+                .query_all_by_label("×")
+                .map(|node| node.rect())
+                .collect();
+            assert!(removes.len() >= 8, "at {wide}: {} × are shown", removes.len());
+            let fields: Vec<egui::Rect> = h
+                .query_all_by_role(egui::accesskit::Role::TextInput)
+                .map(|node| node.rect())
+                .collect();
+            // Every name has the same fields: all three, its name's alone,
+            // or none.
+            assert_eq!(fields.len() % removes.len(), 0, "at {wide}: {} fields", fields.len());
+            fields_a_name.push(fields.len() / removes.len());
+            for field in &fields {
+                assert!(field.right() <= right - gutter + 0.5, "at {wide}: a field {field:?}");
+            }
+            for remove in &removes {
+                assert!(
+                    remove.right() <= right - gutter + 0.5,
+                    "at {wide}: a × ends at {}, the bar starts at {}",
+                    remove.right(),
+                    right - gutter
+                );
+                assert!(remove.width() >= 12.0, "at {wide}: a × {} wide", remove.width());
+                for field in &fields {
+                    assert!(
+                        !field.intersects(remove.shrink(0.5)),
+                        "at {wide}: a field {field:?} is under a × {remove:?}"
+                    );
+                }
+            }
+        }
+        // From the narrowest pane to the widest: no field, then the name's
+        // alone, then all three — never fewer in a wider pane.
+        assert!(fields_a_name.windows(2).all(|w| w[0] <= w[1]), "{fields_a_name:?}");
+        assert_eq!(fields_a_name.first(), Some(&0), "{fields_a_name:?}");
+        assert!(fields_a_name.contains(&1), "{fields_a_name:?}");
+        assert_eq!(fields_a_name[4..], [3, 3, 3, 3, 3], "{fields_a_name:?}");
     }
 
     /// The Lower thirds panel lists every lower third with its names; ▶ on

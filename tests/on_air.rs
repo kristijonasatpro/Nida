@@ -130,8 +130,12 @@ fn set_auto(app: &mut VardaApp, deck: &str, auto: AutoPlayback) {
 
 /// The middle pixel of the master, linear RGBA.
 fn middle_of_main(app: &VardaApp) -> [f32; 4] {
+    middle_of(app, app.mixer_ref().composite_texture())
+}
+
+/// The pixel in the middle of `tex`.
+fn middle_of(app: &VardaApp, tex: &wgpu::Texture) -> [f32; 4] {
     let ctx = app.gpu_context();
-    let tex = app.mixer_ref().composite_texture();
     let (w, h) = (tex.width(), tex.height());
     let padded =
         (w * 8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -464,4 +468,250 @@ fn a_sound_file_plays_like_a_clip_with_nothing_to_see() {
         px[0] < 0.01 && px[1] < 0.01 && px[2] < 0.01,
         "nothing to see: {px:?}"
     );
+}
+
+/// An input staged on a bus's Preview was drawn every frame, for nobody: a
+/// bus's Preview is shown nowhere but as the input's own tile. Two generator
+/// layers at 2160 lines left there took 46 points of a Mac mini's GPU (9 Dec
+/// 2026) — as much as on Program. It is kept ready instead: drawn a few
+/// times a second, and every frame from the frame it is cut to Program —
+/// whose picture is that frame's own, not the one it was last kept ready
+/// with. Staged again, it is kept ready again.
+#[test]
+fn an_input_staged_on_a_bus_preview_is_kept_ready_and_fresh_at_the_cut() {
+    let Some(gpu) = common::headless_gpu() else {
+        return;
+    };
+    let mut app = VardaApp::new(gpu, &varda::testing::headless_config()).expect("VardaApp::new");
+    ok(send_cmd(
+        &mut app,
+        EngineCommand::SetMixMode {
+            mode: varda::mixer::MixMode::Program,
+        },
+    ));
+    let id = |made: CommandResult| match made {
+        CommandResult::OkWithId { uuid } => uuid,
+        other => panic!("{other:?}"),
+    };
+    let staged = id(send_cmd(&mut app, EngineCommand::AddChannel));
+    let layer = id(send_cmd(
+        &mut app,
+        EngineCommand::AddSolidColorDeck {
+            channel_uuid: staged.clone(),
+            color: [0.0, 0.0, 0.0, 1.0],
+        },
+    ));
+    let bus = id(send_cmd(
+        &mut app,
+        EngineCommand::AddBus {
+            name: "LED".into(),
+            width: 1920,
+            height: 1080,
+        },
+    ));
+    let index = app
+        .mixer_ref()
+        .channels()
+        .iter()
+        .position(|c| c.uuid() == staged)
+        .expect("the input");
+    // A frame, the layer given a shade of its own before it: whether the
+    // input's picture is of that frame — drawn in it — or an older one.
+    let mut shade = 0_u32;
+    let mut last = [0.0_f32; 4];
+    let mut drawn_in_a_frame = |app: &mut VardaApp| {
+        shade = shade % 200 + 1;
+        ok(send_cmd(
+            app,
+            EngineCommand::SetDeckColor {
+                deck_uuid: layer.clone(),
+                #[allow(clippy::cast_precision_loss)]
+                color: [0.1 + shade as f32 / 250.0, 0.5, 0.25, 1.0],
+            },
+        ));
+        app.render_mixer_frame();
+        let now = middle_of(app, &app.mixer_ref().channels()[index].composite_texture);
+        let drawn = (now[0] - last[0]).abs() > 1e-4;
+        last = now;
+        drawn
+    };
+    let said = |app: &VardaApp| {
+        let state = app.build_engine_state();
+        let ch = state
+            .mixer
+            .channels
+            .iter()
+            .find(|c| c.uuid == staged)
+            .expect("the input");
+        (ch.drawn.clone(), ch.drawn_for.clone())
+    };
+    let count = |app: &mut VardaApp, frames: u32, drawn: &mut dyn FnMut(&mut VardaApp) -> bool| {
+        (0..frames).filter(|_| drawn(app)).count()
+    };
+
+    // Off everywhere: not drawn (no control window here, so no tile).
+    assert_eq!(count(&mut app, 12, &mut drawn_in_a_frame), 0, "off everywhere");
+    assert_eq!(said(&app).0, "no");
+
+    // Staged: kept ready — a few times a second, not every frame.
+    ok(send_cmd(
+        &mut app,
+        EngineCommand::SetBusPreview {
+            uuid: bus.clone(),
+            input: BusInputRef::Channel(staged.clone()),
+        },
+    ));
+    let ready = count(&mut app, 36, &mut drawn_in_a_frame);
+    assert!(
+        (3..=12).contains(&ready),
+        "drawn in {ready} frames of 36 while staged"
+    );
+    assert_eq!(said(&app), ("ready".to_string(), vec!["Preview of LED".to_string()]));
+
+    // Cut — on a frame it would not have been drawn in: the picture is that
+    // frame's own, and every frame's after.
+    let mut waited = 0;
+    while drawn_in_a_frame(&mut app) || !drawn_in_a_frame(&mut app) {
+        waited += 1;
+        assert!(waited < 40, "never one frame drawn and the next not");
+    }
+    // (The last frame was not its turn; nor is the next, a turn being every
+    // few frames.)
+    ok(send_cmd(&mut app, EngineCommand::BusCut { uuid: bus.clone() }));
+    assert!(drawn_in_a_frame(&mut app), "the frame of the cut shows that frame's picture");
+    assert_eq!(count(&mut app, 12, &mut drawn_in_a_frame), 12, "on Program: every frame");
+    assert_eq!(
+        said(&app),
+        ("every_frame".to_string(), vec!["Program of LED".to_string()])
+    );
+
+    // Cut back (the two swap: it is on Preview again): kept ready again.
+    ok(send_cmd(&mut app, EngineCommand::BusCut { uuid: bus.clone() }));
+    let ready = count(&mut app, 36, &mut drawn_in_a_frame);
+    assert!(
+        (3..=12).contains(&ready),
+        "drawn in {ready} frames of 36, staged again"
+    );
+    // In the layered mixer — Main a crossfade, not what it is given — an
+    // input at no weight can still show through the one over it: there a
+    // staged input is drawn every frame, as it always was.
+    ok(send_cmd(
+        &mut app,
+        EngineCommand::SetMixMode {
+            mode: varda::mixer::MixMode::Layered,
+        },
+    ));
+    assert_eq!(count(&mut app, 12, &mut drawn_in_a_frame), 12, "layered: every frame");
+    ok(send_cmd(
+        &mut app,
+        EngineCommand::SetMixMode {
+            mode: varda::mixer::MixMode::Program,
+        },
+    ));
+    // (Main, which may have taken what the layered mixer showed, given
+    // nothing: the input is off air again.)
+    take(&mut app, MainSource::Black);
+    let ready = count(&mut app, 36, &mut drawn_in_a_frame);
+    assert!((3..=12).contains(&ready), "{ready} of 36, in Program mode again");
+    // Cued in the control window as well: every frame, for the operator.
+    app.set_preview_channels(vec![index]);
+    assert_eq!(count(&mut app, 12, &mut drawn_in_a_frame), 12, "cued too: every frame");
+    assert_eq!(
+        said(&app),
+        (
+            "every_frame".to_string(),
+            vec!["cued".to_string(), "Preview of LED".to_string()]
+        )
+    );
+}
+
+
+/// A layer drawn at a rate of its own — ten a second in a show of sixty —
+/// is drawn on every sixth visit. Kept ready, its input is visited a few
+/// times a second, so the layer's picture may be half a second old; cut to
+/// Program, the input's first frame there draws every layer whatever its
+/// rate, and the picture on air is that frame's (Codex 73: it showed the
+/// old one for up to five frames more).
+#[test]
+fn a_staged_input_with_a_slow_layer_is_fresh_in_the_frame_it_is_cut() {
+    use varda::channel::DeckRenderFps;
+    for round in 0..4_u32 {
+        let Some(gpu) = common::headless_gpu() else {
+            return;
+        };
+        let mut app =
+            VardaApp::new(gpu, &varda::testing::headless_config()).expect("VardaApp::new");
+        ok(send_cmd(
+            &mut app,
+            EngineCommand::SetMixMode {
+                mode: varda::mixer::MixMode::Program,
+            },
+        ));
+        let id = |made: CommandResult| match made {
+            CommandResult::OkWithId { uuid } => uuid,
+            other => panic!("{other:?}"),
+        };
+        let staged = id(send_cmd(&mut app, EngineCommand::AddChannel));
+        let layer = id(send_cmd(
+            &mut app,
+            EngineCommand::AddSolidColorDeck {
+                channel_uuid: staged.clone(),
+                color: [0.0, 0.0, 0.0, 1.0],
+            },
+        ));
+        ok(send_cmd(
+            &mut app,
+            EngineCommand::SetDeckRenderFps {
+                deck_uuid: layer.clone(),
+                render_fps: DeckRenderFps::Fixed(10),
+            },
+        ));
+        let bus = id(send_cmd(
+            &mut app,
+            EngineCommand::AddBus {
+                name: "LED".into(),
+                width: 1920,
+                height: 1080,
+            },
+        ));
+        ok(send_cmd(
+            &mut app,
+            EngineCommand::SetBusPreview {
+                uuid: bus.clone(),
+                input: BusInputRef::Channel(staged.clone()),
+            },
+        ));
+        let index = app
+            .mixer_ref()
+            .channels()
+            .iter()
+            .position(|c| c.uuid() == staged)
+            .expect("the input");
+        let mut shade = 0_u32;
+        let mut frame_of = |app: &mut VardaApp| {
+            shade += 1;
+            ok(send_cmd(
+                app,
+                EngineCommand::SetDeckColor {
+                    deck_uuid: layer.clone(),
+                    #[allow(clippy::cast_precision_loss)]
+                    color: [0.1 + shade as f32 / 250.0, 0.5, 0.25, 1.0],
+                },
+            ));
+            app.render_mixer_frame();
+            middle_of(app, &app.mixer_ref().channels()[index].composite_texture)
+        };
+        // Kept ready for a while — a different while each round, so that
+        // the cut meets the layer's own count at each of its places.
+        let mut before = [0.0_f32; 4];
+        for _ in 0..(30 + round * 7) {
+            before = frame_of(&mut app);
+        }
+        ok(send_cmd(&mut app, EngineCommand::BusCut { uuid: bus.clone() }));
+        let cut = frame_of(&mut app);
+        assert!(
+            (cut[0] - before[0]).abs() > 1e-4,
+            "round {round}: the frame of the cut shows an older picture"
+        );
+    }
 }

@@ -440,6 +440,10 @@ pub struct ChannelRenderStats {
     /// Off air, and its tile left undrawn for now: its draw made frames
     /// start late (see `Mixer::frame_started_late`).
     pub tile_rests: bool,
+    /// How often it is drawn, and what every frame for, as the GPU pop-up
+    /// says it: "on air", "Preview of LED", "cued", "tile", "–" (see
+    /// `ChannelSnapshot::drawn`).
+    pub drawn: String,
 }
 
 /// SRT source entry for the library panel config card
@@ -491,6 +495,14 @@ pub struct UIData {
     pub frames: Vec<crate::engine::FrameLook>,
     /// Each masked effect's mask, by effect UUID.
     pub effect_masks: std::collections::HashMap<String, crate::engine::value::mask::EffectMask>,
+    /// For each mask on a layer, by effect UUID: where a point of the mask
+    /// is in the layer's frame now, as the layer has been placed since the
+    /// mask was drawn.
+    pub mask_frames: std::collections::HashMap<String, crate::engine::value::mask::Affine>,
+    /// How each layer that is placed anywhere but filling the frame is
+    /// placed now, by layer UUID: what a mask drawn on the picture shown is
+    /// drawn against.
+    pub layer_placed: std::collections::HashMap<String, Vec<crate::engine::value::mask::Placement>>,
     pub shader_count: usize,
     pub channels: Vec<ChannelUIInfo>,
     pub master_effect_info: Vec<EffectInfo>,
@@ -794,6 +806,9 @@ pub struct UIData {
     pub night_shift_off: bool,
     /// The control window's screen set to the show's rate while Nida runs.
     pub control_screen_rate: bool,
+    /// The monitors mix frames on a screen that does not fit the show's
+    /// rate.
+    pub smooth_monitors: bool,
     /// Whether undo is available
     pub can_undo: bool,
     /// Whether redo is available

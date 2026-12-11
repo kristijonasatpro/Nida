@@ -170,6 +170,27 @@ chmod 755 "$APP/Contents/MacOS/ffmpeg"
 mkdir -p "$APP/Contents/Resources/shaders"
 rsync -a --exclude-from=<(grep -v -E '^(#|$)' scripts/ci/shaders-left-out.txt) \
   shaders/ "$APP/Contents/Resources/shaders/"
+# Nida Audio, the loopback sound driver (macos/nida-audio): built for this
+# Mac's kind of processor and carried in Resources. Nida installs it from
+# there when asked (Audio Mixer → a bus's ⚙ → Install Nida Audio…); nothing
+# here installs it. Carried only when there is an identity to sign it with
+# (NIDA_AUDIO_SIGN_IDENTITY — a Developer ID) and its team is named
+# (NIDA_AUDIO_TEAM_ID — the same value nida was COMPILED with: Nida installs
+# only a driver signed by the team it was built to know, and a Nida built
+# without one offers no install). The Mac's sound server is not known to
+# load a driver signed ad hoc. Signed by bundle-macos-libs.py with the rest.
+if [ -n "${NIDA_AUDIO_SIGN_IDENTITY:-}" ] && [ "$NIDA_AUDIO_SIGN_IDENTITY" != "-" ] \
+    && [ -n "${NIDA_AUDIO_TEAM_ID:-}" ]; then
+  # The team is in the program as it was compiled, or Nida would refuse the
+  # very driver this kit carries.
+  if ! LC_ALL=C grep -q -a -F "$NIDA_AUDIO_TEAM_ID" "$APP/Contents/MacOS/nida"; then
+    echo "nida was not compiled with this NIDA_AUDIO_TEAM_ID: it would install no driver" >&2
+    exit 1
+  fi
+  macos/nida-audio/build.sh "$APP/Contents/Resources" >/dev/null
+else
+  echo "no certificate and team for Nida Audio: this kit carries no driver"
+fi
 cp LICENSE "$APP/Contents/Resources/licenses/LICENSE-Nida-MIT"
 cp "$FFMPEG_FULL/COPYING.GPLv3" "$APP/Contents/Resources/licenses/COPYING-GPLv3"
 # WebRTC's echo canceller, linked into nida (vendor/webrtc-aec3): its

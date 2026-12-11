@@ -893,6 +893,12 @@ impl DestinationStatus {
 pub struct StreamStatus {
     /// The stream is started.
     pub live: bool,
+    /// Which broadcast this is: a number of its own for every stream
+    /// started since Nida was opened, 0 while not streaming. A Stop
+    /// confirmed in the window is for the broadcast it was clicked on, and
+    /// no other.
+    #[serde(default)]
+    pub broadcast: u64,
     /// Seconds since it was started.
     pub live_secs: f32,
     /// Something wrong with the encoder itself: it stopped, or cannot keep
@@ -967,6 +973,7 @@ impl StreamStatus {
     pub fn stopped() -> Self {
         Self {
             live: false,
+            broadcast: 0,
             live_secs: 0.0,
             encoder_problem: None,
             encoder_dropped: 0,

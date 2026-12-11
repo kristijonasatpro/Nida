@@ -512,6 +512,7 @@ fn broadcast_audio_mix(data: &UIData) -> varda::audio_mix::AudioMixSnapshot {
         output_channels: std::collections::BTreeMap::new(),
         effects: std::sync::Arc::default(),
         input_devices: vec![],
+        nida_audio: varda::audio_mix::NidaAudioSnapshot::default(),
         apps: vec![],
         stop_fade_secs: varda::audio_mix::DEFAULT_STOP_FADE_SECS,
         live_starts_off: false,

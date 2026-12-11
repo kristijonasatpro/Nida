@@ -352,6 +352,7 @@ impl VardaApp {
                 .and_then(|c| c.decks.get_mut(deck_idx))
             {
                 slot.deck.settle_layer_mask();
+                slot.deck.masks_onto_picture(false);
             }
         }
 

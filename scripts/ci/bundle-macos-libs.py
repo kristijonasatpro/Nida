@@ -46,6 +46,24 @@ import urllib.parse
 # by the same certificate every time, it asks once (the kits built on the
 # mini use "Nida Local Signing").
 SIGN = os.environ.get("NIDA_SIGN_IDENTITY") or "-"
+# Nida Audio's driver (Resources/NidaAudio.driver) is loaded by the Mac's
+# sound server, not by Nida: it is signed by an identity of its own — a
+# Developer ID, where the app is signed by a local certificate or ad hoc.
+# Without one no driver is carried (build-macos.sh builds none).
+DRIVER_SIGN = os.environ.get("NIDA_AUDIO_SIGN_IDENTITY")
+DRIVER_TEAM = os.environ.get("NIDA_AUDIO_TEAM_ID") or ""
+DRIVER = "Contents/Resources/NidaAudio.driver"
+
+
+def driver_requirement():
+    """What Nida asks of the driver before installing it (nida_audio.rs,
+    `requirement`): Nida Audio, signed with a Developer ID of the team."""
+    if not re.fullmatch(r"[A-Z0-9]{10}", DRIVER_TEAM):
+        sys.exit("NIDA_AUDIO_TEAM_ID is not a team (ten letters and digits)")
+    return ('identifier "lt.proconf.nida.audio" and anchor apple generic and '
+            "certificate 1[field.1.2.840.113635.100.6.2.6] and "
+            "certificate leaf[field.1.2.840.113635.100.6.1.13] and "
+            f'certificate leaf[subject.OU] = "{DRIVER_TEAM}"')
 import urllib.request
 from pathlib import Path
 
@@ -197,9 +215,17 @@ def bundle(app, min_macos, identifier, origins):
         if args:
             run("install_name_tool", *args, str(file))
 
-    # Signed again, inside out: libraries, the other programs, the app.
+    # Signed again, inside out: libraries, the other programs, the driver
+    # carried in Resources (under its own name), the app.
     for file in sorted(frameworks.iterdir()):
         run("codesign", "--force", "--sign", SIGN, str(file))
+    driver = app / DRIVER
+    if driver.exists():
+        if not DRIVER_SIGN or DRIVER_SIGN == "-":
+            sys.exit("the app carries Nida Audio's driver and NIDA_AUDIO_SIGN_IDENTITY "
+                     "names no certificate (ad hoc will not do for a driver)")
+        run("codesign", "--force", "--sign", DRIVER_SIGN, "--options", "runtime",
+            "--identifier", "lt.proconf.nida.audio", str(driver))
     main = macos / "nida"
     for program in programs:
         if program != main:
@@ -217,20 +243,33 @@ def check(app, min_macos):
     problems = []
     for file in sorted(p for p in app.rglob("*") if p.is_file() and is_macho(p)):
         refs, _ = load_commands(file)
+        # The driver is copied out of the app to where the Mac's sound
+        # server loads it: it can lean on nothing of the app's.
+        in_driver = (app / DRIVER) in file.parents
         for ref in refs:
             if ref.startswith(SYSTEM):
+                continue
+            if in_driver:
+                problems.append(f"{file.relative_to(app)} (the driver) loads {ref}")
                 continue
             if not ref.startswith("@rpath/") or not (frameworks / ref[len("@rpath/"):]).exists():
                 problems.append(f"{file.relative_to(app)} loads {ref}")
         rpaths, minos = macho_info(file)
         for rpath in rpaths:
-            if rpath != OWN_RPATH:
+            if rpath != OWN_RPATH or in_driver:
                 problems.append(f"{file.relative_to(app)} looks in {rpath}")
         if minos and version_tuple(minos) > version_tuple(min_macos):
             problems.append(f"{file.relative_to(app)} needs macOS {minos}")
     if problems:
         sys.exit("the app is not self-contained:\n  " + "\n  ".join(problems))
     run("codesign", "--verify", "--deep", "--strict", str(app))
+    if (app / DRIVER).exists():
+        # By itself, as the installer checks it once copied out of the app.
+        # By itself, exactly as Nida's installer checks it once copied out of
+        # the app: Nida Audio, by a Developer ID of the team nida was built
+        # to know. (Ad hoc, or another signer, fails here and not on a Mac.)
+        run("codesign", "--verify", "--strict", "-R=" + driver_requirement(),
+            str(app / DRIVER))
 
 
 def formula_of(real):

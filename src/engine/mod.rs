@@ -1960,6 +1960,23 @@ pub enum EngineCommand {
     SetControlScreenRate {
         on: bool,
     },
+    /// Even movement in the control window's Main and Preview monitors on a
+    /// screen that does not fit the show's rate — a 50 fps show on a screen
+    /// that only does 60 Hz, where one frame in five stays up twice as long
+    /// and a camera move stutters in Nida's own window. On: the window
+    /// draws at every refresh of its screen, and each monitor shows a mix
+    /// of the two show frames either side of that moment — even, with a
+    /// slight double image where things move fast. Only the control
+    /// window's monitors: outputs, the recording and the stream stay whole
+    /// frames. Used where the screen refreshes at a fixed rate, less than
+    /// twice the show's, that the show's frames do not fit; elsewhere it
+    /// changes nothing. Off by default, kept with the show. Where it
+    /// applies, switching it changes how the window is presented (in step
+    /// with its screen), which holds the show for a moment — some hundredths
+    /// of a second: before a show, not during one.
+    SetSmoothMonitors {
+        on: bool,
+    },
     /// Keep Night Shift off while an output window is on a screen — on by
     /// default, kept with the show. macOS warms every screen with it, the
     /// outputs too, and lets no app leave one out; Nida gives it back when
@@ -2375,6 +2392,15 @@ pub enum EngineCommand {
     },
     /// List sound devices again.
     RescanAudioDevices,
+    /// Install Nida Audio, Nida's own loopback sound device, on this Mac: a
+    /// bus that plays on it is a microphone for other apps (a browser, Zoom,
+    /// Teams). macOS asks for the Mac's password in a window of its own; the
+    /// device is there after the Mac is next restarted. How it ended is said
+    /// as a notice, and `audio_mix.nida_audio` says what is on the Mac.
+    /// Taken from Nida's own window only: sent over the API (or by OSC, a
+    /// controller, a macro) it is refused — nothing from outside may make
+    /// the Mac ask for its password.
+    InstallNidaAudio,
     /// Solo a source to the monitor (pre-fader listen, heard even when muted
     /// or off air), or stop.
     SetAudioSolo {

@@ -976,12 +976,18 @@ impl AudioManager {
         default_name: Option<&str>,
         devices: &[AudioDeviceInfo],
     ) -> Option<AudioSourceId> {
+        // Nida's own loopback device — the Mac's input while a browser is to
+        // hear a bus of Nida's — is never what Nida itself listens to
+        // unasked: it would be listening to its own mix.
+        let mut others = devices
+            .iter()
+            .filter(|d| !crate::nida_audio::is_ours(&d.name));
         if let Some(name) = default_name {
-            if let Some(dev) = devices.iter().find(|d| d.name == name) {
+            if let Some(dev) = others.clone().find(|d| d.name == name) {
                 return Some(dev.id);
             }
         }
-        devices.first().map(|d| d.id)
+        others.next().map(|d| d.id)
     }
 
     /// A manager listing `names` and asking the OS nothing, for a test: a
@@ -3347,6 +3353,32 @@ mod tests {
         assert_eq!(
             AudioManager::pick_default_input(Some("MacBook Pro Microphone"), &devices),
             Some(1)
+        );
+    }
+
+    /// With the Mac's input set to Nida Audio (so that a browser hears a
+    /// bus), Nida's own default input is the first device that is not its
+    /// own loopback — and none at all rather than the loopback.
+    #[test]
+    fn pick_default_input_is_never_nidas_own_loopback() {
+        let devices = vec![
+            dev(0, "Nida Audio"),
+            dev(1, "Nida Audio 2"),
+            dev(2, "Scarlett Solo 4th Gen"),
+            dev(3, "MacBook Pro Microphone"),
+        ];
+        assert_eq!(
+            AudioManager::pick_default_input(Some("Nida Audio"), &devices),
+            Some(2)
+        );
+        assert_eq!(AudioManager::pick_default_input(None, &devices), Some(2));
+        assert_eq!(
+            AudioManager::pick_default_input(Some("MacBook Pro Microphone"), &devices),
+            Some(3)
+        );
+        assert_eq!(
+            AudioManager::pick_default_input(Some("Nida Audio"), &devices[..2]),
+            None
         );
     }
 

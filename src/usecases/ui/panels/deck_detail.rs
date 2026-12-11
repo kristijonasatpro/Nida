@@ -753,6 +753,9 @@ fn render_camera_signal(
             );
         }
     }
+    if let Some(text) = sent_more_than_once(signal) {
+        ui.label(egui::RichText::new(text).color(warn));
+    }
     if signal.looks_full_range() && colour.range != CameraRange::Full {
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -772,6 +775,45 @@ fn render_camera_signal(
             }
         });
     }
+}
+
+/// What is said of a camera whose pictures repeat steadily (see
+/// `CameraSignal::repeats`): how many of the frames that arrive are new
+/// pictures, what that does to movement, and where it was seen — which is
+/// all that is known: not whose doing it is.
+fn sent_more_than_once(signal: &crate::engine::value::camera::CameraSignal) -> Option<String> {
+    let [new, frames] = signal.repeats?;
+    if signal.fps <= 0.0 || new == 0 || new >= frames {
+        return None;
+    }
+    let different = signal.fps * f64::from(new) / f64::from(frames);
+    let arriving = format!(
+        "Of the about {:.0} frames a second arriving from this input, only about {different:.0} \
+         are new pictures",
+        signal.fps
+    );
+    // Each picture arriving as often as the next: movement as at that many
+    // frames a second. Otherwise the new pictures are not evenly spaced,
+    // and only their average can be said.
+    Some(if new == 1 {
+        let times = match frames {
+            2 => "twice".to_string(),
+            n => format!("{n} times"),
+        };
+        format!(
+            "{arriving}: each picture arrives {times}. Movement then looks as at \
+             {different:.0} frames a second, wherever the picture goes. Seen in the frames \
+             as they arrive, before the show takes them — a camera recording at \
+             {different:.0} with its output at {:.0} sends them so.",
+            signal.fps
+        )
+    } else {
+        format!(
+            "{arriving} on average — {new} in every {frames} frames, not evenly spaced. \
+             Movement is uneven, wherever the picture goes. Seen in the frames as they \
+             arrive, before the show takes them."
+        )
+    })
 }
 
 /// A camera layer's format: its best, or one of the sizes and rates its
@@ -1050,19 +1092,26 @@ pub(super) fn render_selected_deck_detail(
             let mut name: String = ui
                 .data(|d| d.get_temp(name_id))
                 .unwrap_or_else(|| deck.name.clone());
-            let response = ui.text_edit_singleline(&mut name);
+            // An id of its own (see the channel preset's name field).
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut name).id(egui::Id::new("deck_preset_name_field")),
+            );
             if response.gained_focus() && !was_cleared {
                 name.clear();
                 ui.data_mut(|d| d.insert_temp(cleared_id, true));
             }
-            if ui.small_button("✔ Save").clicked() && !name.is_empty() {
+            // Enter in the field saves, as ✔ does — unless the × is clicked
+            // in the same frame: that puts the prompt away, nothing saved.
+            let entered = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let save = ui.small_button("✔ Save").clicked() || entered;
+            let put_away = ui.small_button("×").clicked();
+            if save && !put_away && !name.is_empty() {
                 actions.commands.push(EngineCommand::SaveDeckPreset {
                     deck_uuid: deck.uuid.clone(),
                     name: name.clone(),
                 });
-                ui.data_mut(|d| d.insert_temp(prompt_id, false));
             }
-            if ui.small_button("×").clicked() {
+            if put_away || (save && !name.is_empty()) {
                 ui.data_mut(|d| d.insert_temp(prompt_id, false));
             }
             ui.data_mut(|d| d.insert_temp(name_id, name));
@@ -3770,6 +3819,61 @@ mod tests {
         let _ = &mut data;
     }
 
+    /// A camera that sends each picture twice says so where its signal is
+    /// shown — how many of its frames are new pictures, and that nothing is
+    /// lost in Nida; one sending every picture once says nothing of it.
+    #[test]
+    fn a_camera_sending_each_picture_twice_says_so() {
+        use crate::engine::value::camera::{CameraColour, CameraSignal};
+        let data = UIData::test_fixture();
+        let (ch, dk) = data.selected_deck.expect("fixture selects a deck");
+        let mut deck = data.channels[ch].decks[dk].clone();
+        let signal = |repeats: Option<[u32; 2]>| CameraSignal {
+            width: 1920,
+            height: 1080,
+            fps: 59.94,
+            opened_fps: Some(59.94),
+            format: "2vuy".into(),
+            matrix: "BT.709".into(),
+            full_range: Some(false),
+            below_black: 0.0,
+            shown_again: 0,
+            left_out: 0,
+            repeats,
+        };
+        assert_eq!(
+            sent_more_than_once(&signal(Some([1, 2]))).as_deref(),
+            Some(
+                "Of the about 60 frames a second arriving from this input, only about 30 are \
+                 new pictures: each picture arrives twice. Movement then looks as at 30 frames \
+                 a second, wherever the picture goes. Seen in the frames as they arrive, \
+                 before the show takes them — a camera recording at 30 with its output at 60 \
+                 sends them so."
+            )
+        );
+        assert!(sent_more_than_once(&signal(Some([2, 5]))).is_some_and(|text| text.contains(
+            "only about 24 are new pictures on average — 2 in every 5 frames, not evenly spaced. \
+             Movement is uneven"
+        )));
+        assert!(sent_more_than_once(&signal(Some([2, 4])))
+            .is_some_and(|text| text.contains("2 in every 4 frames") && !text.contains("twice")));
+        assert!(sent_more_than_once(&signal(Some([1, 3])))
+            .is_some_and(|text| text.contains("only about 20 are new pictures: each picture arrives 3 times")));
+        for (different, said) in [(Some([1, 2]), true), (None, false)] {
+            deck.camera_signal = Some(signal(different));
+            let mut actions = UIActions::new();
+            let mut h = egui_kittest::Harness::new_ui(|ui| {
+                render_camera_colour(ui, &deck, CameraColour::default(), false, &mut actions);
+            });
+            h.run();
+            assert_eq!(
+                h.query_by_label_contains("are new pictures").is_some(),
+                said,
+                "{different:?}"
+            );
+        }
+    }
+
     /// A camera's signal is shown under its picture settings; one sending
     /// full range read as video range offers to read it as Full, which sets
     /// its colour range so; one read as Full already is offered nothing.
@@ -3792,6 +3896,7 @@ mod tests {
             below_black: 0.0,
             shown_again: 0,
             left_out: 0,
+            repeats: None,
         };
         for (fps, said) in [(7.7, true), (59.94, false)] {
             deck.camera_signal = Some(signal(fps));
@@ -3825,6 +3930,7 @@ mod tests {
             below_black: 0.2,
             shown_again: 0,
             left_out: 0,
+            repeats: None,
         });
         let shown = |colour: CameraColour| {
             let mut actions = UIActions::new();
@@ -3887,6 +3993,7 @@ mod tests {
             below_black: 0.0,
             shown_again: 0,
             left_out: 0,
+            repeats: None,
         });
         let mut actions = UIActions::new();
         let mut h = egui_kittest::Harness::new_ui(|ui| {
@@ -3925,6 +4032,7 @@ mod tests {
             below_black: 0.0,
             shown_again: 0,
             left_out: 0,
+            repeats: None,
         });
         let mut actions = UIActions::new();
         {

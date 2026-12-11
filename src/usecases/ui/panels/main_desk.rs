@@ -551,6 +551,440 @@ mod tests {
         assert!(!took, "a space in a name is a space");
     }
 
+    /// A click beside the field and Enter in ONE frame: the field was being
+    /// typed into as the frame began, and the Enter takes nothing — every
+    /// asker at the frame's start is told the same. (Asking once let go of
+    /// the field's keyboard on that click; the take keys, asking next, heard
+    /// "not typing" and faded the selected channel to Main.)
+    #[test]
+    fn enter_in_the_frame_of_a_click_beside_the_field_takes_nothing() {
+        let data = std::rc::Rc::new(main_mode());
+        let beside = egui::pos2(1100.0, 520.0);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1920.0, 1080.0))
+            .build_ui_state(
+                move |ui, state: &mut (UIActions, String)| {
+                    let frame = super::super::render_ui(ui, &data);
+                    state.0.commands.extend(frame.commands);
+                    egui::Area::new(egui::Id::new("typing_test"))
+                        .fixed_pos(egui::pos2(900.0, 500.0))
+                        .order(egui::Order::Foreground)
+                        .show(ui.ctx(), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.1)
+                                        .desired_width(120.0)
+                                        .hint_text("typing here"),
+                                );
+                                // Something that is not the field, to click.
+                                ui.allocate_response(egui::vec2(200.0, 40.0), egui::Sense::click());
+                            });
+                        });
+                },
+                (UIActions::new(), String::new()),
+            );
+        h.run();
+        h.get_all_by_role(egui::accesskit::Role::TextInput)
+            .last()
+            .expect("the test's text field, drawn last")
+            .click();
+        h.run();
+        h.get_all_by_role(egui::accesskit::Role::TextInput)
+            .last()
+            .expect("the test's text field")
+            .type_text("ab");
+        h.run();
+        assert_eq!(h.state().1, "ab", "the field is typed into");
+        // One frame: the pointer pressed and let go beside the field, and
+        // Enter.
+        let button = |pressed| egui::Event::PointerButton {
+            pos: beside,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let enter = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        h.input_mut().events.extend([
+            egui::Event::PointerMoved(beside),
+            button(true),
+            button(false),
+            enter(true),
+        ]);
+        h.run_steps(1);
+        h.input_mut().events.push(enter(false));
+        h.run_steps(2);
+        let took = h
+            .state()
+            .0
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::TakeToMain { .. }));
+        assert!(!took, "the Enter of that frame took a channel to Main");
+        // With no field typed into, Enter takes — the keys work here.
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        let took = h
+            .state()
+            .0
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::TakeToMain { .. }));
+        assert!(took, "Enter fades the selected channel when nothing is typed into");
+    }
+
+    /// The Rename window, where the field is given the keyboard as its first
+    /// frame is drawn. Escape and Enter in ONE frame — the very next, or
+    /// after some typing: Escape wins. The name is not changed (the Enter
+    /// does not also finish what the Escape puts away) and nothing is taken
+    /// to Main: while the box is open the keys are the box's. (egui takes
+    /// the keyboard from a field on Escape before Nida is asked anything:
+    /// the Enter found no field and faded the selected channel to Main.)
+    #[test]
+    fn escape_and_enter_in_one_frame_neither_rename_nor_take() {
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        // (`step`: the time between frames. A window that stalls for more
+        // than half a second between two frames is no different: nothing
+        // moves the keyboard between frames. `held`: the Escape is a held
+        // key's repeat — egui lets go of the keyboard on those too.)
+        let cases = [
+            (false, true, 0.05, false),
+            (false, false, 0.05, false),
+            (true, true, 0.05, false),
+            (true, false, 0.05, false),
+            (false, true, 0.6, false),
+            (true, false, 0.6, false),
+            (false, true, 0.05, true),
+            (true, true, 0.05, true),
+        ];
+        for (typed_first, escape_first, step, held) in cases {
+            let data = main_mode();
+            let ch = data.channels[0].clone();
+            let name = ch.name.clone();
+            let data = std::rc::Rc::new(data);
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1920.0, 1080.0))
+                .with_step_dt(step)
+                .build_ui_state(
+                    move |ui, state: &mut (UIActions, bool)| {
+                        if state.1 {
+                            super::super::rename::open(ui.ctx(), &ch);
+                            state.1 = false;
+                        }
+                        let frame = super::super::render_ui(ui, &data);
+                        state.0.commands.extend(frame.commands);
+                    },
+                    (UIActions::new(), false),
+                );
+            h.run_steps(3);
+            if held {
+                // Escape goes down, and stays down, before there is a field.
+                h.input_mut().events.push(key(egui::Key::Escape, true));
+                h.run_steps(2);
+            }
+            // The frame the window opens in: the field has the keyboard
+            // only as that frame ends.
+            h.state_mut().1 = true;
+            h.run_steps(1);
+            if typed_first {
+                h.run_steps(2);
+                h.get_all_by_role(egui::accesskit::Role::TextInput)
+                    .find(|field| field.value().as_deref() == Some(name.as_str()))
+                    .expect("the name being changed")
+                    .type_text("Slides");
+                h.run_steps(8);
+            }
+            let (escape, enter) = (egui::Key::Escape, egui::Key::Enter);
+            let both = if escape_first {
+                [key(escape, true), key(enter, true)]
+            } else {
+                [key(enter, true), key(escape, true)]
+            };
+            h.input_mut().events.extend(both);
+            h.run_steps(1);
+            h.input_mut().events.extend([key(escape, false), key(enter, false)]);
+            h.run_steps(2);
+            let commands = &h.state().0.commands;
+            let case = format!(
+                "typed first: {typed_first}, Escape first: {escape_first}, {step} s a frame, \
+                 Escape held: {held}"
+            );
+            assert!(
+                !commands.iter().any(|c| matches!(c, EngineCommand::TakeToMain { .. })),
+                "taken to Main ({case})"
+            );
+            assert!(
+                !commands.iter().any(|c| matches!(c, EngineCommand::RenameChannel { .. })),
+                "renamed ({case})"
+            );
+        }
+    }
+
+    /// While a box that asks for a name is open, the keys are the box's,
+    /// wherever the keyboard is. A click beside the field, inside the box,
+    /// takes the keyboard from the field: Enter then gives the name — it
+    /// does not fade the next channel to Main (it did: the show machine,
+    /// 2026-12-11) — and Space cuts nothing. Tab onto the box's button,
+    /// Enter: the same. Escape puts the box away, nothing renamed, nothing
+    /// taken; and with the box gone the keys are the show's again.
+    #[test]
+    fn while_a_name_box_is_open_the_keys_are_the_boxs() {
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        // How the keyboard leaves the field, and the key pressed after.
+        for (leave_by_tab, then) in [
+            (false, egui::Key::Enter),
+            (true, egui::Key::Enter),
+            (false, egui::Key::Escape),
+            (true, egui::Key::Escape),
+        ] {
+            let data = main_mode();
+            let ch = data.channels[0].clone();
+            let name = ch.name.clone();
+            let data = std::rc::Rc::new(data);
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1920.0, 1080.0))
+                .with_step_dt(0.05)
+                .build_ui_state(
+                    move |ui, state: &mut (UIActions, bool)| {
+                        if state.1 {
+                            super::super::rename::open(ui.ctx(), &ch);
+                            state.1 = false;
+                        }
+                        let frame = super::super::render_ui(ui, &data);
+                        state.0.commands.extend(frame.commands);
+                    },
+                    (UIActions::new(), false),
+                );
+            h.run_steps(3);
+            h.state_mut().1 = true;
+            h.run_steps(4);
+            let field = h
+                .get_all_by_role(egui::accesskit::Role::TextInput)
+                .find(|field| field.value().as_deref() == Some(name.as_str()))
+                .expect("the name being changed");
+            let beside = {
+                let rect = field.rect();
+                // In the box, on the buttons' row, right of the buttons.
+                egui::pos2(rect.right() - 6.0, rect.bottom() + 16.0)
+            };
+            field.type_text("Cam B");
+            h.run_steps(4);
+            if leave_by_tab {
+                h.input_mut().events.push(key(egui::Key::Tab, true));
+                h.run_steps(1);
+                h.input_mut().events.push(key(egui::Key::Tab, false));
+            } else {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: beside,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                };
+                h.input_mut()
+                    .events
+                    .extend([egui::Event::PointerMoved(beside), button(true)]);
+                h.run_steps(1);
+                h.input_mut().events.push(button(false));
+            }
+            h.run_steps(20);
+            let case = format!("left by Tab: {leave_by_tab}, then {then:?}");
+            let count = |h: &egui_kittest::Harness<'_, (UIActions, bool)>, what: &str| {
+                h.state()
+                    .0
+                    .commands
+                    .iter()
+                    .filter(|c| match c {
+                        EngineCommand::TakeToMain { .. } => what == "take",
+                        EngineCommand::RenameChannel { name, .. } => what == "rename" && name == "Cam B",
+                        _ => false,
+                    })
+                    .count()
+            };
+            assert!(!super::super::typing(&h.ctx), "the field no longer has the keyboard ({case})");
+            assert_eq!(count(&h, "rename"), 0, "still open, nothing given yet ({case})");
+            // Space, a second later (a hand, not one frame): cuts nothing.
+            h.key_press(egui::Key::Space);
+            h.run_steps(3);
+            assert_eq!(count(&h, "take"), 0, "Space cut with the box open ({case})");
+            h.key_press(then);
+            h.run_steps(3);
+            assert_eq!(count(&h, "take"), 0, "{then:?} took a channel to Main ({case})");
+            let renamed = usize::from(then == egui::Key::Enter);
+            assert_eq!(count(&h, "rename"), renamed, "({case})");
+            // The box is gone: the keys are the show's.
+            h.run_steps(2);
+            h.key_press(egui::Key::Space);
+            h.run_steps(3);
+            assert_eq!(count(&h, "take"), 1, "Space cuts once the box is gone ({case})");
+        }
+    }
+
+    /// What opens and what closes a name box, to the frame (Codex rounds
+    /// 119 and 120). The Enter that comes in the very frame a box opens is
+    /// not its name's: nothing is added. One box at a time: asking for a
+    /// step puts a name's box away, and one Enter gives one thing. Cancel
+    /// clicked wins over an Enter in the same frame. And the frame after a
+    /// box has closed, the keys are the show's: Space cuts.
+    #[test]
+    fn a_name_boxes_keys_from_the_frame_it_opens_to_the_frame_it_closes() {
+        struct Seen {
+            commands: Vec<EngineCommand>,
+            open_rename: bool,
+            open_step: bool,
+        }
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let count = |h: &egui_kittest::Harness<'_, Seen>, what: &str| {
+            h.state()
+                .commands
+                .iter()
+                .filter(|c| match c {
+                    EngineCommand::TakeToMain { .. } => what == "take",
+                    EngineCommand::RenameChannel { .. } => what == "rename",
+                    EngineCommand::AddRundownStep { .. } => what == "step",
+                    _ => false,
+                })
+                .count()
+        };
+        let harness = |main: bool| {
+            let data = if main { main_mode() } else { UIData::test_fixture() };
+            let ch = data.channels[0].clone();
+            let data = std::rc::Rc::new(data);
+            egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1920.0, 1080.0))
+                .with_step_dt(0.05)
+                .build_ui_state(
+                    move |ui, seen: &mut Seen| {
+                        if std::mem::take(&mut seen.open_rename) {
+                            super::super::rename::open(ui.ctx(), &ch);
+                        }
+                        if std::mem::take(&mut seen.open_step) {
+                            super::super::rundown::open_new_step(ui.ctx(), &data);
+                        }
+                        let frame = super::super::render_ui(ui, &data);
+                        seen.commands.extend(frame.commands);
+                    },
+                    Seen {
+                        commands: Vec::new(),
+                        open_rename: false,
+                        open_step: false,
+                    },
+                )
+        };
+
+        // The frame a box opens: an Enter in it adds nothing. (In the
+        // layered mode, where Enter is no take: in Main mode the take has
+        // the key before any box can open.)
+        let mut h = harness(false);
+        h.run_steps(3);
+        h.state_mut().open_step = true;
+        h.input_mut().events.push(key(egui::Key::Enter, true));
+        h.run_steps(1);
+        h.input_mut().events.push(key(egui::Key::Enter, false));
+        h.run_steps(3);
+        assert_eq!(count(&h, "step"), 0, "the Enter of the opening frame added a step");
+        assert!(h.query_by_label("Add step").is_some(), "the box is open");
+
+        // One box at a time: a new name typed, then a step asked for — the
+        // name's box is put away, nothing renamed. Tab takes the keyboard
+        // from the step's field; Enter adds the step, and only that.
+        let mut h = harness(true);
+        h.run_steps(3);
+        h.state_mut().open_rename = true;
+        h.run_steps(4);
+        h.get_all_by_role(egui::accesskit::Role::TextInput)
+            .next()
+            .expect("the name being changed")
+            .type_text("Cam B");
+        h.run_steps(4);
+        h.state_mut().open_step = true;
+        h.run_steps(4);
+        assert!(h.query_by_label("Rename").is_none(), "the name's box is still open");
+        assert!(h.query_by_label("Add step").is_some());
+        h.input_mut().events.push(key(egui::Key::Tab, true));
+        h.run_steps(1);
+        h.input_mut().events.push(key(egui::Key::Tab, false));
+        h.run_steps(3);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(
+            (count(&h, "step"), count(&h, "rename"), count(&h, "take")),
+            (1, 0, 0),
+            "one Enter, one box: {:?}",
+            h.state().commands
+        );
+
+        // Cancel clicked and Enter in one frame: Cancel wins.
+        let mut h = harness(true);
+        h.run_steps(3);
+        h.state_mut().open_rename = true;
+        h.run_steps(4);
+        h.get_all_by_role(egui::accesskit::Role::TextInput)
+            .next()
+            .expect("the name being changed")
+            .type_text("Cam B");
+        h.run_steps(4);
+        let cancel = h.get_by_label("Cancel").rect().center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: cancel,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        h.input_mut()
+            .events
+            .extend([egui::Event::PointerMoved(cancel), button(true)]);
+        h.run_steps(1);
+        h.input_mut().events.extend([button(false), key(egui::Key::Enter, true)]);
+        h.run_steps(1);
+        h.input_mut().events.push(key(egui::Key::Enter, false));
+        h.run_steps(2);
+        assert_eq!(
+            (count(&h, "rename"), count(&h, "take")),
+            (0, 0),
+            "Cancel with an Enter in its frame: {:?}",
+            h.state().commands
+        );
+        assert!(h.query_by_label("Cancel").is_none(), "the box is closed");
+
+        // The frame after a box closed: Space cuts.
+        let mut h = harness(true);
+        h.run_steps(3);
+        h.state_mut().open_rename = true;
+        h.run_steps(4);
+        // (The box is drawn a last time in the frame its Escape comes in.)
+        h.input_mut().events.push(key(egui::Key::Escape, true));
+        h.run_steps(1);
+        h.input_mut()
+            .events
+            .extend([key(egui::Key::Escape, false), key(egui::Key::Space, true)]);
+        h.run_steps(1);
+        assert!(h.query_by_label("Cancel").is_none(), "Escape closed it");
+        assert_eq!(count(&h, "take"), 1, "Space in the frame after the box closed");
+    }
+
     /// A key learned for a parameter — a layer's opacity, a mute — acts on
     /// its own, but typed into a text field it is a letter, nothing more.
     #[test]

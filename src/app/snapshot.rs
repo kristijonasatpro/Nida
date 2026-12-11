@@ -60,11 +60,54 @@ fn channel_on_air(
         .map(|bus| bus.uuid().to_string())
 }
 
+/// How often the channel at `index` is drawn, and what every frame for
+/// (see `ChannelSnapshot::drawn`, `drawn_for`): as the last frame drew it.
+fn channel_drawn(
+    app: &VardaApp,
+    watched: &[(usize, String)],
+    index: usize,
+) -> (String, Vec<String>) {
+    use crate::mixer::Drawn;
+    let name = |at: usize| {
+        app.mixer
+            .channels()
+            .get(at)
+            .map_or_else(String::new, |ch| ch.name.clone())
+    };
+    let drawn = app.mixer.drawn_as(index);
+    let rate = match drawn {
+        Drawn::OnAir | Drawn::Watched | Drawn::Loop | Drawn::ShownIn(_) => "every_frame",
+        Drawn::Ready => "ready",
+        Drawn::Tile => "tile",
+        Drawn::Resting => "resting",
+        Drawn::No => "no",
+    };
+    let mut why = Vec::new();
+    if matches!(rate, "every_frame" | "ready") {
+        if drawn == Drawn::OnAir {
+            why.push("on air".to_string());
+        }
+        why.extend(
+            watched
+                .iter()
+                .filter(|(channel, _)| *channel == index)
+                .map(|(_, reason)| reason.clone()),
+        );
+        match drawn {
+            Drawn::ShownIn(at) => why.push(format!("shown in {}", name(at))),
+            Drawn::Loop => why.push("its own picture of the frame before".to_string()),
+            _ => {}
+        }
+    }
+    (rate.to_string(), why)
+}
+
 pub(crate) fn build_mixer_snapshot(app: &VardaApp) -> MixerSnapshot {
     let mixer = &app.mixer;
     let channel_labels = app.channel_labels();
     let bus_labels = app.bus_labels();
     let on_air = app.on_air();
+    let watched = app.watched_reasons();
 
     let channels = mixer
         .channels()
@@ -82,12 +125,17 @@ pub(crate) fn build_mixer_snapshot(app: &VardaApp) -> MixerSnapshot {
                         .deck
                         .effects
                         .iter()
-                        .map(|e| EffectSnapshot {
+                        .enumerate()
+                        .map(|(at, e)| EffectSnapshot {
                             uuid: e.uuid().to_owned(),
                             name: e.name(),
                             enabled: e.enabled,
                             params: build_shader_params(&e.shader.name(), &e.params),
                             mask: e.mask.clone(),
+                            mask_in_frame: slot
+                                .deck
+                                .mask_in_frame(at)
+                                .map(|frame| [frame.a, frame.b, frame.tx, frame.c, frame.d, frame.ty]),
                     offline: e.offline().map(str::to_owned),
                         })
                         .collect();
@@ -246,6 +294,7 @@ pub(crate) fn build_mixer_snapshot(app: &VardaApp) -> MixerSnapshot {
                         idx: deck_idx,
                         uuid: slot.deck.uuid().to_string(),
                         name: slot.deck.source_name().to_string(),
+                        placed: slot.deck.placed(),
                         is_html: matches!(
                             slot.deck.external_source_kind(),
                             Some(crate::deck::ExternalSourceKind::Html(_))
@@ -350,10 +399,12 @@ pub(crate) fn build_mixer_snapshot(app: &VardaApp) -> MixerSnapshot {
                     enabled: e.enabled,
                     params: build_shader_params(&e.shader.name(), &e.params),
                     mask: e.mask.clone(),
+                    mask_in_frame: None,
                     offline: e.offline().map(str::to_owned),
                 })
                 .collect();
 
+            let (drawn, drawn_for) = channel_drawn(app, &watched, ch_idx);
             ChannelSnapshot {
                 idx: ch_idx,
                 uuid: ch.uuid().to_string(),
@@ -366,6 +417,8 @@ pub(crate) fn build_mixer_snapshot(app: &VardaApp) -> MixerSnapshot {
                 active_deck_count: ch.active_deck_count,
                 overlay: ch.overlay,
                 on_air: channel_on_air(app, &on_air, ch),
+                drawn,
+                drawn_for,
                 color: ch.color,
             }
         })
@@ -380,6 +433,7 @@ pub(crate) fn build_mixer_snapshot(app: &VardaApp) -> MixerSnapshot {
             enabled: e.enabled,
             params: build_shader_params(&e.shader.name(), &e.params),
             mask: e.mask.clone(),
+            mask_in_frame: None,
             offline: e.offline().map(str::to_owned),
         })
         .collect();
@@ -1338,6 +1392,136 @@ mod tests {
             opacity: 0.0,
         });
         assert!(showing(&app).is_empty(), "its channel not drawn");
+    }
+
+    /// KJ's show of 1 Dec 2026 drew 33 inputs of 59, three of them shown
+    /// nowhere he could see, while its LED wall lost frames. Each input now
+    /// says how often it is drawn and what every frame for: on air, shown
+    /// inside an input on air, on a bus's Preview, cued — or not at all.
+    /// And the reasons name exactly the channels the frame is asked to keep
+    /// drawn.
+    #[test]
+    fn a_channel_says_what_it_is_drawn_for() {
+        use crate::engine::{CommandResult, EngineCommand as C};
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        app.execute_command(C::SetMixMode {
+            mode: crate::mixer::MixMode::Program,
+        });
+        let channel = |app: &mut super::super::VardaApp| {
+            let CommandResult::OkWithId { uuid } = app.execute_command(C::AddChannel) else {
+                panic!("no channel");
+            };
+            app.add_solid_color_deck(&uuid, [1.0, 0.0, 0.0, 1.0])
+                .unwrap();
+            uuid
+        };
+        let (main, inside, staged, cued, off) = (
+            channel(&mut app),
+            channel(&mut app),
+            channel(&mut app),
+            channel(&mut app),
+            channel(&mut app),
+        );
+        let shown = app.execute_command(C::AddTapDeck {
+            channel_uuid: main.clone(),
+            source: crate::scene::TapSourceConfig::Channel {
+                uuid: inside.clone(),
+            },
+        });
+        assert!(matches!(shown, CommandResult::OkWithId { .. }), "{shown:?}");
+        app.execute_command(C::TakeToMain {
+            source: crate::mixer::MainSource::Channel(main.clone()),
+            fade: false,
+        });
+        let CommandResult::OkWithId { uuid: bus } = app.execute_command(C::AddBus {
+            name: "LED".into(),
+            width: 1920,
+            height: 1080,
+        }) else {
+            panic!("no bus");
+        };
+        app.execute_command(C::SetBusPreview {
+            uuid: bus,
+            input: crate::bus::BusInputRef::Channel(staged.clone()),
+        });
+        let index = |app: &super::super::VardaApp, uuid: &str| {
+            app.mixer
+                .channels()
+                .iter()
+                .position(|ch| ch.uuid() == uuid)
+                .unwrap()
+        };
+        app.set_preview_channels(vec![index(&app, &cued)]);
+        for _ in 0..3 {
+            app.advance_frame_state();
+            app.render_mixer_frame();
+        }
+        let said = |app: &super::super::VardaApp, uuid: &str| {
+            let ch = build_mixer_snapshot(app)
+                .channels
+                .into_iter()
+                .find(|c| c.uuid == uuid)
+                .unwrap();
+            (ch.drawn, ch.drawn_for)
+        };
+        let every = |why: &[&str]| {
+            (
+                "every_frame".to_string(),
+                why.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            )
+        };
+        let main_name = build_mixer_snapshot(&app)
+            .channels
+            .into_iter()
+            .find(|c| c.uuid == main)
+            .unwrap()
+            .name;
+        assert_eq!(said(&app, &main), every(&["on air"]));
+        assert_eq!(said(&app, &inside), every(&[&format!("shown in {main_name}")]));
+        // Staged on a bus's Preview and seen nowhere else: kept ready, a few
+        // times a second — not every frame for nobody.
+        assert_eq!(
+            said(&app, &staged),
+            ("ready".to_string(), vec!["Preview of LED".to_string()])
+        );
+        assert_eq!(app.staged_channels(), vec![index(&app, &staged)]);
+        // Made an overlay and switched on over Main: on air there, however
+        // faint its fade has it yet — not kept ready.
+        app.execute_command(C::SetChannelOverlay {
+            channel_uuid: staged.clone(),
+            overlay: true,
+        });
+        assert_eq!(app.staged_channels(), vec![index(&app, &staged)], "an overlay that is off");
+        app.execute_command(C::SetOverlayOn {
+            channel_uuid: staged.clone(),
+            on: true,
+            fade: false,
+        });
+        assert!(app.staged_channels().is_empty(), "an overlay showing on Main");
+        app.execute_command(C::SetOverlayOn {
+            channel_uuid: staged.clone(),
+            on: false,
+            fade: false,
+        });
+        app.execute_command(C::SetChannelOverlay {
+            channel_uuid: staged.clone(),
+            overlay: false,
+        });
+        assert_eq!(app.staged_channels(), vec![index(&app, &staged)]);
+        assert_eq!(said(&app, &cued), every(&["cued"]));
+        assert_eq!(said(&app, &off), ("no".to_string(), vec![]), "off air, seen nowhere");
+        // The reasons are of the channels the frame is asked to keep drawn,
+        // and of no other.
+        let mut asked = app.watched_channels();
+        let mut named: Vec<usize> = app.watched_reasons().into_iter().map(|(ch, _)| ch).collect();
+        asked.sort_unstable();
+        asked.dedup();
+        named.sort_unstable();
+        named.dedup();
+        assert_eq!(named, asked);
+        assert!(asked.contains(&index(&app, &staged)) && asked.contains(&index(&app, &cued)));
     }
 
     /// Where each channel is on air, as the engine reckons it: on Main; on

@@ -557,7 +557,15 @@ impl VardaApp {
         // (see `CameraManager::set_profiles`).
         let mut camera_profiles = std::collections::HashMap::new();
         let luts = self.session.workspace.luts_dir();
-        let watched = self.watched_channels();
+        let mut watched = self.watched_channels();
+        // (And those a still is asked of, for this frame: their cameras'
+        // and captures' pictures are this frame's too — see
+        // `stills_wanted`.)
+        for channel in self.stills_wanted() {
+            if !watched.contains(&channel) {
+                watched.push(channel);
+            }
+        }
         for (ch_idx, channel) in self.mixer.channels().iter().enumerate() {
             let visible = effective_opacities.get(ch_idx).copied().unwrap_or(0.0) > 0.0;
             // A channel shown as a tile in the control window is drawn now
@@ -987,8 +995,24 @@ impl VardaApp {
         crate::renderer::subprocess::set_show_fps(cadence);
         // Lower thirds sent to buses drawn for each bus's names area.
         self.prepare_lower_third_targets();
-        let watched = self.watched_channels();
+        let mut watched = self.watched_channels();
+        // (And those a still is asked of, for this frame: see
+        // `stills_wanted`.)
+        for channel in self.stills_wanted() {
+            if !watched.contains(&channel) {
+                watched.push(channel);
+            }
+        }
         self.mixer.decks_shown_alone = self.decks_shown_alone();
+        // Those only staged on a bus's Preview are kept ready, not drawn
+        // every frame (see `Mixer::kept_ready`) — where Main shows what it
+        // is given. In the layered mixer an input at no weight can still
+        // show through the one over it: there, as before, every frame.
+        self.mixer.kept_ready = if self.mixer.mix_mode() == crate::mixer::MixMode::Program {
+            self.staged_channels()
+        } else {
+            Vec::new()
+        };
         self.mixer.tile_previews = self.ui_tiles;
         self.mixer.tile_channels.clone_from(&self.tile_channels);
         // A frame that started late is laid to the tiles drawn before it:

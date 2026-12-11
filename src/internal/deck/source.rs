@@ -632,6 +632,104 @@ impl Deck {
         self.settle_layer_mask();
     }
 
+    /// How the layer's Transforms place its picture now, each in the order
+    /// of the chain — those up to and with the effect at `upto` (a mask is
+    /// mixed in where its effect has drawn: on a Transform itself, where the
+    /// Transform has put the picture), or all of them — leaving out any
+    /// that leaves the picture where it is.
+    fn placing(&self, upto: Option<usize>) -> impl Iterator<Item = crate::engine::value::mask::Placement> + '_ {
+        self.effects
+            .iter()
+            .take(upto.map_or(usize::MAX, |index| index + 1))
+            .filter_map(super::Effect::places)
+            .filter(|placement| !placement.is_neutral())
+    }
+
+    /// How the layer is placed now: each of its Transforms, in the order of
+    /// its chain (none: the picture fills the frame).
+    pub fn placed(&self) -> Vec<crate::engine::value::mask::Placement> {
+        self.placing(None).collect()
+    }
+
+    /// This layer's frame, as wide as high.
+    fn aspect(&self) -> f32 {
+        self.texture.width() as f32 / self.texture.height().max(1) as f32
+    }
+
+    /// For the mask of the effect at `index`: where each point of the frame
+    /// that effect has drawn was in the frame the mask was drawn in — back
+    /// through the Transforms up to the effect to the picture, and on to
+    /// where the picture was when the mask was drawn. Every point to itself
+    /// while those Transforms are as they were then (and for a mask that
+    /// says nothing of a placement): not a number is worked out — the mask
+    /// is where it was, to the pixel.
+    fn mask_lookup(&self, index: usize) -> crate::engine::value::mask::Affine {
+        use crate::engine::value::mask::{Affine, Placement};
+        let Some(drawn) = self.effects[index].mask.as_ref().and_then(|mask| mask.placed.as_ref()) else {
+            return Affine::IDENTITY;
+        };
+        if self.placing(Some(index)).eq(drawn.iter().copied()) {
+            return Affine::IDENTITY;
+        }
+        let aspect = self.aspect();
+        self.placing(Some(index))
+            .fold(Affine::IDENTITY, |placed, next| placed.then(&next.places(aspect)))
+            .inverse()
+            .then(&Placement::all(drawn, aspect))
+    }
+
+    /// Where a point of the mask of the effect at `index` — in the frame it
+    /// was drawn in — is in the layer's finished frame now: for showing the
+    /// mask on the picture. `None` for an effect without a mask on the
+    /// layer's picture.
+    pub fn mask_in_frame(&self, index: usize) -> Option<crate::engine::value::mask::Affine> {
+        use crate::engine::value::mask::Affine;
+        self.effects.get(index)?.mask.as_ref()?.placed.as_ref()?;
+        // Back to where the effect has drawn, and on through every
+        // Transform after it.
+        let aspect = self.aspect();
+        let after = self
+            .effects
+            .iter()
+            .skip(index + 1)
+            .filter_map(super::Effect::places)
+            .fold(Affine::IDENTITY, |placed, next| placed.then(&next.places(aspect)));
+        Some(self.mask_lookup(index).inverse().then(&after))
+    }
+
+    /// Tell each effect with a mask where its mask is to be looked up (see
+    /// [`Self::mask_lookup`]): a mask goes where Transform puts the picture.
+    /// (Nothing is done for a layer without a mask.)
+    pub(crate) fn place_masks(&mut self) {
+        for index in 0..self.effects.len() {
+            if self.effects[index].mask.is_some() {
+                self.effects[index].mask_on = self.mask_lookup(index);
+            }
+        }
+    }
+
+    /// Take the masks of this layer's effects that say nothing of how the
+    /// layer was placed as drawn on the layer as it is placed now.
+    ///
+    /// `as_seen`: the mask was just drawn or set as it is SEEN, in the
+    /// finished layer's frame — whatever its effect's place in the chain;
+    /// it is kept with the whole chain's placement. Otherwise it is one
+    /// kept from before masks went with their layers — an older show's, an
+    /// older copy's: it was looked up in the frame its own effect had drawn,
+    /// and is kept with the placement up to that effect, so that it is, to
+    /// the pixel, where it was. Either way it goes with the picture from
+    /// here on.
+    pub fn masks_onto_picture(&mut self, as_seen: bool) {
+        for index in 0..self.effects.len() {
+            if self.effects[index].mask.as_ref().is_some_and(|mask| mask.placed.is_none()) {
+                let placed = self.placing((!as_seen).then_some(index)).collect();
+                if let Some(mask) = self.effects[index].mask.as_mut() {
+                    mask.placed = Some(placed);
+                }
+            }
+        }
+    }
+
     /// Keep the layer's own mask whole, whatever moved, pasted or restored
     /// the chain: one effect carrying it — the first with a mask, else the
     /// first — last in the chain, the hole going through all before it.

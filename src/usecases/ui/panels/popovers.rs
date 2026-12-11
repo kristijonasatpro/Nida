@@ -191,6 +191,8 @@ pub(super) fn render_fps_popover(ui: &mut egui::Ui, data: &UIData) {
                 ui.label(egui::RichText::new("Decks").strong().small());
                 ui.label(egui::RichText::new("CPU").strong().small())
                     .on_hover_text("Time the CPU spent preparing the channel's drawing each frame — not the GPU's own time, nor the delay to the screen.");
+                ui.label(egui::RichText::new("Drawn for").strong().small())
+                    .on_hover_text("What the input is drawn every frame for: on air, Program or Preview of a bus, cued (selected or shown big here), an output, shown in another input. \"ready\": staged on a bus's Preview and seen nowhere else — drawn a few times a second, and every frame from the cut on. \"tile\": a few times a second, for its picture here. \"–\": not drawn.");
                 ui.end_row();
 
                 for stat in &data.channel_render_stats {
@@ -212,6 +214,7 @@ pub(super) fn render_fps_popover(ui: &mut egui::Ui, data: &UIData) {
                     ui.label(
                         egui::RichText::new(format!("{:.1}ms", stat.render_time_ms)).monospace(),
                     );
+                    ui.label(egui::RichText::new(&stat.drawn).small());
                     ui.end_row();
                 }
             });
@@ -1039,6 +1042,25 @@ fn render_control_screen_rate(ui: &mut egui::Ui, data: &UIData, actions: &mut UI
         actions
             .commands
             .push(EngineCommand::SetControlScreenRate { on });
+    }
+    let mut smooth = data.smooth_monitors;
+    let changed = ui
+        .checkbox(&mut smooth, "Smooth monitors on a screen of another rate")
+        .on_hover_text(
+            "Where this screen cannot show the show's rate evenly — a 50 fps show on a screen \
+             that only does 60 Hz — a camera move stutters in Main and Preview here, as any \
+             50p picture does on such a screen. On: this window draws at every refresh of its \
+             screen and the two monitors show a mix of the two nearest frames — even, with a \
+             slight double image on fast movement. Only these monitors: the outputs, the \
+             recording and the stream are not touched. Switch it before the show: changing \
+             it makes this window be presented another way, which holds the show for a \
+             moment (a tenth of a second or so), as changing a screen's rate does.",
+        )
+        .changed();
+    if changed {
+        actions
+            .commands
+            .push(EngineCommand::SetSmoothMonitors { on: smooth });
     }
 }
 

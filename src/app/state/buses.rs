@@ -623,6 +623,122 @@ impl VardaApp {
         known
     }
 
+    /// What each channel of [`Self::watched_channels`] is watched for, by
+    /// index — every reason there is. For the state and the GPU pop-up, and
+    /// for [`Self::staged_channels`]; the frame's own list is
+    /// `watched_channels`, and the two say the same channels (a test holds
+    /// them to it).
+    pub fn watched_for(&self) -> Vec<(usize, Watched)> {
+        let mut reasons: Vec<(usize, Watched)> = self
+            .preview_channels
+            .iter()
+            .map(|&channel| (channel, Watched::Cued))
+            .collect();
+        let mut add = |channel: usize, reason: Watched| {
+            if !reasons.contains(&(channel, reason)) {
+                reasons.push((channel, reason));
+            }
+        };
+        for (at, bus) in self.production_buses.iter().enumerate() {
+            let mut refs = vec![
+                (bus.effective_program(), Watched::Program(at)),
+                (bus.effective_preview(), Watched::Preview(at)),
+            ];
+            if let Some(t) = bus.transition() {
+                if t.from_resolved {
+                    refs.push((&t.from, Watched::Take(at)));
+                }
+                if t.to_resolved {
+                    refs.push((&t.to, Watched::Take(at)));
+                }
+            }
+            for (input, reason) in refs {
+                let channels = match self.input_source(input, bus.hidden_layers()) {
+                    Some(OutputSource::Channel(channel) | OutputSource::Deck(channel, _)) => {
+                        vec![channel]
+                    }
+                    Some(OutputSource::Channels(shown)) => shown,
+                    _ => continue,
+                };
+                for channel in channels {
+                    add(channel, reason);
+                }
+            }
+        }
+        for source in self.shown_sources() {
+            let channels = match source {
+                OutputSource::Channel(ch) | OutputSource::Deck(ch, _) => vec![*ch],
+                OutputSource::Channels(shown) => shown.clone(),
+                _ => continue,
+            };
+            for channel in channels {
+                add(channel, Watched::Output);
+            }
+        }
+        reasons
+    }
+
+    /// [`Self::watched_for`] in the operator's words: "cued", "Program of
+    /// LED", "Preview of LED", "a take on LED", "an output".
+    pub fn watched_reasons(&self) -> Vec<(usize, String)> {
+        let bus = |at: usize| {
+            self.production_buses
+                .iter()
+                .nth(at)
+                .map_or("a bus", |bus| bus.name.as_str())
+        };
+        self.watched_for()
+            .into_iter()
+            .map(|(channel, reason)| {
+                let said = match reason {
+                    Watched::Cued => "cued".to_string(),
+                    Watched::Program(at) => format!("Program of {}", bus(at)),
+                    Watched::Preview(at) => format!("Preview of {}", bus(at)),
+                    Watched::Take(at) => format!("a take on {}", bus(at)),
+                    Watched::Output => "an output".to_string(),
+                };
+                (channel, said)
+            })
+            .collect()
+    }
+
+    /// The channels staged on a bus's Preview and watched for nothing else:
+    /// kept ready, not drawn every frame (see `Mixer::kept_ready`). One
+    /// that is also cued, on a Program, in a take or shown by an output is
+    /// not among them; nor does being on air on Main make it one or stop it
+    /// being one — the mixer draws what is on air whatever this says.
+    pub fn staged_channels(&self) -> Vec<usize> {
+        let reasons = self.watched_for();
+        // (One a still is asked of is drawn in the frame the still is of:
+        // see `stills_wanted`.)
+        let stills = self.stills_wanted();
+        // (Nor an overlay showing on Main at any level, however faint: the
+        // mixer draws what is on air, but counts an overlay as on air only
+        // from a thousandth up — Codex 75.)
+        let main = self.mixer.main();
+        let overlaid = |channel: usize| {
+            self.mixer
+                .channels()
+                .get(channel)
+                .is_some_and(|ch| ch.overlay && main.overlay_level(ch.uuid()) > 0.0)
+        };
+        let mut staged: Vec<usize> = Vec::new();
+        for &(channel, _) in &reasons {
+            let only_staged = reasons
+                .iter()
+                .filter(|(ch, _)| *ch == channel)
+                .all(|(_, reason)| matches!(reason, Watched::Preview(_)));
+            if only_staged
+                && !staged.contains(&channel)
+                && !stills.contains(&channel)
+                && !overlaid(channel)
+            {
+                staged.push(channel);
+            }
+        }
+        staged
+    }
+
     /// Channels the mixer must render even when the crossfader has faded them
     /// out: the operator's cued previews, plus every channel a bus depends on —
     /// what it has on air, both ends of a running `AUTO`, and what it has staged
@@ -697,6 +813,15 @@ impl VardaApp {
                 led.into_iter()
                     .flat_map(|l| l.screens.iter().map(|s| &s.source)),
             );
+        }
+        // The stream's and the recording's own outputs: one set to an
+        // input, or a layer of one, by itself shows it as any output does
+        // (they were left out: such an input off air was drawn for the
+        // take only while something else kept it drawn — Codex 73).
+        for output in self.streaming.output.iter().chain(&self.recording.output) {
+            if let crate::renderer::UnifiedOutput::Headless(h) = output {
+                sources.push(&h.source);
+            }
         }
         sources
     }
@@ -880,6 +1005,22 @@ impl VardaApp {
             log::warn!("Bus routing no longer resolves: {unresolved}");
         }
     }
+}
+
+/// What a channel is watched for off air (see `VardaApp::watched_for`); a
+/// bus by its place among the buses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watched {
+    /// Selected, or shown big, in the control window.
+    Cued,
+    /// On a bus's Program.
+    Program(usize),
+    /// On a bus's Preview.
+    Preview(usize),
+    /// At either end of a bus's running take.
+    Take(usize),
+    /// An output, an LED screen or a surface shows it by itself.
+    Output,
 }
 
 #[cfg(test)]

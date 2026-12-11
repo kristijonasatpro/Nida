@@ -661,18 +661,30 @@ impl Mixer {
         let count = self.channels.len();
         // (A channel read the frame before — a feedback loop — is drawn
         // every frame: its two pictures swap each frame.)
-        let mut needed: Vec<bool> = (0..count)
+        // (And what each is drawn for, for whoever asks: see `Drawn`.)
+        let mut drawn_as: Vec<super::Drawn> = (0..count)
             .map(|i| {
-                effective_opacities.get(i).copied().unwrap_or(0.0) >= 0.001
-                    || preview_channels.contains(&i)
-                    || self.tap_loops.contains(&i)
+                if effective_opacities.get(i).copied().unwrap_or(0.0) >= 0.001 {
+                    super::Drawn::OnAir
+                } else if preview_channels.contains(&i) && !self.kept_ready.contains(&i) {
+                    super::Drawn::Watched
+                } else if self.tap_loops.contains(&i) {
+                    super::Drawn::Loop
+                } else {
+                    super::Drawn::No
+                }
             })
+            .collect();
+        let mut needed: Vec<bool> = drawn_as
+            .iter()
+            .map(|drawn| *drawn != super::Drawn::No)
             .collect();
         let mut queue: Vec<usize> = (0..count).filter(|&i| needed[i]).collect();
         while let Some(at) = queue.pop() {
             for &shown in self.tap_shows.get(at).map_or(&[][..], Vec::as_slice) {
                 if shown < count && !needed[shown] {
                     needed[shown] = true;
+                    drawn_as[shown] = super::Drawn::ShownIn(at);
                     queue.push(shown);
                 }
             }
@@ -769,25 +781,85 @@ impl Mixer {
                 }
             }
         }
+        // One drawn every frame from this frame on has every layer due in
+        // it (see `Channel::layers_due`).
+        for (channel, now) in self.channels.iter_mut().zip(&needed) {
+            channel.layers_due = *now && !channel.was_needed;
+            channel.was_needed = *now;
+        }
         let mut tile_now = vec![false; count];
+        // Those kept ready (see `kept_ready`) and what they show: drawn as
+        // tiles are, their time kept between their turns, with or without
+        // a control window.
+        let mut kept = vec![false; count];
+        let mut ready: Vec<usize> = self
+            .kept_ready
+            .iter()
+            .copied()
+            .filter(|&ch| ch < count && !needed[ch])
+            .collect();
+        for &ch in &ready {
+            kept[ch] = true;
+        }
+        while let Some(at) = ready.pop() {
+            for &shown in self.tap_shows.get(at).map_or(&[][..], Vec::as_slice) {
+                if shown < count && !needed[shown] && !kept[shown] {
+                    kept[shown] = true;
+                    ready.push(shown);
+                }
+            }
+        }
         // Those whose tile's turn it is this frame: a late start laid to
         // this frame is theirs (what they show, drawn with them, is theirs
         // too). One entry a frame, tiles shown or not: it is by counting
         // frames back that a late start finds its frame.
         let mut turns = Vec::new();
-        if self.tile_previews {
-            let mut queue: Vec<usize> = self
-                .tile_channels
+        if self.tile_previews || !self.kept_ready.is_empty() {
+            // The tiles seen, and those kept ready, seen or not.
+            let mut on_turn: Vec<usize> = if self.tile_previews {
+                self.tile_channels.clone()
+            } else {
+                Vec::new()
+            };
+            for &ch in &self.kept_ready {
+                if !on_turn.contains(&ch) {
+                    on_turn.push(ch);
+                }
+            }
+            // One just staged — not drawn within a tile's while, nothing
+            // held against it — is drawn at once, not on its turn up to a
+            // tile's while later, and every layer of it (see
+            // `Channel::layers_due`: a layer at a rate of its own would
+            // else stay undrawn for its first visits): cut the frame after
+            // it was staged, its first draw would else be the one that
+            // goes on air.
+            let cold: Vec<usize> = self
+                .kept_ready
                 .iter()
                 .copied()
                 .filter(|&ch| {
                     ch < count
                         && !needed[ch]
-                        && self
-                            .frame_count
-                            .wrapping_add(u32::try_from(ch).unwrap_or(0))
-                            % every
-                            == 0
+                        && !lately[ch]
+                        && !self.tile_rests.contains_key(self.channels[ch].uuid())
+                })
+                .collect();
+            for &ch in &cold {
+                self.channels[ch].layers_due = true;
+            }
+            let mut queue: Vec<usize> = on_turn
+                .iter()
+                .copied()
+                .filter(|&ch| {
+                    if ch >= count || needed[ch] {
+                        return false;
+                    }
+                    let turn = self
+                        .frame_count
+                        .wrapping_add(u32::try_from(ch).unwrap_or(0))
+                        % every
+                        == 0;
+                    (turn || cold.contains(&ch))
                         && !self
                             .tile_rests
                             .get(self.channels[ch].uuid())
@@ -827,6 +899,30 @@ impl Mixer {
         if target_fps > 0 {
             self.tiled.push_back(turns);
         }
+        // What the others are drawn for: kept ready; a tile — its own,
+        // seen, or one that shows it (drawn within a tile's while) — or
+        // nothing.
+        for (i, drawn) in drawn_as.iter_mut().enumerate() {
+            if needed[i] {
+                continue;
+            }
+            let resting = self
+                .tile_rests
+                .get(self.channels[i].uuid())
+                .is_some_and(|rest| rest.resting(frame));
+            let for_a_tile = self.tile_previews
+                && (tile_now[i] || lately[i] || self.tile_channels.contains(&i));
+            *drawn = if resting {
+                super::Drawn::Resting
+            } else if self.kept_ready.contains(&i) {
+                super::Drawn::Ready
+            } else if for_a_tile || kept[i] {
+                super::Drawn::Tile
+            } else {
+                super::Drawn::No
+            };
+        }
+        self.drawn_as = drawn_as;
         let bpm = audio_data.bpm.map(f64::from);
         // A channel shown in another renders first (see `prepare_taps`).
         for ch_idx in self.channel_render_order() {
@@ -852,8 +948,9 @@ impl Mixer {
                 // Shown only as a tile in the control window: drawn a few
                 // times a second while its tile is seen, the channels taking
                 // turns so no frame carries them all; a tile not seen, not
-                // at all — its time kept, so it catches up when seen.
-                if self.tile_previews {
+                // at all — its time kept, so it catches up when seen. One
+                // kept ready, and what it shows, likewise — window or none.
+                if self.tile_previews || kept[ch_idx] {
                     // Its decks' timed sequences kept on time every frame,
                     // drawn or not (time saved up is not one step of one).
                     channel.tick_auto_transitions(f64::from(dt), bpm);

@@ -2025,6 +2025,7 @@ fn a_frame_is_set_before_transform_and_taken_away() {
                 },
                 feather: 0.0,
                 invert: false,
+                placed: None,
             }),
         },
     ));

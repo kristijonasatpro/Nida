@@ -124,6 +124,14 @@ pub struct EffectMaskBody {
     pub mask: Option<crate::engine::value::mask::EffectMask>,
 }
 
+/// Show an effect only inside (or outside) a shape, or everywhere again.
+///
+/// On a layer's effect, positions are UV of the frame as it is seen now;
+/// the mask is taken as drawn on the layer as it is placed at this moment
+/// and goes with the layer from then on, as the layer's own mask does
+/// (`"placed"` in the mask says how the layer was placed when it was
+/// drawn, as the state gives it back). An input's or Main's effect has no
+/// picture to move: its mask stays where it says in the frame.
 #[utoipa::path(put, path = "/api/effects/{effect_uuid}/mask", params(("effect_uuid" = String, Path, description = "Effect UUID")), request_body = EffectMaskBody, responses((status = 200, body = crate::usecases::api::ApiReply), (status = 400, description = "The mask has no area"), (status = 404, description = "Effect not found")), tag = "Effects")]
 pub async fn set_effect_mask(
     State(state): State<SharedState>,

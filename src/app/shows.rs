@@ -336,6 +336,7 @@ impl VardaApp {
             .context("the open show could not be saved first")?;
         let mut empty = self.empty_scene();
         empty.free_control_screen = !self.control_screen_rate();
+        empty.smooth_monitors = self.smooth_monitors();
         empty.free_night_shift = !self.night_shift_off();
         // The new show is written first, the desk's setup copied beside a
         // fresh stage and an empty scene; only then is it opened, as any show
@@ -643,6 +644,7 @@ impl VardaApp {
         );
         scene.render_resolution_auto = self.render_auto;
         scene.frames_in_flight = (self.frames_in_flight != 1).then_some(self.frames_in_flight);
+        scene.target_fps = Some(self.target_fps);
         let empty_channel = |name: String| crate::scene::ChannelConfig {
             uuid: crate::deck::generate_short_uuid(),
             name,

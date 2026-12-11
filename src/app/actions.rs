@@ -47,6 +47,55 @@ impl VardaApp {
         }
     }
 
+    /// A Stop confirmed in the window names the take (the broadcast) it was
+    /// confirmed on. The window is drawn from a status read a moment before
+    /// its actions are done; if in that moment that take was stopped and
+    /// another started — over the API, by a controller — the Stop is not
+    /// done: the new one runs on, and the screen says so. (Nothing running
+    /// at all: the Stop goes on, and does nothing.)
+    fn stop_is_for_one_gone(
+        &mut self,
+        cmd: &EngineCommand,
+        take: Option<u64>,
+        broadcast: Option<u64>,
+    ) -> bool {
+        match cmd {
+            EngineCommand::StopRecording => {
+                let Some(take) = take else { return false };
+                let running = self.recording.take;
+                if !self.record_running() || take == running {
+                    return false;
+                }
+                log::warn!(
+                    "Stop recording: asked for in Nida's window for take {take}, which has \
+                     ended; take {running} is running and is not stopped"
+                );
+                self.session.notifications.warn(
+                    "The recording you stopped had already ended. \
+                     A new one is running and was not stopped.",
+                );
+                true
+            }
+            EngineCommand::StopStream => {
+                let Some(broadcast) = broadcast else { return false };
+                let running = self.streaming.broadcast;
+                if !self.stream_is_on() || broadcast == running {
+                    return false;
+                }
+                log::warn!(
+                    "Stop streaming: asked for in Nida's window for broadcast {broadcast}, \
+                     which has ended; broadcast {running} is on and is not stopped"
+                );
+                self.session.notifications.warn(
+                    "The stream you stopped had already ended. \
+                     A new one is on and was not stopped.",
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Apply engine mutations: mixer, decks, effects, transitions, channels, cameras.
     /// Routes through engine trait methods where possible, `VardaApp` methods otherwise.
     ///
@@ -66,7 +115,12 @@ impl VardaApp {
         let mut resolution_changed = false;
         let mut texture_outcomes = Vec::new();
         let commands = std::mem::take(&mut ui_actions.commands);
+        let stop_take = ui_actions.session.stop_recording_take.take();
+        let stop_broadcast = ui_actions.session.stop_broadcast.take();
         for cmd in commands {
+            if self.stop_is_for_one_gone(&cmd, stop_take, stop_broadcast) {
+                continue;
+            }
             let is_deck_add = command_is_deck_add(&cmd);
             // What failed, said in a notification: nothing else shows it.
             let failure = match &cmd {

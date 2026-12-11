@@ -266,7 +266,9 @@ impl VardaApp {
         );
         scene.render_resolution_auto = self.render_auto;
         scene.frames_in_flight = (self.frames_in_flight != 1).then_some(self.frames_in_flight);
+        scene.target_fps = Some(self.target_fps);
         scene.free_control_screen = !self.control_screen_rate();
+        scene.smooth_monitors = self.smooth_monitors();
         scene.free_night_shift = !self.night_shift_off();
         #[cfg(target_os = "macos")]
         self.save_waiting_syphon(&mut scene);
@@ -745,10 +747,15 @@ impl VardaApp {
                     self.set_render_auto(scene_config.render_resolution_auto);
                     self.set_frames_in_flight(scene_config.frames_in_flight.unwrap_or(1));
                     self.set_control_screen_rate(!scene_config.free_control_screen);
+                    self.set_smooth_monitors(scene_config.smooth_monitors);
                     self.set_night_shift_off(!scene_config.free_night_shift);
                     match self.replace_scene(&scene_config) {
                         Ok(()) => {
                             scene_is_the_requested_one = true;
+                            // The show's own frame rate, now that it is
+                            // the show open; one from before the rate was
+                            // saved leaves it as it is.
+                            self.open_at_show_rate(scene_config.target_fps);
                             // (Told to the mixer, with sound settings loaded
                             // or without: the inputs that are gone were the
                             // scene before's.)
@@ -1888,6 +1895,7 @@ impl VardaApp {
             warnings,
         );
         slot.deck.settle_layer_mask();
+        slot.deck.masks_onto_picture(false);
 
         // Patch auto-transition config
         if let Some(at_config) = &config.auto_transition {
@@ -5290,7 +5298,9 @@ mod tests {
             render_height: Some(1080),
             render_resolution_auto: false,
             frames_in_flight: None,
+            target_fps: None,
             free_control_screen: false,
+            smooth_monitors: false,
             free_night_shift: false,
             tonemap_mode: crate::renderer::tonemap::TonemapMode::default(),
             active_lut: None,

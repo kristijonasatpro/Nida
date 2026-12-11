@@ -1043,6 +1043,9 @@ pub struct VardaApp {
     /// The control window's screen set to the show's rate while Nida runs
     /// (see `screen_rate`).
     control_screen_rate: bool,
+    /// The control window's monitors mix frames on a screen that does not
+    /// fit the show's rate (see `SetSmoothMonitors`).
+    smooth_monitors: bool,
     /// Night Shift kept off while an output window is on a screen (see
     /// `night_shift`).
     night_shift_off: bool,
@@ -1445,7 +1448,7 @@ impl VardaApp {
             render_height: DEFAULT_RENDER_HEIGHT,
             render_auto: false,
             auto_resolution_pending: None,
-            target_fps: config.target_fps,
+            target_fps: config.target_fps.min(MAX_TARGET_FPS),
             frames_in_flight: 1,
             frame_pacing: crate::engine::value::render::FramePacing::default(),
             clock_timestamps: false,
@@ -1456,6 +1459,7 @@ impl VardaApp {
             frame_hold: cfg!(target_os = "macos"),
             control_vsync: false,
             control_screen_rate: true,
+            smooth_monitors: false,
             night_shift_off: true,
             preview_channels: Vec::new(),
             tile_channels: Vec::new(),
@@ -1516,6 +1520,15 @@ impl VardaApp {
             if self.makes_undo_step(&cmd) && !self.is_recording() {
                 let snapshot = self.history_snapshot_default();
                 self.push_history(snapshot);
+            }
+            // What starts or stops the recording or the streams from here
+            // was not asked for in Nida's window: the log says so (see
+            // `out_switch`).
+            if let Some(what) = commands::out_switch(&cmd) {
+                log::info!(
+                    "{what}: not asked for in Nida's window — it came over the command bus \
+                     (the API, or a controller)"
+                );
             }
             // Saves are written on a thread of their own: the reply waits
             // for the files, the engine does not.
@@ -2495,6 +2508,19 @@ impl VardaApp {
         self.control_screen_rate = on;
     }
 
+    /// Whether the control window's monitors mix frames on a screen that
+    /// does not fit the show's rate (see `SetSmoothMonitors`).
+    pub fn smooth_monitors(&self) -> bool {
+        self.smooth_monitors
+    }
+
+    pub fn set_smooth_monitors(&mut self, on: bool) {
+        if on != self.smooth_monitors {
+            log::info!("The monitors mix frames on a screen that does not fit the show's rate: {on}");
+        }
+        self.smooth_monitors = on;
+    }
+
     /// Whether Night Shift is kept off while an output window is on a
     /// screen (see `crate::night_shift` and `SetNightShiftOff`).
     pub fn night_shift_off(&self) -> bool {
@@ -2542,7 +2568,8 @@ impl VardaApp {
     /// Tell the log, and the operator once, what was done to the control
     /// window's screen (see `crate::screen_rate`).
     pub fn note_screen_rate(&mut self, kept: &crate::screen_rate::Kept) {
-        self.clock_recheck = true;
+        // (A screen only said not to fit was not changed: no new clock.)
+        self.clock_recheck |= !matches!(kept, crate::screen_rate::Kept::DoesNotFit { .. });
         match kept {
             crate::screen_rate::Kept::Set { display, from, to } => {
                 let text = format!(
@@ -2556,10 +2583,30 @@ impl VardaApp {
             }
             crate::screen_rate::Kept::SetAgain { display, found, to } => {
                 log::info!(
-                    "Control window's screen (display {display}) found at {found:.0} Hz, set to \
-                     {to:.0} Hz again (macOS gives screens back their own refresh as screens \
-                     come and go)"
+                    "Control window's screen (display {display}) found in another mode, at \
+                     {found:.0} Hz, and set to {to:.0} Hz, the show's rate, again from that one \
+                     (macOS gives screens back their own mode as screens come and go, or it \
+                     was picked in Displays: the mode found is the one it is given back)"
                 );
+            }
+            crate::screen_rate::Kept::Left { display, found } => {
+                log::info!(
+                    "Control window's screen (display {display}) found in another mode than \
+                     Nida set, at {found:.0} Hz: left as it is (picked in Displays, or macOS's \
+                     own — nothing is put over it)"
+                );
+            }
+            crate::screen_rate::Kept::DoesNotFit {
+                display,
+                refresh,
+                fps,
+                what,
+                at_another_size,
+                better,
+            } => {
+                let text = screen_does_not_fit_text(*refresh, *fps, *what, *at_another_size, *better);
+                log::info!("Control window's screen (display {display}): {text}");
+                self.session.notifications.info(text);
             }
             crate::screen_rate::Kept::GivenBack { display, rate } => {
                 let at = rate.map(|hz| format!(", {hz:.0} Hz")).unwrap_or_default();
@@ -2570,7 +2617,133 @@ impl VardaApp {
             }
         }
     }
+}
 
+/// What the operator is told of a control window's screen that has no mode
+/// at the show's rate (see `crate::screen_rate::Kept::DoesNotFit`).
+fn screen_does_not_fit_text(
+    refresh: f64,
+    fps: u32,
+    what: crate::screen_rate::Uneven,
+    at_another_size: Option<(usize, usize)>,
+    better: Option<f64>,
+) -> String {
+    use crate::screen_rate::Uneven;
+    let a_frame = 1000.0 / f64::from(fps);
+    let frames = match what {
+        // A frame up half as long again as its time, or more, is seen as a
+        // stutter on anything that moves; less, as a slight unevenness.
+        Uneven::Stays { short, long } if long >= 1.5 * a_frame => format!(
+            "a frame stays up {short:.0} ms or {long:.0} ms, not {a_frame:.0} each — a camera \
+             move stutters here"
+        ),
+        Uneven::Stays { short, long } => format!(
+            "a frame stays up {short:.0} ms or {long:.0} ms, not {a_frame:.0} each — movement \
+             is slightly uneven here"
+        ),
+        Uneven::Loses { shown } => format!(
+            "at most {shown:.0} of the show's {fps} frames a second can be shown — movement \
+             stutters here"
+        ),
+    };
+    let mut offer = at_another_size.map_or_else(
+        || format!("It has no mode at {fps} Hz."),
+        |(width, height)| format!("It does refresh at {fps} Hz at {width} × {height} (Displays)."),
+    );
+    // The rate of its size that fits best, with what it would do — and a
+    // caution: a faster screen is more work for macOS, which has cost
+    // other screens their frames before (see `crate::screen_rate`).
+    if let Some(better) = better {
+        // (59.94 Hz counts as even for 60 fps, but it is not 60: said as
+        // it is, and as nearly even.)
+        let whole = (better / f64::from(fps) - (better / f64::from(fps)).round()).abs() < 1e-3;
+        let then = match crate::screen_rate::uneven(better, fps) {
+            Some(Uneven::Stays { short, long }) => format!("{short:.0} ms or {long:.0} ms a frame"),
+            _ if whole => "every frame equally long".to_string(),
+            _ => "nearly every frame equally long".to_string(),
+        };
+        let better_said = hz(better);
+        // (A faster screen is more work for macOS; a slower one is not —
+        // the outputs are looked at after either.)
+        let caution = if better > refresh {
+            "after such a change, look at the outputs' frames — a faster screen is more work \
+             for macOS"
+        } else {
+            "after such a change, look at the outputs' frames"
+        };
+        offer = format!("{offer} At this size {better_said} Hz fits best ({then}); {caution}.");
+    }
+    let refresh = hz(refresh);
+    format!(
+        "This screen has no {fps} Hz at its size and stays at {refresh} Hz: in Nida's own \
+         window {frames}. That is this window only: the outputs, the recording and the stream \
+         are made as before. {offer}"
+    )
+}
+
+/// A refresh as it is said: whole where it is whole, else to a hundredth —
+/// 59.94 is not 60.
+fn hz(refresh: f64) -> String {
+    if (refresh - refresh.round()).abs() < 0.005 {
+        format!("{refresh:.0}")
+    } else {
+        format!("{refresh:.2}")
+    }
+}
+
+#[cfg(test)]
+mod screen_does_not_fit_tests {
+    use super::screen_does_not_fit_text;
+    use crate::screen_rate::uneven;
+
+    /// The words for a 50 fps show on a 60 Hz screen that has 50 Hz at
+    /// 1080p, on a 165 Hz one that has none, and on a 30 Hz one.
+    #[test]
+    fn the_operator_is_told_what_the_screen_does_and_what_is_not_touched() {
+        let at_60 = screen_does_not_fit_text(60.0, 50, uneven(60.0, 50).unwrap(), Some((1920, 1080)), None);
+        assert_eq!(
+            at_60,
+            "This screen has no 50 Hz at its size and stays at 60 Hz: in Nida's own window a \
+             frame stays up 17 ms or 33 ms, not 20 each — a camera move stutters here. That is \
+             this window only: the outputs, the recording and the stream are made as before. \
+             It does refresh at 50 Hz at 1920 × 1080 (Displays)."
+        );
+        let at_165 = screen_does_not_fit_text(165.0, 50, uneven(165.0, 50).unwrap(), None, None);
+        assert!(at_165.contains("18 ms or 24 ms, not 20 each — movement is slightly uneven"), "{at_165}");
+        assert!(at_165.ends_with("It has no mode at 50 Hz."), "{at_165}");
+        let at_30 = screen_does_not_fit_text(30.0, 50, uneven(30.0, 50).unwrap(), None, None);
+        assert!(at_30.contains("at most 30 of the show's 50 frames a second can be shown"), "{at_30}");
+        // A better rate of its size is named, with what it would do.
+        let better = screen_does_not_fit_text(60.0, 50, uneven(60.0, 50).unwrap(), Some((1920, 1080)), Some(144.0));
+        assert!(
+            better.ends_with(
+                "It does refresh at 50 Hz at 1920 × 1080 (Displays). At this size 144 Hz fits best \
+                 (14 ms or 21 ms a frame); after such a change, look at the outputs' frames — a \
+                 faster screen is more work for macOS."
+            ),
+            "{better}"
+        );
+        // 59.94 for a 60 fps show is not said as 60.
+        let nearly = screen_does_not_fit_text(75.0, 60, uneven(75.0, 60).unwrap(), None, Some(59.94));
+        assert!(
+            nearly.contains("At this size 59.94 Hz fits best (nearly every frame equally long)"),
+            "{nearly}"
+        );
+        // Nor is the rate the screen stays at.
+        let at_5994 = screen_does_not_fit_text(59.94, 50, uneven(59.94, 50).unwrap(), None, None);
+        assert!(at_5994.contains("stays at 59.94 Hz"), "{at_5994}");
+        let slower = screen_does_not_fit_text(165.0, 50, uneven(165.0, 50).unwrap(), None, Some(100.0));
+        assert!(
+            slower.ends_with(
+                "At this size 100 Hz fits best (every frame equally long); after such a change, \
+                 look at the outputs' frames."
+            ),
+            "{slower}"
+        );
+    }
+}
+
+impl VardaApp {
     /// Whether a screen's refresh starts each frame (see `check_display_clock`):
     /// then each is shown once, in turn, and what moves with time — a
     /// playlist's slide — moves one frame a frame. Not whether frames are
@@ -2656,8 +2829,14 @@ impl VardaApp {
         self.frames_in_flight = frames;
     }
 
-    /// Set the target FPS. 0 = uncapped.
+    /// Set the target FPS. 0 = uncapped; no faster than [`MAX_TARGET_FPS`].
     pub fn set_target_fps(&mut self, fps: u32) {
+        let fps = if fps > MAX_TARGET_FPS {
+            log::warn!("Target FPS {fps} asked: {MAX_TARGET_FPS} is the most");
+            MAX_TARGET_FPS
+        } else {
+            fps
+        };
         if fps == self.target_fps {
             return;
         }
@@ -2665,6 +2844,12 @@ impl VardaApp {
         self.target_fps = fps;
     }
 }
+
+/// The fastest a show runs when it is paced at all (0 is uncapped). The
+/// rate menu stops at 120; the API and `--fps` took any number, and one in
+/// the thousands of millions left the show unpaced and overflowed what is
+/// worked out in frames — saved with the show, at every opening.
+pub const MAX_TARGET_FPS: u32 = 1000;
 
 #[cfg(test)]
 mod pacing_tests {

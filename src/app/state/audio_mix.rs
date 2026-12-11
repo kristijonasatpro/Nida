@@ -129,6 +129,18 @@ impl VardaApp {
         self.audio_manager.reopen_pins();
         self.audio_mix.connect_inputs(&mut self.audio_manager);
         self.audio_mix.poll_devices();
+        match self.audio_mix.take_nida_audio_installed() {
+            Some(Ok(crate::nida_audio::Outcome::Installed)) => self.notify_info(
+                "Nida Audio is installed. It is among the sound devices once the Mac has been \
+                 restarted: then set a bus to play on it, and choose Nida Audio as the \
+                 microphone in the other app.",
+            ),
+            Some(Ok(crate::nida_audio::Outcome::Declined)) => {
+                self.notify_info("Nida Audio was not installed: the password was not given.");
+            }
+            Some(Err(why)) => self.notify_error(why),
+            None => {}
+        }
     }
 
     /// The sound devices changed (see `audio::device_watch`): list the

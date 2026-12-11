@@ -2736,6 +2736,7 @@ mod tests {
                 },
                 feather: 0.0,
                 invert: false,
+                placed: None,
             },
         );
         harness.run();

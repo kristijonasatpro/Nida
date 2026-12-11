@@ -1213,6 +1213,7 @@ fn bus_settings(
             });
         }
     });
+    nida_audio_note(ui, cfg.device.as_deref(), data, actions);
     live_setting(ui, bus, actions);
     let mut pre_fader = cfg.pre_fader;
     if ui
@@ -2540,6 +2541,67 @@ fn device_picker(
     picked
 }
 
+/// Under a bus's **Plays on**: Nida Audio, Nida's own sound device that
+/// other apps take as a microphone (see [`crate::nida_audio`]) — offered
+/// while it is not on the Mac, said to be on its way while the Mac has not
+/// been restarted since, and how it is used when the bus plays on it.
+fn nida_audio_note(
+    ui: &mut egui::Ui,
+    device: Option<&str>,
+    data: &UIData,
+    actions: &mut UIActions,
+) {
+    use crate::nida_audio::State;
+    let small = |text: &str| egui::RichText::new(text).small().weak();
+    let nida = data.audio_mix.nida_audio;
+    let listed = data
+        .audio_mix
+        .output_devices
+        .iter()
+        .any(|d| crate::nida_audio::is_ours(d));
+    // The bus plays on it and it is there: how the other app takes it. (Set
+    // to it on a Mac that has no Nida Audio — a show brought from another
+    // Mac — the install is offered below, as on any bus.)
+    if listed && device.is_some_and(crate::nida_audio::is_ours) {
+        ui.label(small(
+            "Other apps hear this bus as the microphone of that name: choose it in the app. \
+             A browser without a choice takes the Mac's input (System Settings → Sound).",
+        ));
+        if nida.state != State::Differs {
+            return;
+        }
+    }
+    if nida.installing {
+        ui.label(small("Installing Nida Audio: macOS is asking for the Mac's password…"));
+        return;
+    }
+    let (button, about) = match nida.state {
+        State::NotInThisBuild => return,
+        State::Installed if listed => return,
+        State::Installed => {
+            ui.label(small(
+                "Nida Audio is installed: it is listed here once the Mac has been restarted.",
+            ));
+            return;
+        }
+        State::NotInstalled => (
+            "Install Nida Audio…",
+            "A sound device of Nida's own: a bus that plays on it is a microphone for a \
+             browser, Zoom or Teams. macOS asks for the Mac's password; the device is here \
+             after the Mac is next restarted — not something for the middle of a show.",
+        ),
+        State::Differs => (
+            "Update Nida Audio…",
+            "The Nida Audio on this Mac was put there by another Nida. This puts this one's \
+             in its place: macOS asks for the Mac's password, and the Mac uses it after it is \
+             next restarted.",
+        ),
+    };
+    if ui.small_button(button).on_hover_text(about).clicked() {
+        actions.commands.push(EngineCommand::InstallNidaAudio);
+    }
+}
+
 // ── Controls ────────────────────────────────────────────────────────
 
 /// A level in dB typed or dragged; -96 is off.
@@ -3362,6 +3424,67 @@ mod tests {
             // Short frames, so two clicks fall within egui's double-click time.
             .with_step_dt(1.0 / 60.0)
             .build_ui(move |ui| render_audio_mixer_section(ui, data, actions))
+    }
+
+    /// Under a bus's Plays on, Nida Audio is offered while it is not on the
+    /// Mac — one click asks for the install — said to be coming while the
+    /// Mac has not been restarted, and explained on the bus that plays on
+    /// it. A build without the driver, and a Mac that has it, say nothing.
+    #[test]
+    fn nida_audio_is_offered_under_plays_on_till_it_is_there() {
+        use crate::nida_audio::State;
+        let shown = |state: State, installing: bool, listed: bool, device: Option<&str>| {
+            let mut data = mixer_data();
+            data.audio_mix.nida_audio = crate::audio_mix::NidaAudioSnapshot { state, installing };
+            if listed {
+                data.audio_mix.output_devices.push("Nida Audio".into());
+            }
+            let mut actions = UIActions::new();
+            let mut texts = Vec::new();
+            {
+                let mut harness = egui_kittest::Harness::builder()
+                    .with_size(egui::vec2(760.0, 200.0))
+                    .build_ui(|ui| nida_audio_note(ui, device, &data, &mut actions));
+                harness.run();
+                for node in harness.query_all_by_label_contains("") {
+                    // A button's words are its label; a line of text's, its value.
+                    let node = node.accesskit_node();
+                    if let Some(text) = node.label().or_else(|| node.value()) {
+                        texts.push(text);
+                    }
+                }
+                if let Some(button) = harness.query_by_label_contains("Nida Audio…") {
+                    button.click();
+                    harness.run();
+                }
+            }
+            (texts.join(" | "), actions.commands)
+        };
+        let (text, commands) = shown(State::NotInstalled, false, false, Some("BMD HDMI"));
+        assert!(text.contains("Install Nida Audio…"), "{text}");
+        assert!(matches!(commands[..], [EngineCommand::InstallNidaAudio]), "{commands:?}");
+        let (text, commands) = shown(State::Differs, false, true, None);
+        assert!(text.contains("Update Nida Audio…"), "{text}");
+        assert!(matches!(commands[..], [EngineCommand::InstallNidaAudio]), "{commands:?}");
+        let (text, commands) = shown(State::NotInstalled, true, false, None);
+        assert!(text.contains("asking for the Mac's password"), "{text}");
+        assert!(commands.is_empty(), "nothing to click while it is asked: {commands:?}");
+        let (text, commands) = shown(State::Installed, false, false, None);
+        assert!(text.contains("once the Mac has been restarted"), "{text}");
+        assert!(commands.is_empty());
+        let (text, commands) = shown(State::Installed, false, true, Some("BMD HDMI"));
+        assert!(text.is_empty() && commands.is_empty(), "there: nothing to say ({text})");
+        let (text, commands) = shown(State::NotInThisBuild, false, false, None);
+        assert!(text.is_empty() && commands.is_empty(), "no driver in this build ({text})");
+        let (text, commands) = shown(State::Installed, false, true, Some("Nida Audio 2"));
+        assert!(text.contains("the microphone of that name"), "{text}");
+        assert!(commands.is_empty());
+        // A show brought from another Mac, its bus set to Nida Audio, on a
+        // Mac that has none: the install is offered on that bus too.
+        let (text, commands) = shown(State::NotInstalled, false, false, Some("Nida Audio"));
+        assert!(text.contains("Install Nida Audio…"), "{text}");
+        assert!(!text.contains("the microphone of that name"), "{text}");
+        assert!(matches!(commands[..], [EngineCommand::InstallNidaAudio]), "{commands:?}");
     }
 
     /// A source that plays but is not heard says why: sent to no bus,

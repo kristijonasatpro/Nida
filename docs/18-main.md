@@ -43,6 +43,23 @@ any key without ⌘, nor the Enter that finishes a name. They can be re-bound
 like any shortcut with **KB Learn** (actions *Cut to Main* and *Fade to
 Main*).
 
+While a box that asks for a name is open — Rename, a bus's size and place, a
+new rundown step — the keys are the box's, wherever the keyboard is: Enter
+gives the name, Escape puts the box away (and wins if both come at once),
+and Space and Enter take nothing to Main until it is closed. One such box is
+open at a time: asking for another name puts the first box away, nothing
+changed. (Before, a
+click beside the name took the keyboard from its field, and the Enter meant
+for the name faded the next channel.)
+
+No key presses a button. Tab moves the keyboard from one control to the
+next, and elsewhere a control that has the keyboard is "clicked" by Space
+and Enter; in Nida it is not — in either mode, whatever the keys are bound
+to — so a key meant for the show never starts a recording, switches a
+stream's destination off or takes a screen down because a button happened
+to hold the keyboard. Buttons are pressed with the pointer; keys do what
+they are bound to.
+
 ### Transitions
 
 The menu beside the fade time picks what **Enter** — and the second take

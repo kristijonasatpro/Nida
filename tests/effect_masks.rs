@@ -134,6 +134,7 @@ fn a_rectangle_shows_the_effect_inside_only() {
             shape: rect(0.25, 0.25, 0.5, 0.5),
             feather: 0.0,
             invert: false,
+            placed: None,
         }),
     );
     assert_eq!(at(&px, 80, 45), 0, "inside: the effect");
@@ -153,6 +154,7 @@ fn inverted_the_effect_is_outside_only() {
             shape: rect(0.25, 0.25, 0.5, 0.5),
             feather: 0.0,
             invert: true,
+            placed: None,
         }),
     );
     assert_eq!(at(&px, 80, 45), 255);
@@ -171,6 +173,7 @@ fn a_feathered_edge_fades_across_the_shape_edge() {
             shape: rect(0.25, 0.0, 0.5, 1.0),
             feather: 240.0,
             invert: false,
+            placed: None,
         }),
     );
     let row: Vec<u8> = (25..56).map(|x| at(&px, x, 45)).collect();
@@ -199,6 +202,7 @@ fn an_ellipse_leaves_the_corners_of_its_rectangle() {
             },
             feather: 0.0,
             invert: false,
+            placed: None,
         }),
     );
     assert_eq!(at(&px, 80, 45), 0, "the middle");
@@ -220,6 +224,7 @@ fn a_drawn_outline_shows_the_effect_inside_it() {
             },
             feather: 0.0,
             invert: false,
+            placed: None,
         }),
     );
     assert_eq!(at(&px, 80, 60), 0, "inside the triangle");

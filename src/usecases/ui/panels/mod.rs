@@ -175,9 +175,36 @@ pub(super) fn drop_channel_at(
 /// take key to itself. `wants_keyboard_input` is true for any focused widget,
 /// and a box or button left focused by Tab must not swallow the take — it
 /// must not be pressed by it either, which [`consume`] sees to.
+///
+/// A text field is known by two things together. egui keeps a field's state
+/// under its id after the field is gone, and a button drawn later where the
+/// field was (a name asked for, then "Save preset" in its place) gets the
+/// same automatic id: by the state alone that button, holding the keyboard,
+/// passed for a field, and Space pressed it. So the widget of that id must
+/// also be one the pointer can drag in, as a field is (to select text) and
+/// a button, a checkbox or a menu is not.
+///
+/// It reads, and changes nothing: asked several times as a frame begins —
+/// by the take keys, GO, the clicker, the rule for Space and Enter — it
+/// answers the same each time. (`Context::read_response` does not: it lets
+/// go of the keyboard when the pointer was pressed elsewhere in that frame,
+/// so the first asker heard "typing" and the next "not", and an Enter in
+/// the frame of a click beside the field faded a channel to Main.)
 fn typing(ctx: &egui::Context) -> bool {
-    ctx.memory(egui::Memory::focused)
-        .is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some())
+    let Some(id) = ctx.memory(egui::Memory::focused) else {
+        return false;
+    };
+    if egui::text_edit::TextEditState::load(ctx, id).is_none() {
+        return false;
+    }
+    ctx.viewport(|window| {
+        window
+            .this_pass
+            .widgets
+            .get(id)
+            .or_else(|| window.prev_pass.widgets.get(id))
+            .is_some_and(|widget| widget.sense.senses_drag())
+    })
 }
 
 /// Take a key press for a take, so it does not also press a focused button.
@@ -204,11 +231,233 @@ fn consume(ctx: &egui::Context, combo: &crate::keymap::KeyCombo) {
 /// began: Enter finishing a name takes the field's focus away while the
 /// panels draw, before the keymap is looked at ([`keymap_shortcuts`]).
 pub(super) fn shortcuts_first(ui: &egui::Ui, data: &UIData, actions: &mut UIActions) -> bool {
-    let was_typing = typing(ui.ctx());
+    let was_typing = typing_as_the_frame_begins(ui.ctx());
     take_to_main_shortcuts(ui, data, actions);
     rundown::go_shortcut(ui, data, actions);
     presentation::clicker_shortcuts(ui, data, actions);
+    no_key_presses_a_button(ui.ctx());
     was_typing
+}
+
+/// Whether this frame's keys are a text field's or a name box's, as the
+/// frame begins — what the take keys, GO, the clicker's keys and the rule
+/// for Space and Enter go by. It reads and changes nothing, and nothing it
+/// reads changes while a frame begins: each asker is told the same.
+///
+/// A text field has the keyboard — or a box that asks for a name was open
+/// as the last frame ended ([`a_name_is_asked`]).
+pub(super) fn typing_as_the_frame_begins(ctx: &egui::Context) -> bool {
+    typing(ctx) || a_name_was_asked(ctx)
+}
+
+/// A box that asks for a name is open in this window — Rename, a bus's size
+/// and place, a new step: said by the box each frame it is drawn. While it
+/// is open the keys are the box's, wherever the keyboard is: Enter gives
+/// the name ([`enter_beside_the_field`]), Escape puts the box away, and the
+/// show's keys do nothing — Space cuts nothing, Enter fades nothing.
+///
+/// Before, the keys were the box's only while its field had the keyboard.
+/// A click beside the field (inside the box) took it away; the Enter that
+/// was meant to give the name then faded the next channel to Main, on air,
+/// and the box stood there with the name neither given nor dropped (the
+/// show machine, 2026-12-11). And Escape with Enter in one frame did the
+/// same from inside the field: egui takes the keyboard from a field on
+/// Escape before anything of Nida's is asked.
+///
+/// ONE such box is open at a time: asking for a name puts away any other
+/// box that asks for one (`rename::ask`, `rundown::open_new_step`). Two
+/// open at once shared the keys — one Enter added a rundown step and set a
+/// bus's part on air — and every way of saying whose turn it was left a
+/// frame in which it was both's or neither's.
+///
+/// `opened_now`: this is the first frame the box is drawn. Says whether the
+/// keys are the box's in this frame: not in the frame it opens — the Enter
+/// that came with the click that opened it is not its name's.
+pub(super) fn a_name_is_asked(ctx: &egui::Context, opened_now: bool) -> bool {
+    // The id first: it reads the context, which `data_mut` holds locked.
+    let id = name_asked_id(ctx);
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<NameAsked>(id).drawn = true);
+    !opened_now
+}
+
+/// The name box has closed in this frame: with it gone the keys are the
+/// show's from the next frame on — not a frame later.
+pub(super) fn a_name_box_closed(ctx: &egui::Context) {
+    let id = name_asked_id(ctx);
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<NameAsked>(id).drawn = false);
+}
+
+/// A window's name box: whether it is drawn (and still open) this frame,
+/// and whether it was open as the last frame ended.
+#[derive(Clone, Copy, Default)]
+struct NameAsked {
+    drawn: bool,
+    as_the_last_frame_ended: bool,
+}
+
+/// Where a window's [`NameAsked`] is kept.
+fn name_asked_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("a_name_is_asked").with(ctx.viewport_id())
+}
+
+/// As a frame ends (the keymap is looked at last): whether a name box was
+/// open in it — written every frame, a box or none, for the frame after.
+fn note_the_frames_end(ctx: &egui::Context) {
+    let id = name_asked_id(ctx);
+    ctx.data_mut(|d| {
+        let asked = d.get_temp_mut_or_default::<NameAsked>(id);
+        asked.as_the_last_frame_ended = std::mem::take(&mut asked.drawn);
+    });
+}
+
+/// Whether a name box was open in this window as the last frame ended.
+fn a_name_was_asked(ctx: &egui::Context) -> bool {
+    let id = name_asked_id(ctx);
+    ctx.data(|d| d.get_temp::<NameAsked>(id))
+        .is_some_and(|asked| asked.as_the_last_frame_ended)
+}
+
+/// For the name box, once the keys are its own ([`a_name_is_asked`]): Enter
+/// was pressed this frame while its field did not have the keyboard — the
+/// press was taken from the panels ([`no_key_presses_a_button`]) and is the
+/// box's: it gives the name, as Enter in the field does.
+pub(super) fn enter_beside_the_field(ctx: &egui::Context) -> bool {
+    let id = keys_taken_id(ctx);
+    ctx.data(|d| d.get_temp::<FrameKeys>(id)).is_some_and(|frame| {
+        frame.keys.iter().any(|(combo, taken)| {
+            *taken && combo.key == "Enter" && !combo.command && !combo.shift && !combo.alt
+        })
+    })
+}
+
+/// A frame's keys in one window, written as the frame begins — every frame,
+/// with keys or none, so that nothing of one frame is there for another (a
+/// panel's window closed and opened again has the same id and starts its
+/// frames anew).
+#[derive(Clone, Default)]
+struct FrameKeys {
+    /// The frame's keys were a text field's or a name box's (see
+    /// [`typing_as_the_frame_begins`]).
+    was_typing: bool,
+    /// The keys first pressed, in the order pressed, each with whether it
+    /// was taken from the panels.
+    keys: Vec<(crate::keymap::KeyCombo, bool)>,
+}
+
+/// Where a window's [`FrameKeys`] are kept.
+fn keys_taken_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("keys_taken_from_the_panels").with(ctx.viewport_id())
+}
+
+/// Space and Enter press nothing that merely holds the keyboard.
+///
+/// egui "clicks" whatever has the keyboard focus when either is pressed — a
+/// button, a checkbox, a menu — and Tab puts the focus on such a thing, also
+/// out of a text field. In a show those two keys are worked with (a take, a
+/// clicker, a key held down and repeating), and what they would press may be
+/// on air: Cut, Fade, Start streaming, an output's Stop, a destination's
+/// switch, a mute. Main mode already takes its own two keys away from the
+/// panels ([`take_to_main_shortcuts`]); this is the same for every mode and
+/// every mapping: unless a text field is being typed into, the presses of
+/// Space and Enter are taken out of what the panels see this frame. The
+/// keymap is still given them ([`keymap_shortcuts`]), so a key mapped to
+/// either works as before. A click of the pointer presses a button; a key
+/// presses what it is mapped to; nothing else.
+fn no_key_presses_a_button(ctx: &egui::Context) {
+    // A text field being typed into keeps its keys — unless Tab is pressed
+    // in the same frame: the keyboard moves on to the next control as the
+    // frame is drawn, and a Space or Enter of that frame would press IT (a
+    // destination's switch, after its password field). The space typed
+    // still reaches the field as text. Tab alone, as egui has it: with
+    // Shift it moves the keyboard back only in the next frame, with any
+    // other modifier not at all — the field has this frame's keys, the
+    // Enter that finishes a name among them.
+    let keyboard_moves = ctx.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.any()
+            )
+        })
+    });
+    // A field that HAS the keyboard keeps the two keys. With a name box
+    // open and its field without the keyboard (`was_typing` without
+    // `field`) they are taken from the panels like any other time — no
+    // button is pressed — and, the frame's keys being the box's, go to no
+    // shortcut: the box reads its Enter from what was taken.
+    let field = typing(ctx);
+    let was_typing = typing_as_the_frame_begins(ctx);
+    let mut keys = Vec::new();
+    if !field || keyboard_moves {
+        ctx.input_mut(|i| {
+            i.events.retain(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } => {
+                    let taken = matches!(key, egui::Key::Space | egui::Key::Enter);
+                    if !repeat {
+                        keys.push((crate::keymap::KeyCombo::from_egui(*key, modifiers), taken));
+                    }
+                    !taken
+                }
+                _ => true,
+            });
+        });
+    }
+    // The id first: it reads the context, which `data_mut` holds locked.
+    let id = keys_taken_id(ctx);
+    ctx.data_mut(|d| d.insert_temp(id, FrameKeys { was_typing, keys }));
+}
+
+/// The keys first pressed this frame in the window drawn, for the keymap, in
+/// the order pressed: those the panels still see and the Space and Enter
+/// presses taken from them ([`no_key_presses_a_button`]). Every reader of
+/// the keymap asks here — the show's shortcuts and the Stage editor's — so a
+/// key mapped to Space or Enter does what it is mapped to in each.
+pub(super) fn pressed_keys(ctx: &egui::Context) -> Vec<crate::keymap::KeyCombo> {
+    let mut seen = crate::usecases::ui::keyboard::collect_pressed_keys(ctx);
+    let id = keys_taken_id(ctx);
+    let frame = ctx.data(|d| d.get_temp::<FrameKeys>(id)).unwrap_or_default();
+    if !frame.keys.iter().any(|(_, taken)| *taken) {
+        return seen;
+    }
+    // In the order pressed. A key not taken counts only if it is still in
+    // the input (something may have used it up since).
+    let mut pressed: Vec<_> = frame
+        .keys
+        .into_iter()
+        .filter_map(|(combo, taken)| {
+            if taken {
+                return Some(combo);
+            }
+            let at = seen.iter().position(|still| *still == combo)?;
+            Some(seen.remove(at))
+        })
+        .collect();
+    pressed.append(&mut seen);
+    pressed
+}
+
+/// Whether a text field is, or as the frame began was, being typed into in
+/// the window drawn: a key without ⌘ pressed then is a letter of a name, or
+/// the Enter that finishes it — not a shortcut. For every reader of the
+/// keymap, as [`pressed_keys`] is.
+pub(super) fn typed_into(ctx: &egui::Context) -> bool {
+    if typing(ctx) {
+        return true;
+    }
+    let id = keys_taken_id(ctx);
+    ctx.data(|d| d.get_temp::<FrameKeys>(id))
+        .is_some_and(|frame| frame.was_typing)
 }
 
 /// Space cuts and Enter fades the selected channel to Main — or whatever keys
@@ -219,7 +468,7 @@ fn take_to_main_shortcuts(ui: &egui::Ui, data: &UIData, actions: &mut UIActions)
     if !main_desk::in_main_mode(data)
         || data.keyboard_learn_active
         || data.stage_editor_open
-        || typing(ui.ctx())
+        || typing_as_the_frame_begins(ui.ctx())
     {
         return;
     }
@@ -243,8 +492,11 @@ fn take_to_main_shortcuts(ui: &egui::Ui, data: &UIData, actions: &mut UIActions)
 /// frame began there.
 pub(super) fn keymap_shortcuts(ui: &egui::Ui, data: &UIData, actions: &mut UIActions, was_typing: bool) {
     use crate::keymap::{ActionId, KeyTarget};
-    use crate::usecases::ui::keyboard::collect_pressed_keys;
-    let pressed = collect_pressed_keys(ui.ctx());
+    // With the Space and Enter presses taken from the panels as the frame
+    // began (see `no_key_presses_a_button`): a key mapped to either still
+    // does what it is mapped to.
+    let pressed = pressed_keys(ui.ctx());
+    note_the_frames_end(ui.ctx());
 
     if data.keyboard_learn_active {
         // In learn mode: intercept key presses for binding, don't dispatch normally
@@ -1067,6 +1319,407 @@ mod tests {
             "the notice that arrived was put away: {:?}",
             harness.state()
         );
+    }
+
+    /// No key presses a button. In the whole UI, with the Record window's
+    /// "Start recording" holding the keyboard: Space and Enter — pressed and
+    /// held — start nothing, in the layered mode as in Main mode; a key
+    /// MAPPED to Space still does what it is mapped to; and the pointer
+    /// presses the button as ever. (egui clicks whatever is focused on those
+    /// two keys: without the rule this test starts a recording.)
+    #[test]
+    fn no_key_presses_a_button_that_holds_the_keyboard() {
+        use crate::keymap::{ActionId, KeyCombo, KeyTarget};
+        struct Seen {
+            commands: Vec<EngineCommand>,
+            saves: u32,
+        }
+        for main_mode in [false, true] {
+            let mut data = UIData::test_fixture();
+            data.main.mode = if main_mode {
+                crate::mixer::MixMode::Program
+            } else {
+                crate::mixer::MixMode::Layered
+            };
+            assert_eq!(main_desk::in_main_mode(&data), main_mode);
+            // Shift+Space is mapped; plain Space and Enter are not (in Main
+            // mode they are the takes, which is tested elsewhere).
+            data.keymap_bindings.insert(
+                KeyCombo {
+                    key: "Space".into(),
+                    command: false,
+                    shift: true,
+                    alt: false,
+                },
+                KeyTarget::Action(ActionId::Save),
+            );
+            let data = std::rc::Rc::new(data);
+            let shown = std::rc::Rc::clone(&data);
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1400.0, 900.0))
+                .with_step_dt(0.05)
+                .build_ui_state(
+                    move |ui, seen: &mut Seen| {
+                        let actions = render_ui(ui, &shown);
+                        seen.commands.extend(actions.commands);
+                        seen.saves += u32::from(actions.session.save_requested);
+                    },
+                    Seen {
+                        commands: Vec::new(),
+                        saves: 0,
+                    },
+                );
+            h.run_steps(3);
+            // The Record window, opened as its REC button opens it.
+            h.ctx
+                .memory_mut(|m| m.data.insert_temp(egui::Id::new("record_window_open"), true));
+            h.run_steps(3);
+            h.get_by_label("Start recording").focus();
+            h.run_steps(2);
+            for key in [egui::Key::Space, egui::Key::Enter] {
+                h.key_press(key);
+                h.run_steps(2);
+                for _ in 0..20 {
+                    h.key_press(key);
+                    h.run_steps(1);
+                }
+            }
+            let started = |h: &egui_kittest::Harness<'_, Seen>| {
+                h.state()
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(c, EngineCommand::StartRecording))
+                    .count()
+            };
+            assert_eq!(started(&h), 0, "a key started a recording (main mode: {main_mode})");
+            // The key that is mapped does what it is mapped to — and still
+            // does not press the button.
+            assert_eq!(h.state().saves, 0);
+            h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Space);
+            h.run_steps(2);
+            assert_eq!(h.state().saves, 1, "Shift+Space, mapped to Save");
+            assert_eq!(started(&h), 0);
+            // The pointer presses it.
+            h.get_by_label("Start recording").click();
+            h.run_steps(2);
+            assert_eq!(started(&h), 1, "a click starts it");
+        }
+    }
+
+    /// A text field keeps its keys: a space typed is a space in the text,
+    /// and Enter ends the typing — the rule that takes Space and Enter from
+    /// the panels does not take them from a field being typed into.
+    #[test]
+    fn a_text_field_being_typed_into_keeps_space_and_enter() {
+        struct Typed {
+            text: String,
+            clicks: u32,
+            lost: u32,
+        }
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(400.0, 200.0))
+            .with_step_dt(0.05)
+            .build_ui_state(
+                |ui, typed: &mut Typed| {
+                    no_key_presses_a_button(ui.ctx());
+                    let field = ui.add(egui::TextEdit::singleline(&mut typed.text).hint_text("name"));
+                    typed.lost += u32::from(field.lost_focus());
+                    typed.clicks += u32::from(ui.button("Press").clicked());
+                },
+                Typed {
+                    text: String::new(),
+                    clicks: 0,
+                    lost: 0,
+                },
+            );
+        h.run_steps(2);
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run_steps(2);
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text("a b");
+        h.run_steps(2);
+        assert_eq!(h.state().text, "a b", "a space typed is a space");
+        assert_eq!(h.state().lost, 0, "the field is still being typed into");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert!(h.state().lost >= 1, "Enter ends the typing");
+        // The button, holding the keyboard, is pressed by no key…
+        h.get_by_label("Press").focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Space);
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().clicks, 0, "a key pressed the button");
+        assert_eq!(h.state().text, "a b");
+        // …and by the pointer.
+        h.get_by_label("Press").click();
+        h.run_steps(2);
+        assert_eq!(h.state().clicks, 1);
+    }
+
+    /// A key going down, and coming up, as events for a frame's input.
+    fn key_down(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    fn key_up(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// Tab and Space (or Enter) in ONE frame, from a text field: the
+    /// keyboard moves to the next control as the frame is drawn, and the
+    /// key would press it — a stream destination's switch, after its
+    /// password field. It presses nothing, in either order of the two keys;
+    /// the keyboard has moved all the same.
+    #[test]
+    fn a_key_in_the_frame_the_keyboard_moves_presses_nothing() {
+        struct Typed {
+            text: String,
+            clicks: u32,
+            focused: bool,
+        }
+        for key in [egui::Key::Space, egui::Key::Enter] {
+            for tab_first in [true, false] {
+                let mut h = egui_kittest::Harness::builder()
+                    .with_size(egui::vec2(400.0, 200.0))
+                    .with_step_dt(0.05)
+                    .build_ui_state(
+                        |ui, typed: &mut Typed| {
+                            no_key_presses_a_button(ui.ctx());
+                            ui.add(egui::TextEdit::singleline(&mut typed.text).hint_text("key"));
+                            let button = ui.button("Press");
+                            typed.clicks += u32::from(button.clicked());
+                            typed.focused = button.has_focus();
+                        },
+                        Typed {
+                            text: String::new(),
+                            clicks: 0,
+                            focused: false,
+                        },
+                    );
+                h.run_steps(2);
+                h.get_by_role(egui::accesskit::Role::TextInput).click();
+                h.run_steps(2);
+                h.get_by_role(egui::accesskit::Role::TextInput).type_text("ab");
+                h.run_steps(2);
+                // Both keys in one frame (the harness gives a queued event
+                // a frame of its own: these go into the next frame's input).
+                let keys = if tab_first {
+                    [egui::Key::Tab, key]
+                } else {
+                    [key, egui::Key::Tab]
+                };
+                h.input_mut().events.extend(keys.map(key_down));
+                h.run_steps(1);
+                h.input_mut().events.extend(keys.map(key_up));
+                h.run_steps(3);
+                assert_eq!(
+                    h.state().clicks,
+                    0,
+                    "{key:?} pressed the button the keyboard moved to (Tab first: {tab_first})"
+                );
+                if key == egui::Key::Space {
+                    assert!(h.state().focused, "Tab moved the keyboard (Tab first: {tab_first})");
+                }
+            }
+        }
+    }
+
+    /// Tab with a modifier does not move the keyboard on in its frame
+    /// (with Shift it goes back, in the next; with ⌃ or ⌥ nowhere): an Enter
+    /// in the same frame still finishes the name being typed. The rule that
+    /// takes a frame's keys when Tab moves the keyboard is for Tab alone.
+    #[test]
+    fn enter_with_a_modified_tab_in_one_frame_still_finishes_the_name() {
+        struct Typed {
+            text: String,
+            entered: u32,
+        }
+        let modified = [
+            egui::Modifiers::SHIFT,
+            egui::Modifiers::CTRL,
+            egui::Modifiers::ALT,
+        ];
+        for (modifiers, tab_first) in modified.into_iter().flat_map(|m| [(m, true), (m, false)]) {
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(400.0, 200.0))
+                .with_step_dt(0.05)
+                .build_ui_state(
+                    |ui, typed: &mut Typed| {
+                        no_key_presses_a_button(ui.ctx());
+                        let _ = ui.button("Before");
+                        let field = ui.text_edit_singleline(&mut typed.text);
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        typed.entered += u32::from(field.lost_focus() && enter);
+                    },
+                    Typed {
+                        text: String::new(),
+                        entered: 0,
+                    },
+                );
+            h.run_steps(2);
+            h.get_by_role(egui::accesskit::Role::TextInput).click();
+            h.run_steps(2);
+            h.get_by_role(egui::accesskit::Role::TextInput).type_text("ab");
+            h.run_steps(2);
+            let tab = egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            let events = if tab_first {
+                [tab, key_down(egui::Key::Enter)]
+            } else {
+                [key_down(egui::Key::Enter), tab]
+            };
+            h.input_mut().events.extend(events);
+            h.run_steps(1);
+            assert_eq!(
+                h.state().entered,
+                1,
+                "the Enter was lost ({modifiers:?}+Tab, Tab first: {tab_first})"
+            );
+        }
+    }
+
+    /// A button drawn where a text field was — a name asked for, then the
+    /// button in its place, under the same automatic id — is not a text
+    /// field: holding the keyboard, it is pressed by no key. (egui keeps the
+    /// field's state under that id; by the state alone the button passed for
+    /// a field being typed into, and kept Space and Enter.)
+    #[test]
+    fn a_button_drawn_where_a_text_field_was_is_pressed_by_no_key() {
+        struct Asked {
+            naming: bool,
+            name: String,
+            clicks: u32,
+            focused: bool,
+        }
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(400.0, 200.0))
+            .with_step_dt(0.05)
+            .build_ui_state(
+                |ui, asked: &mut Asked| {
+                    no_key_presses_a_button(ui.ctx());
+                    if asked.naming {
+                        let field = ui.text_edit_singleline(&mut asked.name);
+                        if field.lost_focus() {
+                            asked.naming = false;
+                        }
+                    } else {
+                        let save = ui.button("Save preset");
+                        asked.clicks += u32::from(save.clicked());
+                        asked.focused = save.has_focus();
+                    }
+                },
+                Asked {
+                    naming: true,
+                    name: String::new(),
+                    clicks: 0,
+                    focused: false,
+                },
+            );
+        h.run_steps(2);
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run_steps(2);
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text("x");
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(!h.state().naming, "the name is given");
+        h.key_press(egui::Key::Tab);
+        h.run_steps(3);
+        assert!(h.state().focused, "Tab gave the button the keyboard");
+        for key in [egui::Key::Space, egui::Key::Enter] {
+            h.key_press(key);
+            h.run_steps(3);
+        }
+        assert_eq!(h.state().clicks, 0, "a key pressed the button");
+        h.get_by_label("Save preset").click();
+        h.run_steps(2);
+        assert_eq!(h.state().clicks, 1);
+    }
+
+    /// What is kept of one frame's keys is not there for another: the record
+    /// is written anew as every frame begins, keys or none. (A panel's window
+    /// closed and opened again keeps its id and counts its frames anew: a
+    /// record told apart by a frame number came round again.)
+    #[test]
+    fn keys_kept_for_one_frame_are_not_there_for_another() {
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, seen: &mut Vec<Vec<String>>| {
+                no_key_presses_a_button(ui.ctx());
+                let keys = pressed_keys(ui.ctx());
+                if !keys.is_empty() {
+                    seen.push(keys.into_iter().map(|k| k.key).collect());
+                }
+            },
+            Vec::new(),
+        );
+        h.run_steps(2);
+        // A record left behind, as a window closed in mid-frame leaves it.
+        let id = keys_taken_id(&h.ctx);
+        let left = FrameKeys {
+            was_typing: true,
+            keys: vec![(
+                crate::keymap::KeyCombo {
+                    key: "Space".into(),
+                    command: false,
+                    shift: false,
+                    alt: false,
+                },
+                true,
+            )],
+        };
+        h.ctx.data_mut(|d| d.insert_temp(id, left));
+        h.run_steps(3);
+        assert!(h.state().is_empty(), "pressed again: {:?}", h.state());
+        assert!(!typed_into(&h.ctx), "and no field is typed into");
+    }
+
+    /// The keymap is given the frame's keys in the order pressed, the ones
+    /// taken from the panels among them — and only that frame's: nothing of
+    /// one frame is pressed again in the next.
+    #[test]
+    fn the_keymap_gets_the_keys_in_the_order_pressed_and_once() {
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, seen: &mut Vec<Vec<String>>| {
+                no_key_presses_a_button(ui.ctx());
+                let keys = pressed_keys(ui.ctx());
+                if !keys.is_empty() {
+                    seen.push(keys.into_iter().map(|k| k.key).collect());
+                }
+            },
+            Vec::new(),
+        );
+        h.run_steps(2);
+        // Four keys in one frame (see `key_down`).
+        let keys = [egui::Key::A, egui::Key::Space, egui::Key::B, egui::Key::Enter];
+        h.input_mut().events.extend(keys.map(key_down));
+        h.run_steps(1);
+        h.input_mut().events.extend(keys.map(key_up));
+        h.run_steps(3);
+        assert_eq!(*h.state(), [["A", "Space", "B", "Enter"]]);
+        // A frame with a key of its own, none taken: that key, and nothing
+        // left over from the frame before.
+        h.input_mut().events.push(key_down(egui::Key::C));
+        h.run_steps(3);
+        assert_eq!(h.state().len(), 2);
+        assert_eq!(h.state()[1], ["C"]);
     }
 
     /// Smoke test: `render_ui` doesn't panic with the test fixture.

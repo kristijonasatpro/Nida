@@ -2,7 +2,7 @@
 //! [`crate::engine::value::mask`]): the picture before the effect and after
 //! it, mixed by the mask.
 
-use crate::engine::value::mask::{EffectMask, MaskShape, MAX_PATH_POINTS};
+use crate::engine::value::mask::{Affine, EffectMask, MaskShape, MAX_PATH_POINTS};
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -10,29 +10,37 @@ struct MaskParams {
     shape: u32,
     count: u32,
     invert: u32,
-    _padding: u32,
+    cut: u32,
     rect: [f32; 4],
     feather: f32,
     aspect: f32,
     pixel: f32,
     _padding2: f32,
+    to_picture_x: [f32; 4],
+    to_picture_y: [f32; 4],
     points: [[f32; 4]; MAX_PATH_POINTS / 2],
 }
 
 impl MaskParams {
-    /// The mask for a `width` × `height` target.
-    fn of(mask: &EffectMask, (width, height): (u32, u32)) -> Self {
+    /// The mask for a `width` × `height` target, its shape looked up where
+    /// `to_picture` takes each point of the frame (see the shader); `cut`:
+    /// what is mixed in is the picture before, see-through.
+    fn of(mask: &EffectMask, (width, height): (u32, u32), to_picture: &Affine, cut: bool) -> Self {
         let mut params = Self {
             shape: 0,
             count: 0,
             invert: u32::from(mask.invert),
-            _padding: 0,
+            cut: u32::from(cut),
             rect: [0.0; 4],
             // Feather is in 1080ths of the height; the shader measures in heights.
             feather: mask.feather / 1080.0,
             aspect: width as f32 / height.max(1) as f32,
-            pixel: 1.0 / height.max(1) as f32,
+            // (A clean edge stays a pixel of the frame wide, however the
+            // picture is scaled.)
+            pixel: to_picture.stretch().max(1e-6) / height.max(1) as f32,
             _padding2: 0.0,
+            to_picture_x: [to_picture.a, to_picture.b, to_picture.tx, 0.0],
+            to_picture_y: [to_picture.c, to_picture.d, to_picture.ty, 0.0],
             points: [[0.0; 4]; MAX_PATH_POINTS / 2],
         };
         match &mask.shape {
@@ -67,13 +75,17 @@ impl MaskParams {
 }
 
 /// The mask pass for one effect: its pipeline, its settings, and the
-/// texture the effect draws into before the mask mixes it in.
+/// texture the effect draws into before the mask mixes it in — made when
+/// an effect first draws into it: a layer's own mask, which cuts the layer
+/// out, never does (see [`Self::draw`]), and at 3840×2160 it is 66 MB.
 pub struct MaskPass {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
-    scratch: wgpu::Texture,
-    scratch_view: wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    scratch: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 impl MaskPass {
@@ -155,45 +167,56 @@ impl MaskPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let scratch = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Mask Scratch"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let scratch_view = scratch.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
             pipeline,
             bind_group_layout,
             params,
-            scratch,
-            scratch_view,
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            scratch: None,
         }
     }
 
     /// Whether this pass fits `width` × `height` targets in `format`.
     pub fn fits(&self, format: wgpu::TextureFormat, width: u32, height: u32) -> bool {
-        self.scratch.format() == format
-            && self.scratch.width() == width.max(1)
-            && self.scratch.height() == height.max(1)
+        self.format == format && self.width == width.max(1) && self.height == height.max(1)
     }
 
-    /// Where the effect draws, for the mask to mix in.
-    pub fn scratch_view(&self) -> &wgpu::TextureView {
-        &self.scratch_view
+    /// Where the effect draws, for the mask to mix in: made the first time.
+    pub fn scratch_view(&mut self, device: &wgpu::Device) -> &wgpu::TextureView {
+        let (format, width, height) = (self.format, self.width, self.height);
+        let (_, view) = self.scratch.get_or_insert_with(|| {
+            let scratch = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Mask Scratch"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = scratch.create_view(&wgpu::TextureViewDescriptor::default());
+            (scratch, view)
+        });
+        view
     }
 
     /// Mix `before` and the effect's picture (in the scratch texture) into
-    /// `output` through `mask` — only through the scissor rectangles `within`,
-    /// the rest of `output` left as it was, or everywhere for `None`.
+    /// `output` through `mask` — its shape looked up where `to_picture`
+    /// takes each point of the frame — only through the scissor rectangles
+    /// `within`, the rest of `output` left as it was, or everywhere for
+    /// `None`.
+    ///
+    /// `cut`: no effect has drawn — what is mixed in is `before` itself,
+    /// see-through with its colour kept: a layer's own mask, which the
+    /// `cutout` shader drew so into the scratch texture, a pass over the
+    /// whole frame and a texture of its size for what this pass can say.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -201,15 +224,23 @@ impl MaskPass {
         queue: &wgpu::Queue,
         cmd_buffers: &mut Vec<wgpu::CommandBuffer>,
         mask: &EffectMask,
+        to_picture: &Affine,
+        cut: bool,
         before: &wgpu::TextureView,
         output: &wgpu::TextureView,
         within: Option<&[super::region::Pixels]>,
     ) {
-        let size = (self.scratch.width(), self.scratch.height());
+        let size = (self.width, self.height);
+        // Nothing drawn for the mask to mix in: the picture before, cut.
+        let after = match &self.scratch {
+            Some((_, view)) if !cut => view,
+            _ => before,
+        };
+        let cut = cut || self.scratch.is_none();
         queue.write_buffer(
             &self.params,
             0,
-            bytemuck::bytes_of(&MaskParams::of(mask, size)),
+            bytemuck::bytes_of(&MaskParams::of(mask, size, to_picture, cut)),
         );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Mask Bind Group"),
@@ -221,7 +252,7 @@ impl MaskPass {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.scratch_view),
+                    resource: wgpu::BindingResource::TextureView(after),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,

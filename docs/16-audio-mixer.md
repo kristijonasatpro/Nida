@@ -274,6 +274,10 @@ rename is not undone by Undo — rename it back. Each bus strip has its fader, m
   plugging a device in, click **Rescan** to see it in the list. A bus stays
   on the device chosen here whatever the Mac's own output (System Settings →
   Sound) is set to or changed to — also when that is the same device.
+  To make the bus a **microphone for another app** — a call in Zoom or
+  Teams, a web page — play it on **Nida Audio**, Nida's own device for that:
+  **Install Nida Audio…** under this menu puts it on the Mac, once (see
+  [Nida back to the call](24-calls.md#nida-back-to-the-call)).
 - **Live** — for the room's speakers and stage monitors (see
   [Live: the room's speakers](#live-the-rooms-speakers) below). Offered once
   the bus plays on a device.

@@ -617,6 +617,12 @@ impl UIRunner {
         if self.preview_encoder.is_none() {
             self.preview_encoder = Some(PreviewEncoder::new(&context.device));
         }
+        // The pass that mixes two of a monitor's frames (see `frame_mix`),
+        // made here at start with the encoder — not when it is first needed,
+        // in the middle of a show, with the engine held while it compiles.
+        if self.frame_mixer.is_none() {
+            self.frame_mixer = Some(super::frame_mix::FrameMixer::new(&context.device));
+        }
         let Some(egui_renderer) = self.egui_renderer.as_mut() else {
             return;
         };

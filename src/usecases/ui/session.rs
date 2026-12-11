@@ -186,6 +186,13 @@ pub struct UISession {
     /// Save workspace requested (Ctrl+S / Cmd+S). Layout-coupled runner trigger
     /// (accepted deviation, /spec/ui-engine-boundary.md Decision #10).
     pub save_requested: bool,
+    /// The take the Record window's Stop was confirmed on
+    /// ([`crate::record::RecordStatus::take`]): the Stop sent with it stops
+    /// that take, and not one that has replaced it since the window was
+    /// drawn.
+    pub stop_recording_take: Option<u64>,
+    /// The broadcast the Stream window's Stop was confirmed on, likewise.
+    pub stop_broadcast: Option<u64>,
     /// Something to do with shows, from the Show menu: layout-coupled (the
     /// layout is saved with the show) and needing file dialogs, so the runner's.
     pub show_action: Option<ShowAction>,
@@ -264,6 +271,8 @@ impl UISession {
             zoom: None,
             toggle_collapsed_channel: None,
             save_requested: false,
+            stop_recording_take: None,
+            stop_broadcast: None,
             show_action: None,
             undo_requested: false,
             redo_requested: false,

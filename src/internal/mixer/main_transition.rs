@@ -1832,6 +1832,7 @@ mod tests {
             },
             feather: 0.0,
             invert: false,
+            placed: None,
         });
         assert_eq!(deck.effects[1].frame_window(&modulation), None, "a frame with a mask");
         assert_eq!(layer_rect(&deck, &modulation), FRAME);

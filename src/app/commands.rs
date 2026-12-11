@@ -80,6 +80,28 @@ impl VardaApp {
     /// delegated verbatim to [`Self::execute_command`]. See
     /// [`/spec/ui-engine-boundary.md`] WS1/Decision #9.
     pub(crate) fn execute_command_gui(&mut self, cmd: EngineCommand) -> CommandOutcome {
+        // Asked for in Nida's own window, and only there: Nida Audio is
+        // installed (macOS asks for the Mac's password, on a thread of its
+        // own). No file is looked at here — what the last listing found
+        // says whether this build has a driver to install.
+        if let Some(what) = out_switch(&cmd) {
+            log::info!("{what}: asked for in Nida's window");
+        }
+        // The operator's own stop, made with two clicks of the pointer: done
+        // without a word on the screen about what he has just done himself.
+        if matches!(cmd, EngineCommand::StopRecording) {
+            return CommandOutcome::Plain(self.stop_recording(true));
+        }
+        if matches!(cmd, EngineCommand::InstallNidaAudio) {
+            if self.audio_mix.nida_audio_state() == crate::nida_audio::State::NotInThisBuild {
+                return CommandOutcome::Plain(CommandResult::Err {
+                    code: ErrorCode::InvalidInput,
+                    message: "This build of Nida has no Nida Audio in it".into(),
+                });
+            }
+            self.audio_mix.install_nida_audio();
+            return CommandOutcome::Plain(CommandResult::Ok);
+        }
         // A preset load can create several decks at once (a channel preset fills
         // a whole channel), and the count isn't known up front, so diff the deck
         // set across execution rather than reading a single reported id. A new
@@ -811,6 +833,16 @@ impl VardaApp {
                 self.audio_mix.rescan_devices();
                 CommandResult::Ok
             }
+            // Only a person at Nida's own window starts an install (see
+            // `execute_command_gui`): it makes macOS ask for the Mac's
+            // password, and nothing that reaches Nida from outside — the
+            // API, OSC, a controller, a macro — may raise that.
+            EngineCommand::InstallNidaAudio => CommandResult::Err {
+                code: ErrorCode::InvalidInput,
+                message: "Nida Audio is installed from Nida's own window (Audio Mixer → a \
+                          bus's ⚙ → Install Nida Audio…): macOS asks for the Mac's password"
+                    .into(),
+            },
             EngineCommand::SetAudioSolo { uuid, solo } => {
                 self.cmd_set_audio_solo(&uuid, solo)
             }
@@ -2343,6 +2375,9 @@ impl VardaApp {
                         if let Some(effect) = self.mixer.effect_at_mut(loc) {
                             effect.mask = mask;
                         }
+                        // As it is seen in the frame, it goes on the
+                        // layer's picture: it moves with the layer.
+                        self.mixer.masks_onto_picture();
                         CommandResult::Ok
                     }
                     Err(e) => CommandResult::from(e),
@@ -2498,6 +2533,10 @@ impl VardaApp {
                 self.set_control_screen_rate(on);
                 CommandResult::Ok
             }
+            EngineCommand::SetSmoothMonitors { on } => {
+                self.set_smooth_monitors(on);
+                CommandResult::Ok
+            }
             EngineCommand::SetNightShiftOff { on } => {
                 self.set_night_shift_off(on);
                 CommandResult::Ok
@@ -2643,6 +2682,21 @@ impl VardaApp {
 /// add it below so it does not pollute the undo timeline. This mirrors
 /// `UIActions::has_undoable_action` / `has_undoable_stage_action`, which are
 /// the equivalent gate for the windowed consumer.
+/// What a command that starts or stops what goes out of Nida — the
+/// recording, the streams — is called in the log, where each is written
+/// with who asked for it: Nida's own window, or something over the API.
+/// (A log that says only "Recording stopped" cannot tell the operator's own
+/// stop from one a program sent.)
+pub(crate) fn out_switch(cmd: &EngineCommand) -> Option<&'static str> {
+    match cmd {
+        EngineCommand::StartRecording => Some("Start recording"),
+        EngineCommand::StopRecording => Some("Stop recording"),
+        EngineCommand::StartStream => Some("Start streaming"),
+        EngineCommand::StopStream => Some("Stop streaming"),
+        _ => None,
+    }
+}
+
 pub(crate) fn command_is_undoable(cmd: &EngineCommand) -> bool {
     use EngineCommand as C;
     !matches!(
@@ -2700,6 +2754,7 @@ pub(crate) fn command_is_undoable(cmd: &EngineCommand) -> bool {
             | C::SetAudioSourceDelay { .. }
             | C::SetOutputAudioBus { .. }
             | C::RescanAudioDevices
+            | C::InstallNidaAudio
             | C::SetAudioSolo { .. }
             | C::SetAudioMonitorDevice { .. }
             | C::SetAudioMonitorGain { .. }
@@ -2884,6 +2939,7 @@ pub(crate) fn command_is_undoable(cmd: &EngineCommand) -> bool {
             | C::SetFrameHold { .. }
             | C::SetControlVsync { .. }
             | C::SetControlScreenRate { .. }
+            | C::SetSmoothMonitors { .. }
             | C::SetNightShiftOff { .. }
             | C::StartPerfProfile { .. }
             | C::TracePresents { .. }
@@ -3452,6 +3508,44 @@ mod tests {
             slot_uuid, uuids[0],
             "reported uuid must match the deck it resolves to"
         );
+    }
+
+    /// Installing Nida Audio makes macOS ask for the Mac's password: only a
+    /// person at Nida's own window may start it. The same command from
+    /// anywhere else — the API, OSC, a controller, a macro all come this
+    /// way — is refused and nothing is started; and a build with no driver
+    /// in it starts nothing from the window either.
+    #[test]
+    fn nida_audio_is_installed_from_nidas_own_window_only() {
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        let from_outside = app.execute_command(C::InstallNidaAudio);
+        assert!(
+            matches!(
+                &from_outside,
+                CommandResult::Err { code: ErrorCode::InvalidInput, message }
+                    if message.contains("Nida's own window")
+            ),
+            "{from_outside:?}"
+        );
+        assert!(!app.audio_mix.snapshot().nida_audio.installing);
+        assert_eq!(
+            app.audio_mix.nida_audio_state(),
+            crate::nida_audio::State::NotInThisBuild,
+            "a test's Nida carries no driver"
+        );
+        let from_the_window = app.execute_command_gui(C::InstallNidaAudio);
+        assert!(
+            matches!(
+                &from_the_window,
+                CommandOutcome::Plain(CommandResult::Err { message, .. })
+                    if message.contains("no Nida Audio")
+            ),
+            "{from_the_window:?}"
+        );
+        assert!(!app.audio_mix.snapshot().nida_audio.installing);
+        assert!(!command_is_undoable(&C::InstallNidaAudio));
     }
 
     #[test]

@@ -747,6 +747,15 @@ pub struct AudioInputDevice {
     pub channels: u16,
 }
 
+/// Nida Audio — Nida's own loopback sound device, which other apps take as a
+/// microphone (see [`crate::nida_audio`]): whether it is on this Mac.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct NidaAudioSnapshot {
+    pub state: crate::nida_audio::State,
+    /// It is being installed now: macOS is asking for the Mac's password.
+    pub installing: bool,
+}
+
 /// The whole mixer, as shown.
 #[derive(Debug, Clone, Default, serde::Serialize, utoipa::ToSchema)]
 pub struct AudioMixSnapshot {
@@ -758,6 +767,9 @@ pub struct AudioMixSnapshot {
     /// say): the pairs a bus can be set to.
     pub output_channels: std::collections::BTreeMap<String, u16>,
     pub input_devices: Vec<AudioInputDevice>,
+    /// Nida's own loopback device: a bus that plays on it is a microphone
+    /// for other apps. Read when the devices are listed.
+    pub nida_audio: NidaAudioSnapshot,
     /// Apps whose sound can be taken as an input, making sound first.
     pub apps: Vec<crate::audio::app_sound::RunningApp>,
     /// The Audio Unit effects installed on this Mac, by maker then name —
@@ -1047,7 +1059,15 @@ struct LiveBusFeed {
 
 /// Sound devices as listed: outputs with their channel counts, inputs; and
 /// the Audio Unit effects installed.
-type DeviceListing = (Vec<(String, u16)>, Vec<AudioInputDevice>, Vec<AudioEffect>);
+type DeviceListing = (
+    Vec<(String, u16)>,
+    Vec<AudioInputDevice>,
+    Vec<AudioEffect>,
+    crate::nida_audio::State,
+);
+
+/// How an install of Nida Audio ended (see [`crate::nida_audio::install`]).
+pub type NidaAudioInstalled = Result<crate::nida_audio::Outcome, String>;
 
 struct LiveInput {
     source_id: crate::audio::AudioSourceId,
@@ -1287,6 +1307,16 @@ pub struct AudioEngine {
     /// again once it is in — that one may have been made before a device
     /// came.
     list_again: bool,
+    /// Whether Nida Audio is on this Mac, as the last listing found it.
+    nida_audio: crate::nida_audio::State,
+    /// Nida Audio being installed: macOS asks for the password on a thread
+    /// of its own (see [`Self::install_nida_audio`]), which says how it
+    /// ended and what is on the Mac since.
+    nida_installing:
+        Option<std::sync::mpsc::Receiver<(NidaAudioInstalled, crate::nida_audio::State)>>,
+    /// How the last install ended, till the app has said so
+    /// ([`Self::take_nida_audio_installed`]).
+    nida_installed: Option<NidaAudioInstalled>,
     /// Each live bus's feed, by bus UUID (see [`AudioBusConfig::live`]).
     live_taps: HashMap<String, LiveBusFeed>,
     /// Why the live bus is played the usual way, as last said.
@@ -1398,6 +1428,9 @@ impl AudioEngine {
             input_devices: Vec::new(),
             listing: None,
             list_again: false,
+            nida_audio: crate::nida_audio::State::default(),
+            nida_installing: None,
+            nida_installed: None,
             live_taps: HashMap::new(),
             live_refused: HashMap::new(),
             live_bus_gains: HashMap::new(),
@@ -2499,7 +2532,14 @@ impl AudioEngine {
             deck: deck.map(str::to_string),
             app: None,
         });
-        let sends = self.default_bus().map(str::to_string).into_iter().collect();
+        // Nida's own loopback as an input is sent NOWHERE to begin with: it
+        // carries what a bus plays, and sent to that bus it would hear
+        // itself. (As an input it is a meter of what the other app hears.)
+        let sends = if crate::nida_audio::is_ours(device) {
+            Vec::new()
+        } else {
+            self.default_bus().map(str::to_string).into_iter().collect()
+        };
         self.config.strips.push(AudioStripConfig {
             compressor: CompressorConfig::default(),
             low_cut: LowCutConfig::default(),
@@ -3760,6 +3800,7 @@ impl AudioEngine {
     /// plays. Called every frame; never waits on a device.
     pub fn poll_devices(&mut self) {
         self.take_listing();
+        self.take_nida_install();
         self.track_live_levelers();
         self.take_insert_settings();
         let monitor = &self.config.monitor;
@@ -3851,7 +3892,7 @@ impl AudioEngine {
                     .map(|(name, channels)| AudioInputDevice { name, channels })
                     .collect();
                 let effects = plugins::installed_effects();
-                let _ = tx.send((outputs, inputs, effects));
+                let _ = tx.send((outputs, inputs, effects, crate::nida_audio::state()));
             });
         match spawned {
             Ok(_) => self.listing = Some(rx),
@@ -3865,7 +3906,8 @@ impl AudioEngine {
             return;
         };
         match listing.try_recv() {
-            Ok((outputs, inputs, effects)) => {
+            Ok((outputs, inputs, effects, nida_audio)) => {
+                self.nida_audio = nida_audio;
                 self.output_devices = outputs.iter().map(|(name, _)| name.clone()).collect();
                 self.output_channels = outputs.into_iter().collect();
                 self.input_devices = inputs;
@@ -3882,6 +3924,71 @@ impl AudioEngine {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.listing = None,
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
+    }
+
+    /// Install Nida Audio (see [`crate::nida_audio`]): macOS asks for the
+    /// Mac's password in a window of its own, for as long as it takes — on a
+    /// thread, so no frame waits for it. How it ended is taken with
+    /// [`Self::take_nida_audio_installed`]. Asked again while it is being
+    /// installed: nothing more happens.
+    pub fn install_nida_audio(&mut self) {
+        self.install_nida_audio_with(|| {
+            let ended = crate::nida_audio::install();
+            (ended, crate::nida_audio::state())
+        });
+    }
+
+    /// Whether Nida Audio is on this Mac, as last looked: no file is read.
+    #[must_use]
+    pub fn nida_audio_state(&self) -> crate::nida_audio::State {
+        self.nida_audio
+    }
+
+    fn install_nida_audio_with(
+        &mut self,
+        install: impl FnOnce() -> (NidaAudioInstalled, crate::nida_audio::State) + Send + 'static,
+    ) {
+        if self.nida_installing.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("nida-audio-install".into())
+            .spawn(move || {
+                let _ = tx.send(install());
+            });
+        match spawned {
+            Ok(_) => self.nida_installing = Some(rx),
+            Err(e) => self.nida_installed = Some(Err(format!("Nida Audio: {e}"))),
+        }
+    }
+
+    /// Take in an install that has ended, with what is on the Mac since.
+    /// Called every frame; never waits. The sound devices are NOT listed
+    /// again for it — the device is not there before the Mac is restarted,
+    /// and a listing taken in has every bus try its device again: nothing
+    /// of a running show's sound is touched by an install, or by a password
+    /// not given.
+    fn take_nida_install(&mut self) {
+        let Some(installing) = &self.nida_installing else {
+            return;
+        };
+        let (ended, state) = match installing.try_recv() {
+            Ok(ended) => ended,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => (
+                Err("Nida Audio: the install stopped without a word".into()),
+                self.nida_audio,
+            ),
+        };
+        self.nida_installing = None;
+        self.nida_installed = Some(ended);
+        self.nida_audio = state;
+    }
+
+    /// How an install of Nida Audio ended, once: for the app to say.
+    pub fn take_nida_audio_installed(&mut self) -> Option<NidaAudioInstalled> {
+        self.nida_installed.take()
     }
 
     /// A listing being made, as a thread makes it — for tests.
@@ -4105,6 +4212,10 @@ impl AudioEngine {
             output_channels: self.output_channels.clone(),
             effects: Arc::clone(&self.effects),
             input_devices: self.input_devices.clone(),
+            nida_audio: NidaAudioSnapshot {
+                state: self.nida_audio,
+                installing: self.nida_installing.is_some(),
+            },
             apps: self.running_apps.clone(),
             stop_fade_secs: self.stop_fade_secs(),
             live_starts_off: self.config.live_starts_off,
@@ -4599,10 +4710,99 @@ mod tests {
         let tx = engine.listing_for_tests();
         engine.rescan_devices();
         assert!(engine.list_again, "noted while the listing is made");
-        tx.send((Vec::new(), Vec::new(), Vec::new())).expect("sent");
+        tx.send((
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            crate::nida_audio::State::default(),
+        ))
+        .expect("sent");
         engine.take_listing();
         assert!(!engine.list_again);
         assert!(engine.listing.is_some(), "listed again");
+    }
+
+    /// Nida Audio is installed on a thread of its own — macOS waits there
+    /// for the Mac's password — and no frame waits for it: the mixer says it
+    /// is being installed, a second ask does nothing, and when it has ended
+    /// the app is told once and the state shown is what is on the Mac since.
+    /// The sound devices are not listed again for it: a listing has every
+    /// bus try its device again, and an install — or a password not given —
+    /// touches nothing of a running show's sound.
+    #[test]
+    fn nida_audio_is_installed_off_the_frames_thread_and_said_once() {
+        let mut engine = AudioEngine::new();
+        assert!(!engine.snapshot().nida_audio.installing);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        engine.install_nida_audio_with(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            wait.recv().expect("let go");
+            (
+                Ok(crate::nida_audio::Outcome::Installed),
+                crate::nida_audio::State::Installed,
+            )
+        });
+        engine.install_nida_audio_with(|| unreachable!("asked for twice"));
+        engine.take_nida_install();
+        assert!(engine.snapshot().nida_audio.installing, "the password is being asked for");
+        assert_eq!(engine.take_nida_audio_installed(), None);
+        assert_eq!(engine.nida_audio_state(), crate::nida_audio::State::NotInThisBuild);
+        go.send(()).expect("let go");
+        let began = std::time::Instant::now();
+        while engine.snapshot().nida_audio.installing {
+            assert!(began.elapsed() < std::time::Duration::from_secs(10), "it never ended");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            engine.take_nida_install();
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            engine.take_nida_audio_installed(),
+            Some(Ok(crate::nida_audio::Outcome::Installed))
+        );
+        assert_eq!(engine.take_nida_audio_installed(), None, "said once");
+        assert_eq!(engine.snapshot().nida_audio.state, crate::nida_audio::State::Installed);
+        assert!(
+            engine.listing.is_none() && !engine.list_again,
+            "the sound devices are not listed again for it"
+        );
+        // One that could not be made is said too, and the state is what is
+        // on the Mac then.
+        engine.install_nida_audio_with(|| (Err("no".into()), crate::nida_audio::State::Differs));
+        let began = std::time::Instant::now();
+        while engine.nida_installed.is_none() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(10), "it never ended");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            engine.take_nida_install();
+        }
+        assert_eq!(engine.take_nida_audio_installed(), Some(Err("no".into())));
+        assert_eq!(engine.nida_audio_state(), crate::nida_audio::State::Differs);
+        assert!(engine.listing.is_none() && !engine.list_again);
+    }
+
+    /// Nida's own loopback added as an input is sent nowhere — sent to the
+    /// bus that plays on it, the bus would hear itself; any other device's
+    /// input goes to the first bus as ever.
+    #[test]
+    fn nidas_own_loopback_added_as_an_input_is_sent_nowhere() {
+        let mut engine = AudioEngine::new();
+        let looped = engine.add_device_input("Loop", "Nida Audio", 0, 1, None);
+        let second = engine.add_device_input("Loop 2", "Nida Audio 2", 0, 1, None);
+        let mic = engine.add_device_input("Mic", "Scarlett Solo 4th Gen", 0, 1, None);
+        let sends = |uuid: &str| {
+            engine
+                .config
+                .strips
+                .iter()
+                .find(|s| s.uuid == uuid)
+                .expect("its strip")
+                .sends
+                .clone()
+        };
+        assert!(sends(&looped).is_empty(), "{:?}", sends(&looped));
+        assert!(sends(&second).is_empty());
+        assert_eq!(sends(&mic).len(), 1, "a microphone goes to the first bus");
     }
     use super::*;
 

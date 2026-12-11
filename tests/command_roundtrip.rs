@@ -1700,6 +1700,64 @@ fn latency_survives_a_restart() {
     assert_eq!(app.frames_in_flight(), 2, "Normal must come back after a restart");
 }
 
+/// The show's frame rate is saved with the show and comes back with it: a
+/// show set to 50 came up at 60 at every start — on 50 Hz screens, until
+/// somebody saw it (2026-12-09). A show saved before the rate was kept
+/// leaves the rate as it is.
+#[test]
+fn the_shows_frame_rate_comes_back_with_the_show() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let Some(mut app) = headless_app_in(dir.path()) else {
+            return;
+        };
+        assert_eq!(app.target_fps(), 60, "precondition: a fresh app runs at 60");
+        send_cmd(&mut app, EngineCommand::SetTargetFps { fps: 50 });
+        assert!(matches!(
+            send_cmd(&mut app, EngineCommand::SaveWorkspace),
+            CommandResult::Ok
+        ));
+    }
+    let scene_file = dir.path().join(".varda").join("scene.json");
+    let saved = std::fs::read_to_string(&scene_file).expect("the show's file");
+    assert!(saved.contains("\"target_fps\": 50"), "the rate is in the show's file");
+    {
+        let mut app = headless_app_in(dir.path()).expect("second app");
+        assert_eq!(app.target_fps(), 60, "precondition: started at 60");
+        let _ = app.load_workspace();
+        assert_eq!(app.target_fps(), 50, "the show's rate must come back after a restart");
+    }
+    // A show from before the rate was saved: its file has none, and the
+    // rate stays as it is.
+    let mut show: serde_json::Value = serde_json::from_str(&saved).expect("json");
+    show.as_object_mut().expect("an object").remove("target_fps");
+    std::fs::write(&scene_file, serde_json::to_string_pretty(&show).expect("json")).expect("written");
+    let mut app = headless_app_in(dir.path()).expect("third app");
+    send_cmd(&mut app, EngineCommand::SetTargetFps { fps: 30 });
+    let _ = app.load_workspace();
+    assert_eq!(app.target_fps(), 30, "an older show leaves the rate as it is");
+    // What is no rate — text, a number beyond any — is none saved: the
+    // show opens all the same, at the rate Nida runs at.
+    for odd in [
+        serde_json::json!("50"),
+        serde_json::json!(4_000_000_000_u64),
+        serde_json::json!(-1),
+    ] {
+        show["target_fps"] = odd.clone();
+        std::fs::write(&scene_file, serde_json::to_string_pretty(&show).expect("json")).expect("written");
+        let mut app = headless_app_in(dir.path()).expect("another app");
+        send_cmd(&mut app, EngineCommand::SetTargetFps { fps: 25 });
+        let _ = app.load_workspace();
+        assert_eq!(app.target_fps(), 25, "{odd} is no rate: left as it is");
+        assert!(crate_scene_opened(dir.path()), "the show with {odd} for a rate still opens");
+    }
+}
+
+/// Whether the show's file in `dir` reads as a show.
+fn crate_scene_opened(dir: &std::path::Path) -> bool {
+    varda::scene::SceneConfig::load(dir.join(".varda").join("scene.json")).is_ok()
+}
+
 #[test]
 fn a_bus_region_selects_its_band_of_the_master_raster() {
     // The point of the region model: everything still composites once at the

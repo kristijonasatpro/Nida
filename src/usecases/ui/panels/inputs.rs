@@ -1115,6 +1115,7 @@ mod tests {
                     active_deck_count: 1,
                     render_time_ms: 1.0,
                     tile_rests: resting == Some(at),
+                    drawn: String::new(),
                 })
                 .collect();
             harness(data)

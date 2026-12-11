@@ -27,6 +27,9 @@ pub(crate) struct Recording {
     /// headless render pass takes like any output.
     pub(crate) output: Vec<UnifiedOutput>,
     started_at: Option<Instant>,
+    /// The number of the take running, or of the last one: one more at
+    /// every start.
+    pub(crate) take: u64,
     /// The take's time stamp, shared by every file of it.
     stamp: String,
     /// Files of this take, in order.
@@ -64,6 +67,7 @@ impl super::super::VardaApp {
     /// is running is stopped first.
     pub(crate) fn load_record_settings(&mut self, settings: Option<RecordSettings>) {
         if self.record_running() {
+            log::info!("Stop recording: a show is being loaded");
             self.cmd_stop_recording();
         }
         let mut settings = settings.unwrap_or_default();
@@ -133,6 +137,7 @@ impl super::super::VardaApp {
         });
         RecordStatus {
             recording: true,
+            take: self.recording.take,
             secs: self
                 .recording
                 .started_at
@@ -209,6 +214,7 @@ impl super::super::VardaApp {
             .filter(|bus| self.audio_mix.bus_name(bus).is_some())
             .or_else(|| self.audio_mix.default_bus().map(str::to_string));
         self.recording.output = vec![UnifiedOutput::Headless(output)];
+        self.recording.take += 1;
         self.recording.stamp = crate::record::timestamp_now();
         self.recording.files.clear();
         self.recording.problem = None;
@@ -250,8 +256,16 @@ impl super::super::VardaApp {
         }
     }
 
-    /// Stop recording. The file is finished on a background thread.
+    /// Stop recording, asked for from outside Nida's window (the API, a
+    /// controller) or by a show being loaded. The file is finished on a
+    /// background thread.
     pub fn cmd_stop_recording(&mut self) -> CommandResult {
+        self.stop_recording(false)
+    }
+
+    /// Stop recording. `in_the_window`: the operator's own stop, clicked in
+    /// the Record window — any other is said on the screen as it happens.
+    pub(crate) fn stop_recording(&mut self, in_the_window: bool) -> CommandResult {
         if self.record_running() {
             self.release_record_output();
             // A take stopped before its first file opened keeps the last.
@@ -259,6 +273,27 @@ impl super::super::VardaApp {
                 self.recording.last_file = Some(file.clone());
             }
             log::info!("Recording stopped");
+            // A stop the operator did not make himself — a program's over
+            // the API, a controller's, a show being loaded — is said on the
+            // screen at the moment it happens, as a warning while streaming
+            // is on: otherwise it is found when the take is looked for. His
+            // own stop, clicked in the Record window, needs no telling.
+            let before_a_file = self.recording.files.is_empty();
+            if !in_the_window {
+                if self.stream_is_on() {
+                    self.session.notifications.warn(if before_a_file {
+                        "Recording was stopped before it began, while streaming. \
+                         Open REC and choose Start recording."
+                    } else {
+                        "Recording stopped while streaming. \
+                         Open REC and choose Start recording for a new file."
+                    });
+                } else if before_a_file {
+                    self.notify_info("Recording was stopped before it began.");
+                } else {
+                    self.notify_info("Recording stopped.");
+                }
+            }
         }
         self.recording.started_at = None;
         self.recording.problem = None;
@@ -521,6 +556,175 @@ mod tests {
     fn headless_app() -> Option<App> {
         let gpu = crate::renderer::context::GpuContext::new_headless().ok()?;
         App::new(gpu, &crate::testing::headless_config()).ok()
+    }
+
+    /// A Stop confirmed in the window is for the take (the broadcast) it
+    /// was confirmed on. The window's actions are done a moment after the
+    /// status it was drawn from was read: when that take was stopped and
+    /// another started in that moment — over the API — the window's Stop
+    /// does not stop the new one, and says so; named for the one running,
+    /// it stops it.
+    #[test]
+    fn a_window_stop_does_not_stop_the_take_that_replaced_its_own() {
+        use crate::engine::EngineCommand;
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        let an_output = |app: &crate::app::VardaApp, target: OutputTarget| {
+            UnifiedOutput::Headless(HeadlessOutput::new(
+                &app.context.device,
+                "Out".into(),
+                crate::engine::value::render::OutputSource::Master,
+                target,
+                64,
+                36,
+            ))
+        };
+        let warned = |app: &crate::app::VardaApp, of: &str| {
+            app.session.notifications.visible().iter().any(|n| {
+                n.message.contains(of)
+                    && n.message.contains("was not stopped")
+                    && matches!(n.level, crate::notifications::NotificationLevel::Warning)
+            })
+        };
+        let window_stop = |app: &mut crate::app::VardaApp,
+                           cmd: EngineCommand,
+                           take: Option<u64>,
+                           broadcast: Option<u64>| {
+            let mut actions = crate::usecases::ui::UIActions::new();
+            actions.commands.push(cmd);
+            actions.session.stop_recording_take = take;
+            actions.session.stop_broadcast = broadcast;
+            app.apply_engine_actions(&mut actions);
+        };
+
+        // Take 1 was confirmed on; take 2 runs by the time the Stop is done.
+        app.recording.output = vec![an_output(&app, OutputTarget::Record)];
+        app.recording.take = 2;
+        window_stop(&mut app, EngineCommand::StopRecording, Some(1), None);
+        assert!(app.record_running(), "the take that replaced it was stopped");
+        assert!(warned(&app, "recording"), "and nothing said of it");
+        assert_eq!(app.record_status().take, 2);
+        // Named for the take that runs: stopped.
+        window_stop(&mut app, EngineCommand::StopRecording, Some(2), None);
+        assert!(!app.record_running());
+        assert_eq!(app.record_status().take, 0, "no take, no number");
+
+        // The stream, likewise.
+        app.streaming.output = vec![an_output(&app, OutputTarget::Stream)];
+        app.streaming.broadcast = 5;
+        window_stop(&mut app, EngineCommand::StopStream, None, Some(4));
+        assert!(app.stream_is_on(), "the broadcast that replaced it was stopped");
+        assert!(warned(&app, "stream"));
+        assert_eq!(app.stream_status().broadcast, 5);
+        window_stop(&mut app, EngineCommand::StopStream, None, Some(5));
+        assert!(!app.stream_is_on());
+
+        // A Stop that names nothing (not the window's two clicks) stops
+        // what runs, as before.
+        app.recording.output = vec![an_output(&app, OutputTarget::Record)];
+        window_stop(&mut app, EngineCommand::StopRecording, None, None);
+        assert!(!app.record_running());
+    }
+
+    /// A recording stopped from outside Nida's window — over the API, by a
+    /// controller, by a show being loaded — says so on the screen at that
+    /// moment, as a warning while streaming is on. The operator's own stop,
+    /// clicked in the Record window, says nothing: he knows. Stopping what
+    /// is not recording says nothing either.
+    #[test]
+    fn a_recording_stopped_from_outside_the_window_says_so_on_the_screen() {
+        let Some(mut app) = headless_app() else {
+            return;
+        };
+        let an_output = |app: &crate::app::VardaApp, target: OutputTarget| {
+            UnifiedOutput::Headless(HeadlessOutput::new(
+                &app.context.device,
+                "Out".into(),
+                crate::engine::value::render::OutputSource::Master,
+                target,
+                64,
+                36,
+            ))
+        };
+        let said = |app: &crate::app::VardaApp| -> Vec<(String, bool)> {
+            app.session
+                .notifications
+                .visible()
+                .iter()
+                .filter(|n| n.message.contains("Recording stopped"))
+                .map(|n| {
+                    (
+                        n.message.clone(),
+                        matches!(n.level, crate::notifications::NotificationLevel::Warning),
+                    )
+                })
+                .collect()
+        };
+        assert!(matches!(app.cmd_stop_recording(), CommandResult::Ok));
+        assert!(said(&app).is_empty(), "nothing was recording: {:?}", said(&app));
+
+        // The operator's own stop, while streaming too: not a word.
+        app.recording.output = vec![an_output(&app, OutputTarget::Record)];
+        app.streaming.output = vec![an_output(&app, OutputTarget::Stream)];
+        app.recording.files = vec![PathBuf::from("/takes/a.mp4")];
+        let own = app.execute_command_gui(crate::engine::EngineCommand::StopRecording);
+        assert!(matches!(
+            own,
+            crate::engine::CommandOutcome::Plain(CommandResult::Ok)
+        ));
+        assert!(!app.record_running(), "it is stopped all the same");
+        assert!(said(&app).is_empty(), "his own stop: {:?}", said(&app));
+        app.streaming.output.clear();
+
+        app.recording.output = vec![an_output(&app, OutputTarget::Record)];
+        app.recording.files = vec![PathBuf::from("/takes/a.mp4")];
+        assert!(matches!(app.cmd_stop_recording(), CommandResult::Ok));
+        assert!(!app.record_running());
+        assert_eq!(said(&app), [("Recording stopped.".to_string(), false)]);
+
+        // While streaming is on: a warning, and saying so.
+        app.recording.output = vec![an_output(&app, OutputTarget::Record)];
+        app.streaming.output = vec![an_output(&app, OutputTarget::Stream)];
+        assert!(matches!(app.cmd_stop_recording(), CommandResult::Ok));
+        let now = said(&app);
+        assert!(
+            now.iter().any(|(text, warning)| *warning
+                && text
+                    == "Recording stopped while streaming. \
+                        Open REC and choose Start recording for a new file."),
+            "{now:?}"
+        );
+        // Stopped before its first file was there: said as that.
+        app.recording.files.clear();
+        app.recording.output = vec![an_output(&app, OutputTarget::Record)];
+        assert!(matches!(app.cmd_stop_recording(), CommandResult::Ok));
+        let now: Vec<String> = app
+            .session
+            .notifications
+            .visible()
+            .iter()
+            .map(|n| n.message.clone())
+            .collect();
+        assert!(
+            now.iter().any(|text| text.contains("stopped before it began, while streaming")),
+            "{now:?}"
+        );
+        app.streaming.output.clear();
+    }
+
+    /// Each command that starts or stops what goes out has a name for the
+    /// log, where it is written with who asked for it; no other has.
+    #[test]
+    fn what_starts_or_stops_the_recording_or_the_streams_is_named_for_the_log() {
+        use crate::app::commands::out_switch;
+        use crate::engine::EngineCommand as C;
+        assert_eq!(out_switch(&C::StartRecording), Some("Start recording"));
+        assert_eq!(out_switch(&C::StopRecording), Some("Stop recording"));
+        assert_eq!(out_switch(&C::StartStream), Some("Start streaming"));
+        assert_eq!(out_switch(&C::StopStream), Some("Stop streaming"));
+        assert_eq!(out_switch(&C::RescanAudioDevices), None);
+        assert_eq!(out_switch(&C::SaveWorkspace), None);
     }
 
     /// While recording, the reminder to record (and the picture) can be

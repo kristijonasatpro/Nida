@@ -4617,7 +4617,7 @@
           "Decks"
         ],
         "summary": "Set or clear a layer's own mask: a shape cut out of it, or kept alone.",
-        "description": "Transparent inside the shape, so what is under the layer shows through;\ninverted, only the shape is kept. Answers with the UUID of the effect\ncarrying it (empty once taken away).",
+        "description": "Transparent inside the shape, so what is under the layer shows through;\ninverted, only the shape is kept. Positions are UV of the frame as it is\nseen now; the mask is taken as drawn on the layer as it is placed at\nthis moment, and moves, scales, turns and mirrors with the layer from\nthen on (`\"placed\"` in the mask says how the layer was placed when it\nwas drawn, as the state gives it back). Answers with the UUID of the\neffect carrying it (empty once taken away).",
         "operationId": "set_layer_mask",
         "parameters": [
           {
@@ -5814,6 +5814,8 @@
         "tags": [
           "Effects"
         ],
+        "summary": "Show an effect only inside (or outside) a shape, or everywhere again.",
+        "description": "On a layer's effect, positions are UV of the frame as it is seen now;\nthe mask is taken as drawn on the layer as it is placed at this moment\nand goes with the layer from then on, as the layer's own mask does\n(`\"placed\"` in the mask says how the layer was placed when it was\ndrawn, as the state gives it back). An input's or Main's effect has no\npicture to move: its mask stays where it says in the frame.",
         "operationId": "set_effect_mask",
         "parameters": [
           {
@@ -16036,11 +16038,16 @@
         "description": "The Main and Preview monitors' steps.",
         "required": [
           "main",
-          "preview"
+          "preview",
+          "mixing"
         ],
         "properties": {
           "main": {
             "$ref": "#/components/schemas/MonitorSteps"
+          },
+          "mixing": {
+            "$ref": "#/components/schemas/MonitorsMixing",
+            "description": "Whether they show mixes of two frames just now, or why not."
           },
           "preview": {
             "$ref": "#/components/schemas/MonitorSteps"
@@ -17000,6 +17007,16 @@
           "invert": {
             "type": "boolean",
             "description": "The effect outside the shape, and the picture as it was inside."
+          },
+          "placed": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/Placement"
+            },
+            "description": "How Transform placed the layer when the mask was drawn — each of the\nlayer's Transforms, in the order of its chain (none: the picture\nfilled the frame). The mask is drawn on the picture so placed, and\ngoes where the picture goes. Left out (a mask just drawn in Input\nSettings, set over the API, or saved by an older Nida) the layer's\nplacement of that moment is put here; an input's or Main's effect\nhas no picture to move, and its mask stays where it says in the\nframe."
           },
           "shape": {
             "$ref": "#/components/schemas/MaskShape"
@@ -19039,9 +19056,16 @@
         "required": [
           "shown",
           "same_as_last",
-          "skipped"
+          "skipped",
+          "mixed"
         ],
         "properties": {
+          "mixed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Window frames it showed a mix of two frames in (see\n`SetSmoothMonitors`): those are in `shown`, and in neither of the\ntwo above.",
+            "minimum": 0
+          },
           "same_as_last": {
             "type": "integer",
             "format": "int64",
@@ -19061,6 +19085,17 @@
             "minimum": 0
           }
         }
+      },
+      "MonitorsMixing": {
+        "type": "string",
+        "description": "Whether the control window's monitors show mixes of two frames just\nnow (see `SetSmoothMonitors`), or why not.",
+        "enum": [
+          "off",
+          "mixing",
+          "nothing_moves",
+          "window_covered",
+          "screen_gives_no_frame"
+        ]
       },
       "MoveBody": {
         "type": "object",
@@ -20254,6 +20289,40 @@
           }
         }
       },
+      "Placement": {
+        "type": "object",
+        "description": "How a Transform places a layer's picture in the frame: its centre moved\nby `pos` (in frame widths and heights), mirrored (`flip`), scaled and\nturned by `rotation` (radians) about its own centre.",
+        "required": [
+          "pos",
+          "scale"
+        ],
+        "properties": {
+          "flip": {
+            "type": "array",
+            "items": {
+              "type": "boolean"
+            }
+          },
+          "pos": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            }
+          },
+          "rotation": {
+            "type": "number",
+            "format": "float"
+          },
+          "scale": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            }
+          }
+        }
+      },
       "PlayAction": {
         "type": "string",
         "description": "What a step does to something that runs: a clip, a playlist or a timer.",
@@ -20601,6 +20670,12 @@
           "starting": {
             "type": "boolean",
             "description": "Its encoder still starting: Record pressed, nothing written yet."
+          },
+          "take": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Which take this is: a number of its own for every recording started\nsince Nida was opened, 0 while not recording. A Stop confirmed in the\nwindow is for the take it was clicked on, and no other.",
+            "minimum": 0
           }
         }
       },
@@ -21971,6 +22046,12 @@
               "null"
             ],
             "description": "The audio-mixer bus the running stream carries, as chosen when it\nstarted; none stopped, or carrying silence."
+          },
+          "broadcast": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Which broadcast this is: a number of its own for every stream\nstarted since Nida was opened, 0 while not streaming. A Stop\nconfirmed in the window is for the broadcast it was clicked on, and\nno other.",
+            "minimum": 0
           },
           "destinations": {
             "type": "array",

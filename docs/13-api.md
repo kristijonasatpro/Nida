@@ -159,7 +159,7 @@ varda --headless --port 8080 --fps 60
 
 In headless mode:
 - No main window is created (output windows for projectors can still be created via API)
-- The render loop runs at `--fps` rate using sleep-based throttling
+- The render loop runs at the rate saved with the show — `--fps` for a show with none saved — using sleep-based throttling
 - All outputs defined in `stage.json` auto-start on launch — NDI sends, SRT streams, HLS/DASH outputs, recordings, and display outputs (fullscreen on connected monitors) all activate automatically
 - Graceful shutdown on SIGTERM/SIGINT or `POST /api/shutdown`
 
@@ -763,7 +763,7 @@ ordinals and sequence step indices — see [/spec/api-addressing.md].
 | `POST` | `/api/decks/{deck_uuid}/effects` |  |
 | `PUT` | `/api/decks/{deck_uuid}/effects/reorder` |  |
 | `DELETE` | `/api/effects/{effect_uuid}` |  |
-| `PUT` | `/api/effects/{effect_uuid}/mask` |  |
+| `PUT` | `/api/effects/{effect_uuid}/mask` | Show an effect only inside (or outside) a shape, or everywhere again. |
 | `POST` | `/api/effects/{effect_uuid}/reset` |  |
 | `POST` | `/api/effects/{effect_uuid}/toggle` |  |
 | `POST` | `/api/master/effects` |  |

@@ -380,6 +380,27 @@ impl ApplicationHandler for UIRunner {
             }
             let since = self.last_ui_frame.map(|at| at.elapsed());
             let quiet = since.is_none_or(|since| since >= UI_FALLBACK);
+            if let Some(mixing) = self.mixing_now() {
+                // The monitors mix frames: a frame for each refresh of the
+                // window's screen, whether or not the show has drawn one
+                // since (see `mixing_frame_due`).
+                let due = super::mixing_frame_due(since, mixing.refresh);
+                if due || quiet {
+                    self.ui_due = false;
+                    self.ui_frame_allowance = super::frame_allowance(self.ui_frame_period, mixing.refresh);
+                    self.ui_frame_period = mixing.refresh;
+                    if let Some(w) = self.window {
+                        w.request_redraw();
+                    }
+                }
+                let next = self
+                    .last_ui_frame
+                    .map_or_else(std::time::Instant::now, |at| at + mixing.refresh.mul_f64(0.9));
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                    next.max(std::time::Instant::now()),
+                ));
+                return;
+            }
             let period = self.ui_period();
             let rested = since.is_none_or(|since| since >= period);
             if (self.ui_due && rested) || quiet {

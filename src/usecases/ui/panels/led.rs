@@ -863,7 +863,13 @@ fn map(
     }
     // Arrow keys move the selected screen a pixel (ten with Shift) while the
     // pointer is over the map.
-    if moved.is_none() && ui.rect_contains_pointer(area) && !ui.ctx().egui_wants_keyboard_input() {
+    // (Not with keys that were a text field's: an arrow in the frame of the
+    // Escape that leaves a screen's name does not also move the screen.)
+    if moved.is_none()
+        && ui.rect_contains_pointer(area)
+        && !ui.ctx().egui_wants_keyboard_input()
+        && !super::typed_into(ui.ctx())
+    {
         if let Some(&(i, r)) = rects
             .iter()
             .find(|(i, _)| editor.selected.as_ref() == Some(&layout.screens[*i].uuid))

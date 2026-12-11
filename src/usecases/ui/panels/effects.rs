@@ -288,19 +288,28 @@ pub(super) fn render_channel_effect_detail(
             let mut name: String = ui
                 .data(|d| d.get_temp(name_id))
                 .unwrap_or_else(|| ch.name.clone());
-            let response = ui.text_edit_singleline(&mut name);
+            // An id of its own: the button that stands here when no name
+            // is asked for would otherwise have the field's (the automatic
+            // one of this place), and with it what egui keeps of a field.
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut name).id(egui::Id::new("ch_preset_name_field")),
+            );
             if response.gained_focus() && !was_cleared {
                 name.clear();
                 ui.data_mut(|d| d.insert_temp(cleared_id, true));
             }
-            if ui.small_button("✔ Save").clicked() && !name.is_empty() {
+            // Enter in the field saves, as ✔ does — unless the × is clicked
+            // in the same frame: that puts the prompt away, nothing saved.
+            let entered = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let save = ui.small_button("✔ Save").clicked() || entered;
+            let put_away = ui.small_button("×").clicked();
+            if save && !put_away && !name.is_empty() {
                 actions.commands.push(EngineCommand::SaveChannelPreset {
                     channel_uuid: ch.uuid.clone(),
                     name: name.clone(),
                 });
-                ui.data_mut(|d| d.insert_temp(prompt_id, false));
             }
-            if ui.small_button("×").clicked() {
+            if put_away || (save && !name.is_empty()) {
                 ui.data_mut(|d| d.insert_temp(prompt_id, false));
             }
             ui.data_mut(|d| d.insert_temp(name_id, name));
@@ -543,4 +552,101 @@ pub(super) fn render_channel_effect_detail(
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    /// A channel preset's name: Enter in the field saves it, as ✔ does (it
+    /// only ended the typing, and the prompt stood there unsaved).
+    #[test]
+    fn enter_in_the_preset_name_saves_it() {
+        let data = std::rc::Rc::new(UIData::test_fixture());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(700.0, 500.0))
+            .with_step_dt(0.05)
+            .build_ui_state(
+                move |ui, commands: &mut Vec<EngineCommand>| {
+                    let mut actions = UIActions::new();
+                    render_channel_effect_detail(ui, 0, &data, &mut actions);
+                    commands.extend(actions.commands);
+                },
+                Vec::new(),
+            );
+        h.run_steps(2);
+        h.get_by_label("💾 Save Channel Preset").click();
+        h.run_steps(3);
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run_steps(3);
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text("Wide look");
+        h.run_steps(3);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        let saved: Vec<&str> = h
+            .state()
+            .iter()
+            .filter_map(|c| match c {
+                EngineCommand::SaveChannelPreset { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saved, ["Wide look"], "{:?}", h.state());
+        assert!(
+            h.query_by_label("💾 Save Channel Preset").is_some(),
+            "and the prompt is put away"
+        );
+    }
+
+    /// The prompt's × puts it away, nothing saved — also with an Enter in
+    /// the same frame, the field holding a name.
+    #[test]
+    fn the_prompts_x_saves_nothing_even_with_enter_in_its_frame() {
+        let data = std::rc::Rc::new(UIData::test_fixture());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(700.0, 500.0))
+            .with_step_dt(0.05)
+            .build_ui_state(
+                move |ui, commands: &mut Vec<EngineCommand>| {
+                    let mut actions = UIActions::new();
+                    render_channel_effect_detail(ui, 0, &data, &mut actions);
+                    commands.extend(actions.commands);
+                },
+                Vec::new(),
+            );
+        h.run_steps(2);
+        h.get_by_label("💾 Save Channel Preset").click();
+        h.run_steps(3);
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run_steps(3);
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text("Wide look");
+        h.run_steps(3);
+        let x = h.get_by_label("×").rect().center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: x,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        h.input_mut().events.extend([egui::Event::PointerMoved(x), button(true)]);
+        h.run_steps(1);
+        h.input_mut().events.extend([
+            button(false),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+        h.run_steps(3);
+        assert!(
+            !h.state().iter().any(|c| matches!(c, EngineCommand::SaveChannelPreset { .. })),
+            "{:?}",
+            h.state()
+        );
+        assert!(h.query_by_label("💾 Save Channel Preset").is_some(), "put away");
+    }
 }

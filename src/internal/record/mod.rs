@@ -414,6 +414,11 @@ pub struct RecordStatus {
     /// started; none idle, or carrying silence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_bus: Option<String>,
+    /// Which take this is: a number of its own for every recording started
+    /// since Nida was opened, 0 while not recording. A Stop confirmed in the
+    /// window is for the take it was clicked on, and no other.
+    #[serde(default)]
+    pub take: u64,
 }
 
 impl RecordStatus {
@@ -432,6 +437,7 @@ impl RecordStatus {
             last_file,
             starting: false,
             audio_bus: None,
+            take: 0,
         }
     }
 

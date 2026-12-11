@@ -19,12 +19,21 @@ fn open_id() -> egui::Id {
     egui::Id::new("record_window_open")
 }
 
+/// A first click on Stop: when it was made, and on which take — its
+/// number, of the status the window was drawn from.
+type Armed = (f64, u64);
+
 fn stop_armed_id() -> egui::Id {
     egui::Id::new("record_stop_armed")
 }
 
 /// How long a first click on Stop waits for the second.
 const STOP_CONFIRM_SECS: f64 = 3.0;
+
+/// How soon after the first click the second counts. Sooner, it is the
+/// other half of a double-click — one press of the hand, not two decisions:
+/// it stops nothing, and the button stays armed.
+const STOP_SECOND_CLICK_AFTER: f64 = 0.5;
 
 /// Video bit rates offered, with what they suit.
 /// What is said of recording or streaming at `file` frames a second from a
@@ -283,6 +292,8 @@ fn window_open(ctx: &egui::Context) -> bool {
 /// The Record window, when open.
 pub(super) fn render_record_window(ctx: &egui::Context, data: &UIData, actions: &mut UIActions) {
     if !window_open(ctx) {
+        // A Stop armed in a window since closed is not armed when it opens.
+        ctx.data_mut(|d| d.remove_temp::<Armed>(stop_armed_id()));
         return;
     }
     let mut open = true;
@@ -306,6 +317,10 @@ pub(super) fn render_record_window(ctx: &egui::Context, data: &UIData, actions: 
         });
     if !open {
         ctx.memory_mut(|m| m.data.insert_temp(open_id(), false));
+        // Closed with its ×: a Stop armed in it is armed no more — here, and
+        // not only once a frame finds the window closed (opened again at
+        // once, no frame does).
+        ctx.data_mut(|d| d.remove_temp::<Armed>(stop_armed_id()));
     }
 }
 
@@ -761,6 +776,8 @@ fn render_options(
 fn render_start_stop(ui: &mut egui::Ui, data: &UIData, actions: &mut UIActions) {
     let now = ui.input(|i| i.time);
     if !data.record.status.recording {
+        // Nothing to stop: nothing stays armed for the take to come.
+        ui.data_mut(|d| d.remove_temp::<Armed>(stop_armed_id()));
         if ui
             .add(
                 egui::Button::new(egui::RichText::new("Start recording").strong())
@@ -773,11 +790,19 @@ fn render_start_stop(ui: &mut egui::Ui, data: &UIData, actions: &mut UIActions) 
         }
         return;
     }
-    // Stopping a recording by accident splits the take: the first click
-    // arms, the second within three seconds stops.
-    let armed_at = ui.data(|d| d.get_temp::<f64>(stop_armed_id()));
+    // Stopping a recording by accident splits the take — and what is not
+    // recorded meanwhile is gone: the first click arms, a second one within
+    // three seconds stops. A double-click is one click here.
+    // The arming click belongs to THIS take, by its number: one made on a
+    // take that has since been stopped (over the API, say) and followed by
+    // another does not leave the new one a single click from stopping.
+    let running = data.record.status.take;
+    let armed_at = ui
+        .data(|d| d.get_temp::<Armed>(stop_armed_id()))
+        .and_then(|(at, of)| (of == running).then_some(at));
     let armed = armed_at.is_some_and(|at| now - at < STOP_CONFIRM_SECS);
-    let text = if armed {
+    // It asks for the second click only once that click would count.
+    let text = if armed_at.is_some_and(|at| armed && now - at >= STOP_SECOND_CLICK_AFTER) {
         "Click again to stop"
     } else {
         "Stop recording"
@@ -791,12 +816,24 @@ fn render_start_stop(ui: &mut egui::Ui, data: &UIData, actions: &mut UIActions) 
         .fill(LIVE_RED)
         .min_size(egui::vec2(160.0, 30.0)),
     );
-    if stop.clicked() {
-        if armed {
-            ui.data_mut(|d| d.remove_temp::<f64>(stop_armed_id()));
-            actions.commands.push(EngineCommand::StopRecording);
-        } else {
-            ui.data_mut(|d| d.insert_temp(stop_armed_id(), now));
+    // Clicked with the pointer, and only so: a button that has the keyboard
+    // (Tab moves it there) is "clicked" by Space and Enter — keys a show is
+    // worked with — and a key held down repeats, arming and then stopping
+    // by itself. No key, held or pressed twice, arms or stops this.
+    if stop.clicked_by(egui::PointerButton::Primary) {
+        match armed_at.filter(|_| armed) {
+            // The second click of a double-click: still armed, not stopped.
+            Some(at) if now - at < STOP_SECOND_CLICK_AFTER => {}
+            Some(_) => {
+                ui.data_mut(|d| d.remove_temp::<Armed>(stop_armed_id()));
+                // The Stop names what it was confirmed on: the app does
+                // not stop another that has taken its place meanwhile.
+                actions.session.stop_recording_take = Some(running);
+                actions.commands.push(EngineCommand::StopRecording);
+            }
+            None => {
+                ui.data_mut(|d| d.insert_temp::<Armed>(stop_armed_id(), (now, running)));
+            }
         }
     }
     if armed {
@@ -974,6 +1011,7 @@ mod tests {
             last_file: None,
             starting: false,
             audio_bus: None,
+            take: 1,
         }
     }
 
@@ -988,15 +1026,24 @@ mod tests {
     }
 
     fn harness(data: UIData) -> egui_kittest::Harness<'static, UIActions> {
+        harness_stepping(data, 0.25)
+    }
+
+    /// The harness with `step` seconds between its frames.
+    fn harness_stepping(data: UIData, step: f32) -> egui_kittest::Harness<'static, UIActions> {
         let data = std::rc::Rc::new(data);
         egui_kittest::Harness::builder()
             .with_size(egui::vec2(900.0, 900.0))
+            .with_step_dt(step)
             .build_ui_state(
                 move |ui, actions: &mut UIActions| {
                     let mut frame = UIActions::new();
                     render_record_button(ui, &data);
                     render_record_window(ui.ctx(), &data, &mut frame);
                     actions.commands.extend(frame.commands);
+                    if frame.session.stop_recording_take.is_some() {
+                        actions.session.stop_recording_take = frame.session.stop_recording_take;
+                    }
                     actions.session.choose_record_folder |= frame.session.choose_record_folder;
                     if frame.session.reveal_file.is_some() {
                         actions.session.reveal_file = frame.session.reveal_file;
@@ -1051,14 +1098,190 @@ mod tests {
         h.run_steps(2);
         assert!(h.state().session.reveal_file.is_some());
         h.get_by_label("Stop recording").click();
-        h.run_steps(2);
+        // The button asks for the second click once that click would count:
+        // half a second on.
+        h.run_steps(4);
         assert!(!h
             .state()
             .commands
             .iter()
             .any(|c| matches!(c, EngineCommand::StopRecording)));
+        assert_eq!(h.state().session.stop_recording_take, None);
         h.get_by_label("Click again to stop").click();
         h.run_steps(2);
+        assert!(h
+            .state()
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::StopRecording)));
+        assert_eq!(
+            h.state().session.stop_recording_take,
+            Some(1),
+            "the Stop names the take it was confirmed on"
+        );
+    }
+
+    /// Closed with its × and opened again at once — no frame finds it
+    /// closed — the window does not come back with its Stop armed.
+    #[test]
+    fn closing_the_window_puts_an_armed_stop_away() {
+        let mut data = UIData::test_fixture();
+        data.record.status = recording(None);
+        let mut h = harness_stepping(data, 0.05);
+        h.get_by_label_contains("REC").click();
+        h.run_steps(4);
+        h.get_by_label("Stop recording").click();
+        h.run_steps(14);
+        assert!(h.query_by_label("Click again to stop").is_some(), "armed");
+        h.get_by_label("Close window").click();
+        // The frame the × lands in closes it; it is opened again before the
+        // next, as REC opens it.
+        let mut closed = false;
+        for _ in 0..4 {
+            h.run_steps(1);
+            if !window_open(&h.ctx) {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "the × closed it");
+        h.ctx.memory_mut(|m| m.data.insert_temp(open_id(), true));
+        h.run_steps(2);
+        assert!(h.query_by_label("Stop recording").is_some(), "it came back armed");
+        assert!(h.query_by_label("Click again to stop").is_none());
+    }
+
+    /// A double-click on Stop does not stop the take: its second click comes
+    /// too soon to be a second decision. The button stays armed, and a click
+    /// after that stops.
+    #[test]
+    fn a_double_click_on_stop_does_not_stop_the_take() {
+        let mut data = UIData::test_fixture();
+        data.record.status = recording(None);
+        // Frames a twentieth of a second apart, so that clicks can be
+        // placed in time.
+        let mut h = harness_stepping(data, 0.05);
+        h.get_by_label_contains("REC").click();
+        h.run_steps(4);
+        let stopped = |h: &egui_kittest::Harness<'static, UIActions>| {
+            h.state()
+                .commands
+                .iter()
+                .any(|c| matches!(c, EngineCommand::StopRecording))
+        };
+        // Two clicks well inside half a second: the first arms (the button
+        // reads so a few frames later), the second stops nothing.
+        h.get_by_label("Stop recording").click();
+        h.run_steps(4);
+        // (It does not yet ask for the second click: that one would not count.)
+        assert!(h.query_by_label("Click again to stop").is_none());
+        h.get_by_label("Stop recording").click();
+        h.run_steps(3);
+        assert!(!stopped(&h), "a double-click stopped the take");
+        // Still armed: a click a second after the first is the second click.
+        h.run_steps(14);
+        h.get_by_label("Click again to stop").click();
+        h.run_steps(4);
+        assert!(stopped(&h), "the click after it stops");
+    }
+
+    /// A Stop armed on one take does not arm the next: the take stopped
+    /// elsewhere and another started — with a frame of "not recording"
+    /// between or without one — is not one click from stopping.
+    #[test]
+    fn an_armed_stop_does_not_carry_over_to_the_next_take() {
+        struct Seen {
+            data: UIData,
+            commands: Vec<EngineCommand>,
+        }
+        for with_an_idle_frame in [false, true] {
+            let mut data = UIData::test_fixture();
+            data.record.status = recording(None);
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(900.0, 900.0))
+                .with_step_dt(0.05)
+                .build_ui_state(
+                    |ui, seen: &mut Seen| {
+                        let mut frame = UIActions::new();
+                        render_record_button(ui, &seen.data);
+                        render_record_window(ui.ctx(), &seen.data, &mut frame);
+                        seen.commands.extend(frame.commands);
+                    },
+                    Seen {
+                        data,
+                        commands: Vec::new(),
+                    },
+                );
+            h.get_by_label_contains("REC").click();
+            h.run_steps(4);
+            h.get_by_label("Stop recording").click();
+            h.run_steps(14);
+            assert!(h.query_by_label("Click again to stop").is_some(), "armed");
+            // That take ends (over the API, say) and another begins.
+            if with_an_idle_frame {
+                h.state_mut().data.record.status.recording = false;
+                h.run_steps(1);
+            }
+            h.state_mut().data.record.status = recording(None);
+            h.state_mut().data.record.status.take = 2;
+            h.run_steps(2);
+            assert!(
+                h.query_by_label("Click again to stop").is_none(),
+                "the new take is armed (idle frame between: {with_an_idle_frame})"
+            );
+            h.get_by_label("Stop recording").click();
+            h.run_steps(2);
+            assert!(
+                !h.state()
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, EngineCommand::StopRecording)),
+                "one click stopped the new take (idle frame between: {with_an_idle_frame})"
+            );
+        }
+    }
+
+    /// No key stops the take: with the Stop button holding the keyboard, Space
+    /// and Enter — pressed, pressed again, held for seconds — neither arm it
+    /// nor stop. (A focused button is otherwise "clicked" by them, and a
+    /// held key repeats: it would arm and then confirm by itself.)
+    #[test]
+    fn no_key_arms_or_confirms_stop() {
+        let mut data = UIData::test_fixture();
+        data.record.status = recording(None);
+        let mut h = harness_stepping(data, 0.05);
+        h.get_by_label_contains("REC").click();
+        h.run_steps(4);
+        h.get_by_label("Stop recording").focus();
+        h.run_steps(2);
+        for key in [egui::Key::Space, egui::Key::Enter] {
+            // Pressed, and again within the three seconds, and held down
+            // (a press at every frame, as a repeating key sends them).
+            h.key_press(key);
+            h.run_steps(14);
+            h.key_press(key);
+            h.run_steps(4);
+            for _ in 0..70 {
+                h.key_press(key);
+                h.run_steps(1);
+            }
+        }
+        assert!(
+            !h.state()
+                .commands
+                .iter()
+                .any(|c| matches!(c, EngineCommand::StopRecording)),
+            "a key stopped the take"
+        );
+        assert!(
+            h.query_by_label("Click again to stop").is_none(),
+            "a key armed the button"
+        );
+        // The pointer still does: two clicks, the second in its time.
+        h.get_by_label("Stop recording").click();
+        h.run_steps(14);
+        h.get_by_label("Click again to stop").click();
+        h.run_steps(4);
         assert!(h
             .state()
             .commands

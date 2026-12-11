@@ -19,6 +19,13 @@ Hover over the button for the file being written. Click it to open the
 takes two clicks, as a stop by accident splits the take), the time and file
 size, the file name with **Show in Finder**, and the free space.
 
+The two clicks are clicks of the pointer, half a second or more apart: the
+button reads **Click again to stop** once the second click counts, for three
+seconds from the first. A double-click does not stop the take, and no key
+does. They stop the take they were made on and no other: if that take was
+stopped and another started meanwhile (over the API, say), the new one runs
+on and Nida says so. Closing the window puts a first click away.
+
 ## Files
 
 Each recording is a new file named by when it started —

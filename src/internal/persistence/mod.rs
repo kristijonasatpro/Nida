@@ -940,7 +940,9 @@ pub fn snapshot_scene(
         render_height: Some(render_height),
         render_resolution_auto: false,
         frames_in_flight: None,
+        target_fps: None,
         free_control_screen: false,
+        smooth_monitors: false,
         free_night_shift: false,
         tonemap_mode: mixer.tonemap_mode(),
         active_lut: mixer
@@ -1776,6 +1778,7 @@ pub(crate) fn offline_deck(
         }
     }
     deck.settle_layer_mask();
+    deck.masks_onto_picture(false);
     deck
 }
 
@@ -2431,6 +2434,7 @@ pub(crate) fn restore_deck(
         }
     }
     deck.settle_layer_mask();
+    deck.masks_onto_picture(false);
 
     Ok(deck)
 }

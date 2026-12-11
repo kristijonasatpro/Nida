@@ -105,6 +105,16 @@ pub struct CameraSignal {
     pub shown_again: u64,
     #[serde(default)]
     pub left_out: u64,
+    /// Its pictures repeat steadily: of every so many frames (the second
+    /// number) only so many (the first) are new pictures — `[1, 2]` where
+    /// each arrives twice, as from a camera that records at 30 with its
+    /// output at 60; `[2, 5]` for film in a 60 signal. Told from the frames
+    /// themselves as they are handed over, over a couple of seconds; none
+    /// where every frame is a new picture, the picture stands still, or it
+    /// cannot be told for sure. (Cameras and capture devices; not NDI or
+    /// stream inputs.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeats: Option<[u32; 2]>,
 }
 
 impl CameraSignal {
@@ -377,6 +387,7 @@ mod tests {
             below_black: 0.0,
             shown_again: 0,
             left_out: 0,
+            repeats: None,
         }
     }
 

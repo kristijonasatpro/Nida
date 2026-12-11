@@ -51,6 +51,18 @@ impl VardaApp {
         }
     }
 
+    /// The channels a still is asked of for the coming frame, by index: each
+    /// is drawn in that frame, whatever it is else drawn for — a still of
+    /// an input kept ready, or seen only as a tile, is of the frame it was
+    /// asked in, not of a draw some frames old.
+    pub(crate) fn stills_wanted(&self) -> Vec<usize> {
+        self.stills_asked
+            .iter()
+            .filter_map(|(uuid, _)| uuid.as_deref())
+            .filter_map(|uuid| self.mixer.channels().iter().position(|c| c.uuid() == uuid))
+            .collect()
+    }
+
     /// Copy the pictures of the stills asked for since the last frame, now
     /// that this one is `drawn`: Main's as the outputs get it, a channel's as
     /// Preview shows it — the pictures the monitors are made of. Of a frame
@@ -127,6 +139,67 @@ mod tests {
         let mut app = super::VardaApp::new(gpu, &config).expect("an app");
         app.stills_into = Some(folder.to_path_buf());
         app
+    }
+
+    /// A still asked of an input that is only kept ready (staged on a
+    /// bus's Preview), or seen only as a tile, is of the frame it was asked
+    /// in: the input is drawn in that frame, and is not among those kept
+    /// ready for it.
+    #[test]
+    fn a_still_of_a_staged_input_has_it_drawn_in_its_frame() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = headless_app(folder.path());
+        let made = |app: &mut super::VardaApp, cmd: EngineCommand| match app.execute_command(cmd) {
+            crate::engine::CommandResult::OkWithId { uuid } => uuid,
+            other => panic!("{other:?}"),
+        };
+        // (Off air: Main shows what it is given, and is given nothing.)
+        ok(
+            &mut app,
+            EngineCommand::SetMixMode {
+                mode: crate::mixer::MixMode::Program,
+            },
+        );
+        let staged = made(&mut app, EngineCommand::AddChannel);
+        made(
+            &mut app,
+            EngineCommand::AddSolidColorDeck {
+                channel_uuid: staged.clone(),
+                color: [1.0, 0.0, 0.0, 1.0],
+            },
+        );
+        let bus = made(
+            &mut app,
+            EngineCommand::AddBus {
+                name: "LED".into(),
+                width: 1920,
+                height: 1080,
+            },
+        );
+        app.execute_command(EngineCommand::SetBusPreview {
+            uuid: bus,
+            input: crate::bus::BusInputRef::Channel(staged.clone()),
+        });
+        let index = app
+            .mixer
+            .channels()
+            .iter()
+            .position(|c| c.uuid() == staged)
+            .unwrap();
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        assert_eq!(app.staged_channels(), vec![index], "kept ready");
+        assert!(app.stills_wanted().is_empty());
+        ok(&mut app, still(Some(&staged)));
+        assert_eq!(app.stills_wanted(), vec![index]);
+        assert!(app.staged_channels().is_empty(), "drawn for its still");
+        frame(&mut app);
+        assert_eq!(app.mixer.drawn_as(index), crate::mixer::Drawn::Watched);
+        // The frame after: kept ready again.
+        assert!(app.stills_wanted().is_empty());
+        frame(&mut app);
+        assert_eq!(app.mixer.drawn_as(index), crate::mixer::Drawn::Ready);
     }
 
     fn ok(app: &mut super::VardaApp, cmd: EngineCommand) {

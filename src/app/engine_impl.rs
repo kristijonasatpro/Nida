@@ -104,6 +104,9 @@ impl VardaApp {
         if let Some(effect) = self.mixer.effect_at_mut(location) {
             effect.mask = Some(mask);
         }
+        // As it is seen in the frame, it goes on the layer's picture: it
+        // moves with the layer.
+        self.mixer.masks_onto_picture();
         Ok(uuid)
     }
 
@@ -1300,6 +1303,7 @@ impl MixerCommands for VardaApp {
                 .and_then(|c| c.decks.get_mut(deck_idx))
             {
                 slot.deck.settle_layer_mask();
+                slot.deck.masks_onto_picture(false);
             }
         }
         Ok(())

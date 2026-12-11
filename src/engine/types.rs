@@ -367,6 +367,31 @@ pub struct MonitorSteps {
     pub same_as_last: u64,
     /// Window frames it skipped frames to (one count each, however many).
     pub skipped: u64,
+    /// Window frames it showed a mix of two frames in (see
+    /// `SetSmoothMonitors`): those are in `shown`, and in neither of the
+    /// two above.
+    pub mixed: u64,
+}
+
+/// Whether the control window's monitors show mixes of two frames just
+/// now (see `SetSmoothMonitors`), or why not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorsMixing {
+    /// Not asked for, or not needed on this screen: it fits the show's
+    /// rate, refreshes twice as often or more, or varies its refresh.
+    #[default]
+    Off,
+    /// The window is drawn at each refresh of its screen, a mix in each.
+    Mixing,
+    /// Nothing in the show has moved for a couple of seconds.
+    NothingMoves,
+    /// The window is covered or minimised (so macOS says).
+    WindowCovered,
+    /// The window's screen gave it no frame to draw into, or kept it
+    /// waiting for one a quarter of a second or more (locked, asleep):
+    /// tried again after a couple of seconds.
+    ScreenGivesNoFrame,
 }
 
 /// The Main and Preview monitors' steps.
@@ -374,6 +399,8 @@ pub struct MonitorSteps {
 pub struct ControlMonitorsStats {
     pub main: MonitorSteps,
     pub preview: MonitorSteps,
+    /// Whether they show mixes of two frames just now, or why not.
+    pub mixing: MonitorsMixing,
 }
 
 /// How often the control window is drawn, and why (see
@@ -912,6 +939,22 @@ pub struct ChannelSnapshot {
     /// shown there, fading or not. Absent off air.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_air: Option<String>,
+    /// How often it is drawn: `"every_frame"`; `"ready"` (a few times a
+    /// second, kept ready: it is staged on a bus's Preview and seen nowhere
+    /// else — cut, it is drawn every frame from that frame on); `"tile"`
+    /// (a few times a second, for its picture in the control window);
+    /// `"resting"` (left undrawn for now: its draw made frames late) or
+    /// `"no"`.
+    #[serde(default)]
+    pub drawn: String,
+    /// What it is drawn every frame — or kept ready — for, each reason
+    /// there is: `"on air"`,
+    /// `"cued"` (selected, or shown big, in the control window), `"Program
+    /// of <bus>"`, `"Preview of <bus>"`, `"a take on <bus>"`, `"an
+    /// output"` (one shows it by itself), `"shown in <input>"`, `"its own
+    /// picture of the frame before"`. Empty when it is not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drawn_for: Vec<String>,
     /// The colour the operator gave it, red, green, blue. Absent when it
     /// has the one its place gives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -925,6 +968,11 @@ pub struct DeckSnapshot {
     pub idx: usize,
     pub uuid: String,
     pub name: String,
+    /// How the layer's Transforms place its picture now, each in the order
+    /// of its chain (none: it fills the frame) — what a mask drawn on the
+    /// layer now is kept with.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub placed: Vec<crate::engine::value::mask::Placement>,
     /// True when this deck's source is an HTML/Servo instance.
     pub is_html: bool,
     /// True when the interactive window is currently open for this deck.
@@ -1084,6 +1132,13 @@ pub struct EffectSnapshot {
     /// Where the effect shows; everywhere when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mask: Option<crate::engine::value::mask::EffectMask>,
+    /// For a mask on a layer: where a point of the mask — in the frame it
+    /// was drawn in — is in the layer's frame now, as the layer has been
+    /// placed since: `[a, b, tx, c, d, ty]`, the point `(x, y)` at
+    /// `(a·x + b·y + tx, c·x + d·y + ty)`. Absent for an effect without
+    /// such a mask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask_in_frame: Option<[f32; 6]>,
     /// An effect whose shader could not be loaded, kept as saved and drawing
     /// nothing: why (None = not offline).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1935,6 +1990,8 @@ mod tests {
         let ch = ChannelSnapshot {
             overlay: false,
             on_air: None,
+            drawn: String::new(),
+            drawn_for: vec![],
             color: None,
             idx: 0,
             uuid: "test0001".into(),
@@ -1956,6 +2013,7 @@ mod tests {
     #[test]
     fn deck_snapshot_fields() {
         let d = DeckSnapshot {
+            placed: Vec::new(),
             idx: 0,
             uuid: "test0002".into(),
             name: "Sine Wave".into(),

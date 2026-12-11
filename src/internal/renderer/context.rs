@@ -222,6 +222,79 @@ fn refreshes_faster(refresh: Option<std::time::Duration>, period: f64) -> bool {
     refresh.is_some_and(|refresh| refresh.as_secs_f64() < period * 0.8)
 }
 
+/// [`OutputWindow::holds_frames`], of a screen whose mode refreshes every
+/// `refresh` and which keeps a frame up `span` — where macOS says nothing
+/// of that (`None`), by the mode's refresh alone, as it always was: a mode's
+/// rate does not say whether the screen varies its own.
+fn holds_frames_on(refresh: Option<std::time::Duration>, span: Option<RefreshSpan>, period: f64) -> bool {
+    refreshes_faster(refresh, period) && span.is_none_or(|span| span.keeps_a_frame_time(period))
+}
+
+/// How long a screen keeps a frame up, in seconds: the shortest and the
+/// longest — the same on a screen at a fixed rate, apart on one that varies
+/// its own refresh (`ProMotion`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RefreshSpan {
+    pub shortest: f64,
+    pub longest: f64,
+}
+
+impl RefreshSpan {
+    /// A screen refreshing every `refresh` seconds, never otherwise.
+    pub fn fixed(refresh: f64) -> Self {
+        Self { shortest: refresh, longest: refresh }
+    }
+
+    /// Whether the screen varies its own refresh.
+    pub fn varies(self) -> bool {
+        self.longest > self.shortest * 1.01
+    }
+
+    /// Whether the screen can keep a frame up exactly `period` seconds — a
+    /// frame's time: one that varies its refresh, or one at a fixed rate
+    /// refreshing a whole number of times a frame (60 or 120 Hz at 60 fps;
+    /// 59.94 Hz counts as 60: a frame's time up to 1 % under whole
+    /// refreshes is rounded up to them at no cost — one a hair OVER them
+    /// would stay up a refresh more, so there only a rounding's worth is
+    /// let pass).
+    ///
+    /// Frames held a frame's time (see [`set_frame_hold`]) stay up whole
+    /// refreshes, and no fewer than the time asked: on a screen that does
+    /// not fit, a refresh too long. A 165 Hz screen at 50 fps kept each up
+    /// four refreshes — 24.2 ms for a frame every 20 — and showed 41 frames
+    /// a second of the show's 50, the window waiting 23 ms for each frame to
+    /// draw into (a control window, 2026-12-09). Not held, each is up three
+    /// refreshes or four, as the two rates go: every frame shown.
+    pub fn keeps_a_frame_time(self, period: f64) -> bool {
+        if self.shortest <= 0.0 || period <= 0.0 {
+            return false;
+        }
+        if self.varies() {
+            return true;
+        }
+        let refreshes = period / self.shortest;
+        let whole = refreshes.round();
+        let over = refreshes - whole;
+        whole >= 1.0 && over >= -0.01 * whole && over <= 0.001 * whole
+    }
+}
+
+/// How long the screen `window` is on keeps a frame up, as macOS says of it
+/// (main thread). `None` where it says nothing — and off macOS, where no
+/// frame is held: a mode's refresh rate is not taken instead, for it does
+/// not say whether the screen varies its own.
+pub fn refresh_span(window: &winit::window::Window) -> Option<RefreshSpan> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_window::refresh_span(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        None
+    }
+}
+
 /// When the frames presented on `surface` since the last call reached the
 /// screen — host seconds, oldest first, 0 for one never shown — as Metal
 /// reports it. Empty off macOS.
@@ -1407,6 +1480,9 @@ pub struct OutputWindow {
     /// The display's refresh interval, and when the main thread last read
     /// it (see [`Self::note_screen`]).
     refresh: Option<(Option<std::time::Duration>, std::time::Instant)>,
+    /// How long the window's screen keeps a frame up (see [`RefreshSpan`]),
+    /// read with the refresh interval.
+    refresh_span: Option<RefreshSpan>,
     /// The display the window is on (a `CGDirectDisplayID`), read with the
     /// refresh interval.
     display_id: Option<u32>,
@@ -1665,6 +1741,7 @@ impl OutputWindow {
             screen_says: ScreenSays::Counting(0),
             reopen: None,
             refresh: None,
+            refresh_span: None,
             screen: None,
         })
     }
@@ -1692,6 +1769,7 @@ impl OutputWindow {
             .and_then(winit::monitor::MonitorHandle::refresh_rate_millihertz)
             .filter(|mhz| *mhz > 0)
             .map(|mhz| std::time::Duration::from_secs_f64(1000.0 / f64::from(mhz)));
+        self.refresh_span = refresh_span(window);
         let was = (self.refresh.and_then(|(interval, _)| interval), self.display_id);
         #[cfg(target_os = "macos")]
         {
@@ -1729,9 +1807,11 @@ impl OutputWindow {
     /// a screen at the show's rate each frame is up one refresh anyway, and
     /// holding them cost an LED wall 4–13 hitches a second under load against
     /// 0–2 without (a laptop, 2026-10-02): the window's own thread, waiting
-    /// for its screen to free each held frame, missed refreshes.
+    /// for its screen to free each held frame, missed refreshes. And only on
+    /// a screen that can keep a frame up exactly that long (see
+    /// [`RefreshSpan::keeps_a_frame_time`]): not a 144 Hz one at 60 fps.
     pub fn holds_frames(&self, period: f64) -> bool {
-        refreshes_faster(self.refresh_interval(), period)
+        holds_frames_on(self.refresh_interval(), self.refresh_span, period)
     }
 
     /// The screen the window is on, as last read.
@@ -3676,6 +3756,26 @@ mod macos_window {
         }
     }
 
+    /// How long the screen `window` is on keeps a frame up, as its
+    /// `NSScreen` says (main thread): its shortest and longest refresh
+    /// intervals — the same on a screen at a fixed rate. `None` while the
+    /// window is on no screen, or the screen says nothing usable.
+    pub(super) fn refresh_span(window: &winit::window::Window) -> Option<super::RefreshSpan> {
+        let ns_window = ns_window(window)?;
+        // Safety: see `ns_window`. `NSWindow.screen` is kept (retained) for
+        // as long as it is asked, and these messages return plain values.
+        let (shortest, longest): (f64, f64) = unsafe {
+            let screen: Option<Retained<AnyObject>> = msg_send![ns_window, screen];
+            let screen = screen?;
+            (
+                msg_send![&*screen, minimumRefreshInterval],
+                msg_send![&*screen, maximumRefreshInterval],
+            )
+        };
+        (shortest.is_finite() && shortest > 0.0 && longest.is_finite() && longest >= shortest)
+            .then_some(super::RefreshSpan { shortest, longest })
+    }
+
     /// Whether `window` is hidden — covered, minimised, on another Space —
     /// as `NSWindow.occlusionState` says (main thread).
     pub(super) fn occluded(window: &winit::window::Window) -> Option<bool> {
@@ -3905,6 +4005,70 @@ mod tests {
             super::refreshes_faster(hz(60.0), 1.0 / 30.0),
             "60 Hz at 30 fps"
         );
+    }
+
+    /// Frames are held a frame's time only on a screen that can keep one up
+    /// exactly that long: a fixed-rate screen refreshing a whole number of
+    /// times a frame, or one that varies its refresh. On a 165 Hz screen at
+    /// 50 fps a frame held 20 ms stayed up four refreshes, 24.2 ms: 41
+    /// frames a second shown of 50 (a control window, 2026-12-09).
+    #[test]
+    fn frames_are_held_only_where_the_screen_fits_the_show() {
+        use super::RefreshSpan;
+        let fixed = |hz: f64| RefreshSpan::fixed(1.0 / hz);
+        let fifty = 1.0 / 50.0;
+        let sixty = 1.0 / 60.0;
+        for hz in [165.0, 144.0, 120.0, 60.0, 75.0] {
+            assert!(!fixed(hz).keeps_a_frame_time(fifty), "{hz} Hz at 50 fps");
+        }
+        for hz in [50.0, 100.0, 150.0, 200.0, 49.95] {
+            assert!(fixed(hz).keeps_a_frame_time(fifty), "{hz} Hz at 50 fps");
+        }
+        for hz in [60.0, 59.94, 120.0, 119.88, 240.0] {
+            assert!(fixed(hz).keeps_a_frame_time(sixty), "{hz} Hz at 60 fps");
+        }
+        for hz in [144.0, 165.0, 50.0, 100.0] {
+            assert!(!fixed(hz).keeps_a_frame_time(sixty), "{hz} Hz at 60 fps");
+        }
+        assert!(fixed(120.0).keeps_a_frame_time(1.0 / 24.0), "five refreshes a frame");
+        assert!(fixed(144.0).keeps_a_frame_time(1.0 / 48.0));
+        // A hair over whole refreshes costs a whole one: 165 Hz at 41 fps is
+        // 4.02 refreshes a frame — held, five.
+        assert!(!fixed(165.0).keeps_a_frame_time(1.0 / 41.0));
+        assert!(fixed(60.004).keeps_a_frame_time(sixty), "a rounding's worth over");
+        assert!(!fixed(50.0).keeps_a_frame_time(sixty), "a screen slower than the show");
+        assert!(fixed(120.0).keeps_a_frame_time(1.0 / 30.0));
+        assert!(!fixed(120.0).keeps_a_frame_time(1.0 / 25.0), "4.8 refreshes a frame");
+        // A screen that varies its refresh (120 down to 24 times a second)
+        // keeps a frame up whatever time is asked, as before.
+        let varying = RefreshSpan { shortest: 1.0 / 120.0, longest: 1.0 / 24.0 };
+        assert!(varying.varies() && !fixed(120.0).varies());
+        assert!(varying.keeps_a_frame_time(fifty));
+        assert!(varying.keeps_a_frame_time(1.0 / 25.0));
+        // Nothing known, or nonsense: not held.
+        assert!(!RefreshSpan::fixed(0.0).keeps_a_frame_time(fifty));
+        assert!(!fixed(60.0).keeps_a_frame_time(0.0));
+
+        // An output's window: faster than the show AND fitting it.
+        let every = |hz: f64| Some(std::time::Duration::from_secs_f64(1.0 / hz));
+        let on = |hz: f64, period: f64| super::holds_frames_on(every(hz), Some(fixed(hz)), period);
+        assert!(on(120.0, sixty), "120 Hz at 60 fps: held, as before");
+        assert!(on(100.0, fifty));
+        assert!(!on(60.0, sixty), "at the show's rate: not held, as before");
+        assert!(!on(50.0, fifty));
+        assert!(!on(144.0, sixty), "2.4 refreshes a frame: three, held — 48 frames a second");
+        assert!(!on(165.0, fifty));
+        assert!(!on(75.0, fifty), "1.5 refreshes a frame");
+        assert!(
+            super::holds_frames_on(every(120.0), Some(varying), fifty),
+            "a varying screen at 50 fps: held, as before"
+        );
+        // macOS saying nothing of the screen: by the mode's refresh alone,
+        // as it always was — a mode at 120 may be a screen that varies.
+        assert!(super::holds_frames_on(every(120.0), None, sixty));
+        assert!(super::holds_frames_on(every(120.0), None, fifty));
+        assert!(!super::holds_frames_on(every(60.0), None, sixty));
+        assert!(!super::holds_frames_on(None, Some(fixed(120.0)), sixty));
     }
 
     /// Presents over `frames` frames at `fps`, the `i`th frame `jitter(i)`

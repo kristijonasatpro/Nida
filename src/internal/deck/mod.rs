@@ -860,6 +860,11 @@ pub struct Effect {
     /// Whether the shader is the Crop Nida comes with (see
     /// `is_bundled_crop`): only that one is known to keep a rectangle.
     bundled_crop: bool,
+    /// Whether the shader is the `cutout` Nida comes with — a layer's own
+    /// mask (see `is_bundled_cutout`): only that one is known to leave the
+    /// picture see-through and nothing more, which the mask's pass then
+    /// does of itself (see `Effect::cuts_out`).
+    bundled_cutout: bool,
     /// What copies the effect's input as code values for a `CODED_INPUT`
     /// target (see `copy_input_as_coded`, effect.rs): the device's one
     /// (`GpuContext::layer_copy`), taken when the effect is made.
@@ -893,6 +898,12 @@ pub struct Effect {
     /// Where the effect shows: only inside (or outside) this shape. `None`
     /// is everywhere.
     pub mask: Option<crate::engine::value::mask::EffectMask>,
+    /// For a mask on a layer: where each point of the frame this effect
+    /// draws in was in the frame the mask was drawn in, as the layer's
+    /// picture has been placed since (see `Deck::place_masks`). Set by the
+    /// layer each time it is drawn; every point to itself for an effect
+    /// that is on no layer.
+    pub(crate) mask_on: crate::engine::value::mask::Affine,
     /// The pass that mixes the effect in through its mask, made when there
     /// first is one.
     mask_pass: Option<crate::renderer::mask::MaskPass>,

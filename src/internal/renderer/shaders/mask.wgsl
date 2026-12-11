@@ -6,6 +6,12 @@
 // Distances are measured in units of the frame's height, x scaled by the
 // aspect ratio, so a feather is as wide across as it is down and a square on
 // the screen is square here.
+//
+// A mask on a layer is on the layer's PICTURE: each pixel of the frame is
+// first taken to where it is on the picture (`to_picture`, the way back
+// through the layer's Transform), and the shape looked up there — so the
+// mask moves, scales, turns and mirrors with the picture, its feather with
+// it. For any other mask that map leaves every point where it is.
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -18,15 +24,21 @@ struct MaskParams {
     // Points in the outline.
     count: u32,
     invert: u32,
-    _padding: u32,
+    // 1: a layer's own mask — the picture itself, see-through, is what is
+    // mixed in (`after_tex` is not read).
+    cut: u32,
     // The rectangle (or the ellipse's): left, top, width, height, in UV.
     rect: vec4<f32>,
     // The fade's width, in frame heights; 0 for a clean edge.
     feather: f32,
     aspect: f32,
-    // One pixel, in frame heights.
+    // One pixel of the frame, in heights of what the shape is measured in.
     pixel: f32,
     _padding2: f32,
+    // Where a point of the frame is on what the shape is drawn on: its x
+    // from the first row (a, b, tx), its y from the second (c, d, ty).
+    to_picture_x: vec4<f32>,
+    to_picture_y: vec4<f32>,
     // The outline's points, two to each vector, in UV.
     points: array<vec4<f32>, 32>,
 };
@@ -79,8 +91,17 @@ fn distance_to_shape(uv: vec2<f32>) -> f32 {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let at = vec2<i32>(in.position.xy);
     let before = textureLoad(before_tex, at, 0);
-    let after = textureLoad(after_tex, at, 0);
-    let d = distance_to_shape(in.uv);
+    // A layer cut out keeps its colour, so a feathered edge fades the
+    // picture out rather than darkening it: layers are straight alpha.
+    var after = vec4<f32>(before.rgb, 0.0);
+    if (mask.cut == 0u) {
+        after = textureLoad(after_tex, at, 0);
+    }
+    let on_picture = vec2<f32>(
+        dot(mask.to_picture_x.xy, in.uv) + mask.to_picture_x.z,
+        dot(mask.to_picture_y.xy, in.uv) + mask.to_picture_y.z,
+    );
+    let d = distance_to_shape(on_picture);
     var amount: f32;
     if (mask.feather > 0.0) {
         amount = 1.0 - smoothstep(-0.5 * mask.feather, 0.5 * mask.feather, d);

@@ -241,6 +241,7 @@ impl Effect {
             .flatten();
         let bundled_transform = is_bundled_transform(&shader);
         let bundled_crop = is_bundled_crop(&shader);
+        let bundled_cutout = is_bundled_cutout(&shader);
         if matches!(shader.name().as_str(), "crop" | "transform") && !bundled_transform && !bundled_crop {
             log::warn!(
                 "[SHADERS] {name}.fs in use ({path}) is not the one this Nida was built with: it is \
@@ -270,6 +271,7 @@ impl Effect {
             pointwise,
             bundled_transform,
             bundled_crop,
+            bundled_cutout,
             coded_copy,
             coded_input: crate::deck::coded_input_said(),
             on_layer: false,
@@ -277,6 +279,7 @@ impl Effect {
             given_till: None,
             given: None,
             mask: None,
+            mask_on: crate::engine::value::mask::Affine::IDENTITY,
             mask_pass: None,
             show_path: None,
             offline: None,
@@ -512,6 +515,44 @@ impl Effect {
         }
     }
 
+    /// Whether this is a layer's own mask as Nida comes with it: the
+    /// effect that cuts the layer out where its mask is — the picture it
+    /// is given, see-through, its colour kept (`shaders/cutout.fs`). A
+    /// show's or a user's own shader of that name is used in its place
+    /// (see the shader registry) and may do anything: it is run as it is
+    /// written.
+    pub(crate) fn cuts_out(&self) -> bool {
+        self.bundled_cutout
+    }
+
+    /// What is asked of the picture an effect is given, each frame it
+    /// draws: a reading of it copied out, a copy of it kept for the
+    /// settings window.
+    fn copy_what_it_is_given(
+        &mut self,
+        context: &GpuContext,
+        input_view: &wgpu::TextureView,
+        cmd_buffers: &mut Vec<wgpu::CommandBuffer>,
+    ) {
+        // A reading of what the effect is given, asked for: copied out now.
+        if let Some(probe) = self.screen_probe.as_mut() {
+            probe.copy_from(context, input_view.texture(), cmd_buffers);
+        }
+
+        // A copy of what the effect is given, kept while asked for (see
+        // `given_till`): for the settings window to show in the layer's
+        // place. The effect itself runs as ever — nothing an output reads
+        // is touched.
+        if let Some(till) = self.given_till {
+            if std::time::Instant::now() >= till {
+                self.given_till = None;
+                self.given = None;
+            } else {
+                self.copy_given(context, input_view, cmd_buffers);
+            }
+        }
+    }
+
     /// A layer's own mask with no shape: it does nothing, rather than hide
     /// the whole layer.
     pub(crate) fn is_idle_layer_mask(&self) -> bool {
@@ -535,6 +576,42 @@ impl Effect {
             crate::params::ParamValue::Bool(v) => Some(*v),
             _ => None,
         }
+    }
+
+    /// How this Transform places the layer's picture — as it is set,
+    /// whatever modulates it (a mask on the picture goes where the layer is
+    /// set to be, not with every beat of a modulation on top). `None` for
+    /// anything but Nida's own Transform, switched on, with numbers that
+    /// are numbers.
+    ///
+    /// One that repeats or mirrors the picture across the frame places the
+    /// whole pattern as it places the one picture, and a mask goes with the
+    /// pattern (it is not itself repeated). One that is itself masked (over
+    /// the API only) moves part of the frame: a mask after it goes with the
+    /// part that moves. Left out, either made every mask on the layer jump
+    /// the moment the mode was switched.
+    pub(crate) fn places(&self) -> Option<crate::engine::value::mask::Placement> {
+        if !self.bundled_transform || !self.enabled {
+            return None;
+        }
+        let scale = self.float("scale")?;
+        let scale = if self.switch("scale_mode")? {
+            [scale * self.float("scale_x")?, scale * self.float("scale_y")?]
+        } else {
+            [scale, scale]
+        };
+        // (Looked at before a scale of nothing is made the least there is,
+        // as the shader makes it: what is no number stays none.)
+        if !scale.iter().all(|s| s.is_finite()) {
+            return None;
+        }
+        let placement = crate::engine::value::mask::Placement {
+            pos: [self.float("pos_x")?, self.float("pos_y")?],
+            scale: scale.map(|s| s.max(1e-4)),
+            rotation: self.float("rotation")?,
+            flip: self.flips(),
+        };
+        placement.is_sound().then_some(placement)
     }
 
     /// Whether Transform mirrors the picture, left for right and top for
@@ -851,7 +928,9 @@ impl Effect {
         if !self.enabled {
             return Ok(());
         }
-        let Some(mask) = self.mask.clone() else {
+        // (Taken out while the effect draws and put back after: not copied,
+        // frame after frame.)
+        let Some(mask) = self.mask.take() else {
             self.apply_passes(
                 context,
                 input_view,
@@ -868,7 +947,7 @@ impl Effect {
             uniforms.render_size[0].max(1.0) as u32,
             uniforms.render_size[1].max(1.0) as u32,
         );
-        let pass = match self.mask_pass.take() {
+        let mut pass = match self.mask_pass.take() {
             Some(pass) if pass.fits(self.target_format, width, height) => pass,
             _ => crate::renderer::mask::MaskPass::new(
                 &context.device,
@@ -877,25 +956,39 @@ impl Effect {
                 height,
             ),
         };
-        self.apply_passes(
-            context,
-            input_view,
-            pass.scratch_view(),
-            uniforms,
-            modulation,
-            cmd_buffers,
-            within,
-        );
+        // A layer's own mask cuts the layer out: the mask's pass does that
+        // of itself, with no pass of the `cutout` shader before it and no
+        // texture for it to draw into.
+        let cut = self.cuts_out();
+        if cut {
+            self.copy_what_it_is_given(context, input_view, cmd_buffers);
+        } else {
+            self.apply_passes(
+                context,
+                input_view,
+                pass.scratch_view(&context.device),
+                uniforms,
+                modulation,
+                cmd_buffers,
+                within,
+            );
+        }
+        // A mask on a layer is looked up where the layer's picture is now
+        // (see `Deck::place_masks`); any other, where it says.
+        let to_picture = self.mask_on;
         pass.draw(
             &context.device,
             &context.queue,
             cmd_buffers,
             &mask,
+            &to_picture,
+            cut,
             input_view,
             output_view,
             within,
         );
         self.mask_pass = Some(pass);
+        self.mask = Some(mask);
         Ok(())
     }
 
@@ -985,24 +1078,7 @@ impl Effect {
         if !self.enabled {
             return;
         }
-
-        // A reading of what the effect is given, asked for: copied out now.
-        if let Some(probe) = self.screen_probe.as_mut() {
-            probe.copy_from(context, input_view.texture(), cmd_buffers);
-        }
-
-        // A copy of what the effect is given, kept while asked for (see
-        // `given_till`): for the settings window to show in the layer's
-        // place. The effect itself runs as ever — nothing an output reads
-        // is touched.
-        if let Some(till) = self.given_till {
-            if std::time::Instant::now() >= till {
-                self.given_till = None;
-                self.given = None;
-            } else {
-                self.copy_given(context, input_view, cmd_buffers);
-            }
-        }
+        self.copy_what_it_is_given(context, input_view, cmd_buffers);
 
         // Ensure user params buffer exists and update it (with modulation if available)
         self.params.ensure_buffer(&context.device);
@@ -1384,6 +1460,15 @@ fn same_shader(shader: &crate::isf::ISFShader, ours: &str) -> bool {
     }
 }
 
+/// The `cutout` Nida comes with: a layer's own mask.
+const CUTOUT: &str = include_str!("../../../shaders/cutout.fs");
+
+/// Whether `shader` is that `cutout`, as `is_bundled_transform` for
+/// Transform.
+fn is_bundled_cutout(shader: &crate::isf::ISFShader) -> bool {
+    shader.name() == crate::engine::value::mask::LAYER_MASK_EFFECT && same_shader(shader, CUTOUT)
+}
+
 /// The Crop Nida comes with.
 const CROP: &str = include_str!("../../../shaders/crop.fs");
 
@@ -1528,5 +1613,38 @@ mod reach_tests {
         assert!((transform_reach([0.1, 0.1]) - 6.0).abs() < 1e-4);
         assert!((transform_reach([1.0, 0.125]) - 5.0).abs() < 1e-5);
         assert!(transform_reach([0.0, 1.0]).is_finite());
+    }
+}
+
+#[cfg(test)]
+mod cutout_tests {
+    /// A layer's own mask is cut by the mask's pass alone only when its
+    /// shader is the `cutout` Nida comes with: a show's own shader of that
+    /// name — which the registry uses in its place — is run as written.
+    #[test]
+    fn only_nidas_own_cutout_is_cut_by_the_masks_pass() {
+        let Ok(ctx) = crate::renderer::GpuContext::new_headless() else {
+            return;
+        };
+        let ours = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/cutout.fs");
+        let shader = crate::isf::ISFShader::from_file(&ours).expect("the shader");
+        assert!(crate::deck::Effect::new(&ctx, shader).expect("an effect").cuts_out());
+
+        let folder = tempfile::tempdir().expect("a folder");
+        let theirs = folder.path().join("cutout.fs");
+        let text = std::fs::read_to_string(&ours).expect("its text");
+        let kept = text.replace("vec4(src.rgb, 0.0)", "src");
+        assert_ne!(kept, text, "the line that cuts");
+        std::fs::write(&theirs, kept).expect("written");
+        let shader = crate::isf::ISFShader::from_file(&theirs).expect("the shader");
+        assert_eq!(shader.name(), crate::engine::value::mask::LAYER_MASK_EFFECT);
+        assert!(
+            !crate::deck::Effect::new(&ctx, shader).expect("an effect").cuts_out(),
+            "another shader under the name: run as it is written"
+        );
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/transform.fs");
+        let shader = crate::isf::ISFShader::from_file(path).expect("the shader");
+        assert!(!crate::deck::Effect::new(&ctx, shader).expect("an effect").cuts_out());
     }
 }

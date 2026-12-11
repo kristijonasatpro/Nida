@@ -563,7 +563,10 @@ fn step_menu(
 /// field is being typed into, and not while a key is being learned.
 pub(super) fn go_shortcut(ui: &egui::Ui, data: &UIData, actions: &mut UIActions) {
     use crate::keymap::{ActionId, KeyTarget};
-    if data.keyboard_learn_active || data.stage_editor_open || super::typing(ui.ctx()) {
+    if data.keyboard_learn_active
+        || data.stage_editor_open
+        || super::typing_as_the_frame_begins(ui.ctx())
+    {
         return;
     }
     for (combo, repeat) in crate::usecases::ui::keyboard::collect_key_downs(ui.ctx()) {
@@ -605,7 +608,14 @@ fn new_step_field() -> egui::Id {
     egui::Id::new("rundown_new_step_name")
 }
 
-fn open_new_step(ctx: &egui::Context, data: &UIData) {
+/// Put the New step box away, no step added: another box asks for a name.
+pub(super) fn close_new_step(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<NewStep>(new_step_id()));
+}
+
+pub(super) fn open_new_step(ctx: &egui::Context, data: &UIData) {
+    // One box that asks for a name at a time (see `super::a_name_is_asked`).
+    super::rename::close(ctx);
     let names: Vec<&str> = data
         .rundown
         .steps
@@ -637,6 +647,7 @@ fn render_new_step(ctx: &egui::Context, data: &UIData, actions: &mut UIActions) 
     };
     let mut done = false;
     let mut open = true;
+    let mut step = None;
     egui::Window::new("New step")
         .id(egui::Id::new("rundown_new_step_window"))
         .default_pos(state.at)
@@ -649,12 +660,22 @@ fn render_new_step(ctx: &egui::Context, data: &UIData, actions: &mut UIActions) 
                     .id(new_step_field())
                     .desired_width(240.0),
             );
+            let opened_now = state.fresh;
             if state.fresh {
                 edit.request_focus();
                 super::rename::select_all_in(ui.ctx(), new_step_field(), &state.name);
                 state.fresh = false;
             }
-            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            // The box's keys, wherever the keyboard is (see
+            // `a_name_is_asked`): Enter adds the step, Escape puts the box
+            // away. Escape and the box's own × win, should an Enter come
+            // in the same frame (the step is added after the box is drawn,
+            // once it is known that neither closed it).
+            let mine = super::a_name_is_asked(ui.ctx(), opened_now);
+            let escaped = mine && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let entered = mine
+                && (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    || super::enter_beside_the_field(ui.ctx()));
             ui.add_space(4.0);
             ui.label(egui::RichText::new("Keeps what is on now:").small().weak());
             for (uuid, keep) in &mut state.buses {
@@ -685,8 +706,8 @@ fn render_new_step(ctx: &egui::Context, data: &UIData, actions: &mut UIActions) 
             let add = ui
                 .add_enabled(!name.is_empty(), egui::Button::new("Add step"))
                 .clicked();
-            if (add || entered) && !name.is_empty() {
-                actions.commands.push(EngineCommand::AddRundownStep {
+            if !escaped && (add || entered) && !name.is_empty() {
+                step = Some(EngineCommand::AddRundownStep {
                     name: name.to_string(),
                     buses: Some(
                         state
@@ -700,11 +721,15 @@ fn render_new_step(ctx: &egui::Context, data: &UIData, actions: &mut UIActions) 
                 });
                 done = true;
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if escaped {
                 done = true;
             }
         });
+    if open {
+        actions.commands.extend(step);
+    }
     if done || !open {
+        super::a_name_box_closed(ctx);
         ctx.data_mut(|d| d.remove::<NewStep>(new_step_id()));
     } else {
         ctx.data_mut(|d| d.insert_temp(new_step_id(), state));

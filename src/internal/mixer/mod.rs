@@ -178,6 +178,34 @@ pub fn tile_every(target_fps: u32) -> u32 {
 /// halved each time it does not.
 pub const TILE_REST_SECS: (u32, u32) = (1, 8);
 
+/// How a channel was drawn in the last frame, and for what — for the
+/// operator who asks what the GPU's time goes on (KJ's show of 1 Dec 2026:
+/// 33 inputs drawn of 59, three of them shown nowhere he could see).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Drawn {
+    /// Every frame: it is on air.
+    OnAir,
+    /// Every frame: the app asked for it (cued in the control window, on a
+    /// bus, shown by an output — see `VardaApp::watched_reasons`).
+    Watched,
+    /// Every frame: it reads its own picture of the frame before.
+    Loop,
+    /// Every frame: the channel at this index, itself drawn every frame,
+    /// shows it.
+    ShownIn(usize),
+    /// A few times a second, kept ready: it is staged on a bus's Preview
+    /// and seen nowhere else (see `Mixer::kept_ready`).
+    Ready,
+    /// A few times a second, for its tile in the control window (or for
+    /// one that shows it).
+    Tile,
+    /// Its tile is left undrawn for now: its draw made frames start late.
+    Resting,
+    /// Not at all: off air, and nothing shows it.
+    #[default]
+    No,
+}
+
 /// An off-air channel's tile whose draw made a frame start late.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct TileRest {
@@ -426,6 +454,24 @@ pub struct Mixer {
     /// fifty inputs, most off air and many scrolled away, the rest cost
     /// nothing.
     pub tile_channels: Vec<usize>,
+    /// The channels staged on a bus's Preview and asked for by nothing else
+    /// (set by the app each frame — in Program mode only: in the layered
+    /// mixer an input at no weight can still show through the one over
+    /// it; they are among `render`'s watched channels too): drawn as a tile is — a few times a second, on their
+    /// turn, giving way when their draws make frames late — whether a tile
+    /// of theirs is seen or not, and in a Nida with no control window too.
+    ///
+    /// They were drawn every frame, "so a live camera there is already
+    /// running when it is cut" — but a camera runs whether its input is
+    /// drawn or not, and an input cut to Program is drawn in that very
+    /// frame, as any input taken to air is. What every frame bought was
+    /// nothing anyone saw: a bus's Preview is shown nowhere but as the
+    /// input's own tile. And it cost the input's whole draw: two generator
+    /// layers at 2160 lines, 60 a second, left on a Preview took 46 points
+    /// of a Mac mini's GPU — 51 on Program (9 Dec 2026). Drawn a few times
+    /// a second it stays made — its pipelines, its textures — and its
+    /// picture is never more than a tile's while old when it is cut.
+    pub kept_ready: Vec<usize>,
     /// The frame each channel was last drawn on, by UUID: one a seen tile
     /// shows is drawn with it only if it has not been for a tile's while.
     drawn_on: std::collections::HashMap<String, u32>,
@@ -463,6 +509,9 @@ pub struct Mixer {
     tiled_back: usize,
     /// The channels whose tiles give way (see `frame_started_late`), by UUID.
     tile_rests: std::collections::HashMap<String, TileRest>,
+    /// How each channel was drawn in the last frame, by index (see
+    /// [`Drawn`]).
+    drawn_as: Vec<Drawn>,
     /// Draw each deck only where the opaque decks over it leave it showing
     /// (see [`crate::renderer::region`]). On by default; off draws every
     /// deck whole, as before, for comparing the two.
@@ -673,12 +722,14 @@ impl Mixer {
             frame_timing: FrameTiming::default(),
             tile_previews: false,
             tile_channels: Vec::new(),
+            kept_ready: Vec::new(),
             drawn_on: std::collections::HashMap::new(),
             frame_started_late: None,
             frames_in_flight: 1,
             tiled: std::collections::VecDeque::new(),
             tiled_back: 1,
             tile_rests: std::collections::HashMap::new(),
+            drawn_as: Vec::new(),
             draw_visible_parts: true,
             direct_layers: true,
             merge_layer_passes: true,
@@ -1212,6 +1263,12 @@ impl Mixer {
         true
     }
 
+    /// How the channel at `index` was drawn in the last frame (see
+    /// [`Drawn`]); not at all, before the first.
+    pub fn drawn_as(&self, index: usize) -> Drawn {
+        self.drawn_as.get(index).copied().unwrap_or_default()
+    }
+
     /// The channels whose tiles are left undrawn now, by index: their draws
     /// made frames start late (see `Mixer::frame_started_late`).
     pub fn tiles_resting(&self) -> Vec<usize> {
@@ -1651,6 +1708,18 @@ impl Mixer {
     }
 
     /// Mutable access to a single effect by resolved location.
+    /// Take every layer's masks that say nothing of how the layer was
+    /// placed as drawn on it as it is placed now (see
+    /// `Deck::masks_onto_picture`): one just set as it is seen, pasted from
+    /// an older show's copy, or restored.
+    pub fn masks_onto_picture(&mut self) {
+        for channel in &mut self.channels {
+            for slot in &mut channel.decks {
+                slot.deck.masks_onto_picture(true);
+            }
+        }
+    }
+
     pub fn effect_at_mut(&mut self, location: EffectLocation) -> Option<&mut Effect> {
         let (chain, idx) = self.effect_chain_at_mut(location);
         chain.get_mut(idx)

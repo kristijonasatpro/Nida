@@ -33,8 +33,13 @@ struct Renaming {
     /// Audio Mixer on another screen): it opens there, by the pointer.
     viewport: egui::ViewportId,
     at: egui::Pos2,
-    /// Not yet drawn: the name is selected, to be typed over.
+    /// Not yet drawn: the name is selected, to be typed over. (Also when a
+    /// bus's part is shown afresh — see `part`.)
     fresh: bool,
+    /// Asked for and not yet drawn once: the box takes no keys in the frame
+    /// it opens (see `super::a_name_is_asked`). Unlike `fresh`, never set
+    /// again: a line shown afresh is not a box opened.
+    opened: bool,
     /// A bus's part being asked for (`Named::BusPart`): the part the line
     /// was shown for. The bus another part meanwhile — the show given
     /// another size, an undo — the line is shown afresh for that one.
@@ -146,6 +151,8 @@ fn ask(ctx: &egui::Context, named: Named, name: &str) {
         .pointer_latest_pos()
         .unwrap_or_else(|| ctx.content_rect().center());
     let viewport = ctx.viewport_id();
+    // One box that asks for a name at a time (see `super::a_name_is_asked`).
+    super::rundown::close_new_step(ctx);
     ctx.data_mut(|d| {
         d.insert_temp(
             state_id(),
@@ -156,10 +163,16 @@ fn ask(ctx: &egui::Context, named: Named, name: &str) {
                 viewport,
                 at,
                 fresh: true,
+                opened: true,
                 part: None,
             },
         );
     });
+}
+
+/// Put the rename box away, nothing renamed: another box asks for a name.
+pub(super) fn close(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Renaming>(state_id()));
 }
 
 /// The channel or bus being renamed, by UUID, for tests.
@@ -249,19 +262,30 @@ pub(super) fn render_rename(ctx: &egui::Context, data: &UIData, actions: &mut UI
                     .id(field_id())
                     .desired_width(220.0),
             );
+            let opened_now = std::mem::take(&mut state.opened);
             if state.fresh {
                 edit.request_focus();
                 select_all(ui.ctx(), &state.text);
                 state.fresh = false;
             }
-            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            // The box's keys, wherever the keyboard is (see
+            // `a_name_is_asked`): Enter gives the name, Escape puts the box
+            // away. Escape and Cancel win, should an Enter come in the
+            // same frame.
+            let mine = super::a_name_is_asked(ui.ctx(), opened_now);
+            let escaped = mine && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let entered = mine
+                && (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    || super::enter_beside_the_field(ui.ctx()));
             ui.horizontal(|ui| {
                 let name = state.text.trim();
                 let ok = ui
                     .add_enabled(!name.is_empty(), egui::Button::new("Rename"))
                     .clicked();
-                if (ok || entered) && !name.is_empty() {
+                let cancel = ui.button("Cancel").clicked() || escaped;
+                if cancel {
+                    done = true;
+                } else if (ok || entered) && !name.is_empty() {
                     if name != current && state.unnamed.as_deref() != Some(name) {
                         actions.commands.push(match &state.named {
                             Named::Channel(uuid) => EngineCommand::RenameChannel {
@@ -282,11 +306,11 @@ pub(super) fn render_rename(ctx: &egui::Context, data: &UIData, actions: &mut UI
                     }
                     done = true;
                 }
-                if ui.button("Cancel").clicked() || escaped {
-                    done = true;
-                }
             });
         });
+    if done {
+        super::a_name_box_closed(ctx);
+    }
     ctx.data_mut(|d| {
         if done {
             d.remove::<Renaming>(state_id());
@@ -347,13 +371,19 @@ fn render_bus_part(
                     .id(part_field_id(uuid))
                     .desired_width(220.0),
             );
+            // (A line shown afresh — the bus made another part meanwhile —
+            // is not a box opened: Escape in that frame still closes it.)
+            let opened_now = std::mem::take(&mut state.opened);
             if state.fresh {
                 edit.request_focus();
                 select_all_in(ui.ctx(), part_field_id(uuid), &state.text);
                 state.fresh = false;
             }
-            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let mine = super::a_name_is_asked(ui.ctx(), opened_now);
+            let escaped = mine && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let entered = mine
+                && (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    || super::enter_beside_the_field(ui.ctx()));
             let typed = part_typed(&state.text, [now[2], now[3]]).map(|part| part_within(part, show));
             // Not typed over (as the field has it now, this frame's typing
             // taken): nothing to set, whatever the bus's part is — one
@@ -397,6 +427,9 @@ fn render_bus_part(
             }
         });
     let state = state.clone();
+    if done {
+        super::a_name_box_closed(ctx);
+    }
     ctx.data_mut(|d| {
         if done {
             d.remove::<Renaming>(state_id());
@@ -579,6 +612,7 @@ mod tests {
                                     viewport: audio,
                                     at: egui::pos2(100.0, 100.0),
                                     fresh: true,
+                                    opened: true,
                                     part: None,
                                 },
                             );
@@ -817,6 +851,55 @@ mod tests {
         harness.run();
         assert!(harness.state().is_empty(), "{:?}", harness.state());
         assert!(renaming(&harness.ctx).is_none(), "nothing to set: done");
+    }
+
+    /// A line shown afresh is not a box opened: Escape in the very frame the
+    /// bus is made another part still puts the box away (a box takes no
+    /// keys in the frame it OPENS — and the line shown afresh had passed for
+    /// that).
+    #[test]
+    fn escape_in_the_frame_a_line_is_shown_afresh_closes_the_box() {
+        let show = |canvas: crate::bus::BusCanvas| {
+            let mut data = UIData::test_fixture();
+            (data.render_width, data.render_height) = (3840, 2160);
+            data.buses.truncate(1);
+            data.buses[0].bus.canvas = canvas;
+            data
+        };
+        let first = std::rc::Rc::new(show(crate::bus::BusCanvas::new(1920, 1080)));
+        let later = std::rc::Rc::new(show(crate::bus::BusCanvas::new(3840, 2160)));
+        let uuid = first.buses[0].bus.uuid.clone();
+        let grown = std::rc::Rc::new(std::cell::Cell::new(false));
+        let is_grown = std::rc::Rc::clone(&grown);
+        let mut asked = false;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(800.0, 600.0))
+            .build_ui_state(
+                move |ui, commands: &mut Vec<EngineCommand>| {
+                    if !asked {
+                        open_bus_part(ui.ctx(), &uuid);
+                        asked = true;
+                    }
+                    let shown = if is_grown.get() { &later } else { &first };
+                    let mut actions = UIActions::new();
+                    render_rename(ui.ctx(), shown, &mut actions);
+                    commands.extend(actions.commands);
+                },
+                Vec::new(),
+            );
+        harness.run_steps(4);
+        assert!(renaming(&harness.ctx).is_some(), "open");
+        grown.set(true);
+        harness.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        harness.run_steps(1);
+        assert!(renaming(&harness.ctx).is_none(), "Escape was not taken");
+        assert!(harness.state().is_empty(), "{:?}", harness.state());
     }
 
     /// A line typed over stays the operator's when the bus is made another
